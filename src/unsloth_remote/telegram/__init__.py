@@ -54,6 +54,16 @@ from .commands import (
     status_text,
 )
 from .dedupe import UpdateDeduper
+from .messages import (
+    FLOODED_TEXT,
+    RETRY_AFTER_MAX_WAIT_S,
+    TELEGRAM_MAX_MESSAGE_CHARS,
+    THROTTLED_TEXT,
+    chunk_text,
+    deliver_text,
+    retry_after_seconds,
+)
+from .rate_limit import RateLimiter
 from .registry import CommandRegistry, CommandSpec
 from .tasks import HandlerTasks
 
@@ -64,9 +74,13 @@ __all__ = [
     "DEFAULT_PERSONA_SLUG",
     "EMPTY_ANSWER_TEXT",
     "ERROR_TEXTS",
+    "FLOODED_TEXT",
     "POLL_BOOTSTRAP_RETRIES",
     "REFUSAL_TEXT",
+    "RETRY_AFTER_MAX_WAIT_S",
     "START_TEXT",
+    "TELEGRAM_MAX_MESSAGE_CHARS",
+    "THROTTLED_TEXT",
     "UNKNOWN_COMMAND_TEXT",
     "AccessDecision",
     "AccessPolicy",
@@ -76,15 +90,19 @@ __all__ = [
     "CommandSpec",
     "HandlerTasks",
     "HealthProbe",
+    "RateLimiter",
     "RefusalThrottle",
     "TelegramBot",
     "UpdateDeduper",
     "build_application",
+    "chunk_text",
     "context_messages",
+    "deliver_text",
     "error_code_for",
     "make_chat_handler",
     "reply",
     "resolve_model_id",
+    "retry_after_seconds",
     "settings_text",
     "split_text",
     "status_text",

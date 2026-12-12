@@ -22,20 +22,40 @@ What this module owns
 Reconnection
 ------------
 
-``docs/tasks/P3-1.md`` asks for PTB-driven reconnection with a bounded log policy.
-PTB's polling loop retries a failed ``getUpdates`` indefinitely with an exponential
-backoff capped at 30 s (and honours ``RetryAfter``), and only the initial bootstrap
-(delete-webhook / allowed-updates) is bounded here (``POLL_BOOTSTRAP_RETRIES``). Every
-retry reaches :meth:`TelegramBot.on_poll_error`, which records ``backoff`` for health
-and logs a redacted ``error_code`` — never the exception text and never the token. A
-supervised *process* restart is out of scope (P3-5 owns the reconnection policy).
+Verified against the installed ``python-telegram-bot`` 22.8
+(``telegram/ext/_utils/networkloop.py::network_retry_loop``, called by
+``Updater._start_polling`` with ``max_retries=-1``): a failed ``getUpdates`` never
+ends the process. The wait between attempts starts at 1 s and grows by 1.5x capped
+at 30 s (``min(30, 1.5 * interval)``); a ``TimedOut`` is retried immediately
+(interval 0); a ``RetryAfter`` waits the server-provided delay plus 0.5 s. Only a
+plain ``TelegramError`` (network failure, conflict, …) is reported to the
+``error_callback`` we pass, so :meth:`TelegramBot.on_poll_error` records
+``backoff`` for health for exactly those; ``RetryAfter``/``TimedOut`` are handled
+inside the loop without calling it, and an ``InvalidToken`` aborts the loop
+instead of retrying (its ``on_poll_error`` ERROR branch is therefore defensive:
+correct if PTB ever routes one there, unreachable in 22.8). Every path here is
+tested against the installed loop in ``tests/unit/telegram/test_polling_backoff.py``,
+including that the callback itself never raises — PTB aborts the loop if it does.
+Only the initial bootstrap (delete-webhook / allowed-updates) is bounded here
+(``POLL_BOOTSTRAP_RETRIES``). A supervised *process* restart is out of scope (P8).
+
+Delivery
+--------
+
+Every outbound message — command reply, ``/chat`` answer, error notice — goes
+through :func:`.commands.reply` → :func:`.messages.deliver_text`, so chunking under
+``telegram.message_chunk_chars``, the per-chat token bucket
+(:class:`.rate_limit.RateLimiter`) and the single bounded ``RetryAfter`` retry are
+applied in one place (P3-5). The bucket is per :class:`TelegramBot`, so two tests
+(or two transports) never share tokens.
 
 Known limits of this task
--------------------------
+------------------------
 
 ``telegram.poll_limit`` is validated by config but not plumbed: PTB 22's
 ``Updater.start_polling`` has no ``limit`` parameter and the Bot API default is
-already 100, which is the configured default. Revisiting it belongs to P3-5.
+already 100, which is the configured default. Revisiting it belongs to P3-5 or
+later; nothing depends on it.
 
 Token handling
 --------------
@@ -54,7 +74,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final, Protocol
@@ -110,6 +130,7 @@ from .commands import (
     unknown_command,
 )
 from .dedupe import UpdateDeduper
+from .rate_limit import RateLimiter
 from .registry import CommandRegistry, CommandSpec
 from .tasks import HandlerTasks
 
@@ -302,6 +323,9 @@ class TelegramBot:
         chat_limits: context bounds for one turn; defaults to :class:`ChatLimits`.
         now: aware-UTC wall clock injected into ``/chat`` (message timestamps and
             ``Origin.received_at``); defaults to ``datetime.now(UTC)``.
+        limiter: per-chat outbound token bucket (P3-5). Defaults to a fresh
+            :class:`~.rate_limit.RateLimiter` with the module's conservative values;
+            injected so a test can force a refusal without sending a dozen messages.
 
     Inputs: settings plus the injected collaborators. Outputs: :meth:`start`,
     :meth:`stop`, :attr:`state`, :attr:`poller`, :attr:`application`.
@@ -323,6 +347,7 @@ class TelegramBot:
         "_factory",
         "_health",
         "_ids",
+        "_limiter",
         "_lock",
         "_now",
         "_persona_slug",
@@ -331,8 +356,10 @@ class TelegramBot:
         "_sessions",
         "_settings",
         "_shutdown_grace_s",
+        "_start_handler",
         "_state",
         "_tasks",
+        "_unknown_handler",
     )
 
     def __init__(
@@ -350,6 +377,7 @@ class TelegramBot:
         persona_slug: str = DEFAULT_PERSONA_SLUG,
         chat_limits: ChatLimits | None = None,
         now: Callable[[], datetime] | None = None,
+        limiter: RateLimiter | None = None,
     ) -> None:
         """Build an unstarted transport (see the class docstring)."""
         self._settings = settings
@@ -364,6 +392,7 @@ class TelegramBot:
         self._persona_slug = persona_slug
         self._chat_limits = chat_limits if chat_limits is not None else ChatLimits()
         self._now: Callable[[], datetime] = now if now is not None else _utc_now
+        self._limiter = limiter if limiter is not None else RateLimiter()
         self._dedupe = (
             dedupe
             if dedupe is not None
@@ -372,6 +401,10 @@ class TelegramBot:
         self._refusals = RefusalThrottle(clock=self._clock)
         self._access = AccessPolicy.from_settings(settings)
         self._tasks = HandlerTasks()
+        # Bound once: the two fixed-text commands still need the transport's chunk
+        # limit and bucket, and PTB only ever passes (update, context).
+        self._start_handler = self._bind(start_command)
+        self._unknown_handler = self._bind(unknown_command)
         self._commands = self._build_commands()
         self._shutdown_grace_s = max(0.0, float(shutdown_grace_s))
         self._lock = asyncio.Lock()
@@ -434,6 +467,11 @@ class TelegramBot:
         """The update-id cache in use (exposed for diagnostics and tests)."""
         return self._dedupe
 
+    @property
+    def limiter(self) -> RateLimiter:
+        """The per-chat outbound bucket every reply spends a token from (P3-5)."""
+        return self._limiter
+
     # -- lifecycle ---------------------------------------------------------- #
 
     async def start(self) -> None:
@@ -492,6 +530,9 @@ class TelegramBot:
                 allow_multiple_users=self._settings.allow_multiple_users,
                 allowlist_size=len(self._access.allowed_user_ids),
                 bootstrap_retries=POLL_BOOTSTRAP_RETRIES,
+                message_chunk_chars=self._settings.message_chunk_chars,
+                rate_limit_per_minute=self._limiter.per_minute,
+                rate_limit_burst=self._limiter.burst,
             )
 
     async def stop(self) -> None:
@@ -634,7 +675,7 @@ class TelegramBot:
         if update is None or self._decide(update) is not AccessDecision.ALLOWED:
             return
         notice = _NOTICE_TEMPLATE.format(corr_id=corr_id)
-        await reply(context, _chat_id(update), notice)
+        await reply(context, _chat_id(update), notice, limiter=self._limiter)
 
     def on_poll_error(self, error: TelegramError) -> None:
         """Record one failed polling attempt (PTB's ``error_callback``).
@@ -724,10 +765,38 @@ class TelegramBot:
         application.add_handler(TypeHandler(Update, self.gate), group=-1)
         for spec in self._commands.available:
             application.add_handler(CommandHandler(spec.name, spec.handler))
-        application.add_handler(MessageHandler(filters.COMMAND, self._guarded(unknown_command)))
+        application.add_handler(
+            MessageHandler(filters.COMMAND, self._guarded(self._unknown_handler))
+        )
         application.add_error_handler(self.on_error)
         self._application = application
         return application
+
+    def _bind(
+        self,
+        handler: Callable[..., Awaitable[None]],
+    ) -> HandlerCallback:
+        """Bind the transport's chunk limit and rate limiter to a fixed-text command.
+
+        Args:
+            handler: a command function whose only extra arguments are the
+                keyword-only ``limit``/``limiter`` pair (:func:`start_command`,
+                :func:`unknown_command`).
+
+        Returns:
+            A ``python-telegram-bot`` callback: ``(update, context)`` in, ``None`` out.
+
+        ``python-telegram-bot`` calls a handler with exactly two positional
+        arguments, so a command that must use the transport's bucket needs one
+        closure per command. Failure modes: none.
+        """
+        limit = self._settings.message_chunk_chars
+        limiter = self._limiter
+
+        async def _run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+            await handler(update, context, limit=limit, limiter=limiter)
+
+        return _run
 
     def _build_commands(self) -> CommandRegistry:
         """Assemble the command registry from the handlers this build implements.
@@ -753,17 +822,32 @@ class TelegramBot:
         the bot can answer anyone.
         """
         registry = CommandRegistry()
-        registry.register(CommandSpec("start", START_DESCRIPTION, self._guarded(start_command)))
+        limit = self._settings.message_chunk_chars
+        limiter = self._limiter
+        registry.register(
+            CommandSpec("start", START_DESCRIPTION, self._guarded(self._start_handler))
+        )
         # /help renders the registry at call time, so registering it before the other
         # commands is safe: by the time a user types /help, all of them are present.
         registry.register(
-            CommandSpec("help", HELP_DESCRIPTION, self._guarded(make_help_handler(registry)))
+            CommandSpec(
+                "help",
+                HELP_DESCRIPTION,
+                self._guarded(make_help_handler(registry, limit=limit, limiter=limiter)),
+            )
         )
         registry.register(
             CommandSpec(
                 "status",
                 STATUS_DESCRIPTION,
-                self._guarded(make_status_handler(self._health, poller_state=lambda: self.poller)),
+                self._guarded(
+                    make_status_handler(
+                        self._health,
+                        poller_state=lambda: self.poller,
+                        limit=limit,
+                        limiter=limiter,
+                    )
+                ),
             )
         )
         registry.register(
@@ -772,7 +856,11 @@ class TelegramBot:
                 SETTINGS_DESCRIPTION,
                 self._guarded(
                     make_settings_handler(
-                        self._settings, self._access, poller_state=lambda: self.poller
+                        self._settings,
+                        self._access,
+                        poller_state=lambda: self.poller,
+                        limit=limit,
+                        limiter=limiter,
                     )
                 ),
             )
@@ -791,6 +879,7 @@ class TelegramBot:
                             limits=self._chat_limits,
                             persona_slug=self._persona_slug,
                             reply_chars=self._settings.message_chunk_chars,
+                            limiter=limiter,
                         )
                     ),
                 )
@@ -854,6 +943,11 @@ class TelegramBot:
 
         Returns: ``None``. Failure modes: none; a send failure is not raised. Only the
         user id, the reason code and the chat type are logged — never the message text.
+
+        The refusal deliberately bypasses the outbound token bucket (P3-5):
+        :class:`~.access.RefusalThrottle` already allows exactly one refusal per user
+        per cooldown, and a refusal suppressed by a second limiter would silently
+        break the "one short refusal" rule of ``docs/SECURITY.md`` §4.1 (TM-90).
         """
         user = getattr(update, "effective_user", None)
         user_id = getattr(user, "id", None)

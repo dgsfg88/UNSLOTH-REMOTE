@@ -40,8 +40,12 @@ Phone-chat policy as implemented
   happened. The assistant turn is stored only when Studio answered.
 * **Plain text only.** No ``parse_mode`` and no markup transformation: nothing in the
   answer can break the renderer, so there is no "markdown fallback" to reach for on this
-  path. The reply is split at ``telegram.message_chunk_chars`` (default 4000, below the
-  Bot API's 4096-character message ceiling); full streaming/chunking policy is P3-5.
+  path. Delivery is delegated to
+  :func:`unsloth_remote.telegram.messages.deliver_text` through
+  :func:`unsloth_remote.telegram.commands.reply`: the answer is split at
+  ``telegram.message_chunk_chars`` (default 4000, below the Bot API's 4096-character
+  message ceiling) and every piece spends one token of the transport's per-chat bucket
+  (P3-5). One bounded ``RetryAfter`` retry is handled there, not here.
 
 Failure policy
 --------------
@@ -85,6 +89,8 @@ from unsloth_remote.ports import (
 )
 
 from .commands import reply
+from .messages import TELEGRAM_MAX_MESSAGE_CHARS, chunk_text
+from .rate_limit import RateLimiter
 from .registry import HandlerCallback
 
 __all__ = [
@@ -122,13 +128,15 @@ EMPTY_ANSWER_TEXT: Final[str] = "Studio returned an empty answer."
 #: Suffix appended when the stored or delivered text had to be cut.
 TRUNCATED_SUFFIX: Final[str] = "\n(truncated)"
 
-#: The Bot API message-text ceiling (4096). ``telegram.message_chunk_chars`` is validated
-#: at or below it; this constant is the wiring-time guard, not the runtime limit.
-MAX_BOT_MESSAGE_CHARS: Final[int] = 4096
+#: The Bot API message-text ceiling (4096), owned by :mod:`.messages` (``O-8``).
+#: ``telegram.message_chunk_chars`` is validated at or below it; this constant is the
+#: wiring-time guard, not the runtime limit.
+MAX_BOT_MESSAGE_CHARS: Final[int] = TELEGRAM_MAX_MESSAGE_CHARS
 
-#: How many ``message_chunk_chars`` pieces one answer may become before it is cut. P3-5
-#: owns the real back-pressure policy; this keeps one huge answer from becoming hundreds
-#: of Bot API calls.
+#: How many ``message_chunk_chars`` pieces one answer may become before it is cut, so
+#: one huge answer cannot become hundreds of Bot API calls. Kept in step with the
+#: transport's rate-limit burst: :data:`~.rate_limit.DEFAULT_BURST` is at least this,
+#: so a legitimate long answer is never throttled by our own bucket (P3-5).
 MAX_REPLY_CHUNKS: Final[int] = 8
 
 #: Fixed, per-code user sentences (§3.16 / ``SECURITY.md`` §7: short, actionable, no
@@ -217,6 +225,7 @@ def make_chat_handler(
     limits: ChatLimits | None = None,
     persona_slug: str = DEFAULT_PERSONA_SLUG,
     reply_chars: int = 4000,
+    limiter: RateLimiter | None = None,
     logger: ComponentLogger | None = None,
 ) -> HandlerCallback:
     """Build the ``/chat`` callback around the injected chat client and session store.
@@ -228,12 +237,14 @@ def make_chat_handler(
         ids: the injected id generator (Q-4.5); mints the message ids and the ``corr_id``
             of each turn.
         now: aware-UTC wall clock for ``created_at``/``received_at``; defaults to
-            :func:`_utc_now`. Monotonic deadlines are P3-5's concern, not this module's.
+            :func:`_utc_now`. Monotonic deadlines belong to :mod:`.rate_limit`.
         limits: context/prompt bounds; defaults to :class:`ChatLimits`.
         persona_slug: the persona the conversation is bound to; defaults to
             :data:`DEFAULT_PERSONA_SLUG` (``agents.default_persona``).
         reply_chars: maximum characters per delivered message —
             ``telegram.message_chunk_chars`` at the call site.
+        limiter: the transport's per-chat token bucket; every delivered piece spends
+            one token (P3-5). ``None`` sends unthrottled (tests only).
         logger: optional component logger; defaults to the ``telegram`` component.
 
     Returns:
@@ -334,7 +345,7 @@ def make_chat_handler(
             now=clock,
             content_limit=bounds.history_chars,
         )
-        await _send_answer(context, chat_id, result.content, reply_chars, log=log)
+        await _send_answer(context, chat_id, result.content, reply_chars, limiter=limiter, log=log)
         log.debug(
             _EVENT_TURN,
             corr_id=origin.corr_id,
@@ -407,41 +418,22 @@ def split_text(text: str, limit: int) -> tuple[str, ...]:
     Args:
         text: the answer to deliver; plain text, no markup (the send site passes
             ``parse_mode=None``).
-        limit: maximum characters per piece, ``1..4096`` in practice.
+        limit: maximum characters per piece, ``1..4096``.
 
     Returns:
-        The pieces, in order. Cuts prefer a paragraph boundary (``"\\n\\n"``), then a
-        line break, then a space, and fall back to a hard cut so a single unbroken
-        token still makes progress. Boundary whitespace between pieces is consumed
-        rather than duplicated. Empty text yields ``()``.
+        The pieces, in order — the documented result of
+        :func:`unsloth_remote.telegram.messages.chunk_text`, which owns the rules
+        (paragraph, newline, sentence, word, then a hard cut; no surrogate pair is
+        split; boundary whitespace is consumed; a short text is one piece).
 
-    Failure modes: :class:`ValueError` when ``limit`` is below 1.
+    Failure modes: :class:`ValueError` when ``limit`` is below 1 or above the Bot
+    API ceiling.
+
+    This name is kept as the delivery helper's historical entry point; P3-5 moved
+    the implementation to :mod:`.messages` so the chunking rules live in exactly
+    one place.
     """
-    if int(limit) < 1:
-        raise ValueError("limit must be >= 1")
-    if not text:
-        return ()
-    chunks: list[str] = []
-    remaining = text
-    while len(remaining) > limit:
-        window = remaining[:limit]
-        cut = window.rfind("\n\n")
-        if cut <= 0:
-            cut = window.rfind("\n")
-        if cut <= 0:
-            cut = window.rfind(" ")
-        if cut <= 0:
-            chunks.append(remaining[:limit])
-            remaining = remaining[limit:]
-            continue
-        piece = remaining[:cut].rstrip()
-        if piece:
-            chunks.append(piece)
-        remaining = remaining[cut:].lstrip("\n ")
-    tail = remaining.strip("\n")
-    if tail:
-        chunks.append(tail)
-    return tuple(chunks)
+    return chunk_text(text, limit)
 
 
 # --------------------------------------------------------------------------- #
@@ -545,6 +537,7 @@ async def _send_answer(
     content: str,
     limit: int,
     *,
+    limiter: RateLimiter | None,
     log: ComponentLogger,
 ) -> None:
     """Deliver one plain-text answer, split under the Bot API ceiling.
@@ -554,22 +547,25 @@ async def _send_answer(
         chat_id: destination chat.
         content: Studio's answer text.
         limit: characters per message.
+        limiter: the transport's per-chat bucket (P3-5); one token per piece.
         log: component logger.
 
     Returns: ``None``. An empty answer becomes :data:`EMPTY_ANSWER_TEXT`. A send that
     Telegram refuses stops the remaining pieces (a failure is usually a blocked bot or a
     rate limit, where retrying immediately would only add load); it is logged without
-    any content.
+    any content. Chunking and the one bounded ``RetryAfter`` retry are
+    :func:`unsloth_remote.telegram.messages.deliver_text`'s job, reached through
+    :func:`unsloth_remote.telegram.commands.reply`.
     """
     body = content.strip()
     if not body:
-        await reply(context, chat_id, EMPTY_ANSWER_TEXT)
+        await reply(context, chat_id, EMPTY_ANSWER_TEXT, limit=limit, limiter=limiter)
         return
     budget = limit * MAX_REPLY_CHUNKS
     if len(body) > budget:
         body = body[: budget - len(TRUNCATED_SUFFIX)].rstrip() + TRUNCATED_SUFFIX
     for piece in split_text(body, limit):
-        if not await reply(context, chat_id, piece):
+        if not await reply(context, chat_id, piece, limit=limit, limiter=limiter):
             log.warning("telegram.chat_reply_failed", outcome="failed")
             return
 

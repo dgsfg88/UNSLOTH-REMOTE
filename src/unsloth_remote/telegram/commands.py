@@ -14,12 +14,17 @@ Everything is **plain text** (no ``parse_mode``, previews disabled — ``docs/IN
 §4.8.7 L-4) and reachable only after the allowlist gate in
 :mod:`unsloth_remote.telegram.bot` plus that module's per-handler re-check.
 
+Delivery (task P3-5) goes through :func:`reply`, which is a thin wrapper over
+:func:`unsloth_remote.telegram.messages.deliver_text`: every command reply is split
+under ``telegram.message_chunk_chars`` and spends one token of the transport's
+per-chat bucket. The renderers in this module already cap their own text well
+below one message (``MAX_STATUS_CHARS``/``MAX_HELP_CHARS`` = 3500), so in practice
+a command answers in one message; the wrapper is what guarantees that, not each
+renderer.
+
 An unknown command is answered by :func:`unknown_command`, registered as
 ``MessageHandler(filters.COMMAND)`` *after* the known commands: one fixed hint
 (:data:`UNKNOWN_COMMAND_TEXT`) that never quotes what the user sent.
-
-There is deliberately **no general text handler** yet: a plain message is not routed
-anywhere until P3-4 adds the chat path, so the bot cannot silently drop or answer one.
 """
 
 from __future__ import annotations
@@ -37,6 +42,8 @@ from unsloth_remote.config import TelegramSettings
 from unsloth_remote.monitoring.health import HealthSnapshot
 
 from .access import AccessPolicy
+from .messages import DEFAULT_CHUNK_CHARS, SleepFn, deliver_text
+from .rate_limit import RateLimiter
 from .registry import CommandRegistry, HandlerCallback
 
 __all__ = [
@@ -112,35 +119,48 @@ class HealthProbe(Protocol):
         ...
 
 
-async def reply(context: ContextTypes.DEFAULT_TYPE, chat_id: int | None, text: str) -> bool:
-    """Send one plain-text message and report whether Telegram accepted it.
+async def reply(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int | None,
+    text: str,
+    *,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
+    sleep: SleepFn | None = None,
+) -> bool:
+    """Deliver one plain-text message, chunked and rate limited (P3-5).
 
     Args:
         context: the handler context (its ``bot`` is the transport).
         chat_id: destination chat; ``None`` is a no-op.
         text: already-rendered plain text, never a raw exception or a secret.
+        limit: characters per message; ``telegram.message_chunk_chars`` at the
+            wiring site. A body longer than this is delivered as several messages.
+        limiter: the transport's per-chat token bucket. ``None`` sends unthrottled;
+            :mod:`.bot` passes its limiter everywhere except the refusal path,
+            whose own throttle already owns that rule.
+        sleep: wait function for a bounded flood retry; defaults to
+            :func:`asyncio.sleep`. Tests inject a recorder so nothing really sleeps.
 
     Returns:
-        ``True`` when the send succeeded, ``False`` for a missing chat or a Telegram
-        failure. A failure is a normal outcome (§4.2.8: ports do not raise for it) and
-        is left to the caller to log. ``parse_mode`` is passed explicitly as ``None``,
-        so a future bot-level default cannot turn a plain-text message into HTML or
-        Markdown (L-4).
+        ``True`` when Telegram accepted every piece, ``False`` for a missing chat,
+        an empty body, a bucket refusal or a transport failure. A failure is a
+        normal outcome (§4.2.8: ports do not raise for it) and is left to the
+        caller to log.
 
     Failure modes: none surfaced; :class:`asyncio.CancelledError` propagates.
+    ``parse_mode`` is always ``None`` (:func:`unsloth_remote.telegram.messages.deliver_text`
+    passes it explicitly), so a future bot-level default cannot turn a plain-text
+    message into HTML or Markdown (L-4).
     """
-    if chat_id is None or not text:
-        return False
-    try:
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode=None,
-            disable_web_page_preview=True,
-        )
-    except Exception:  # noqa: BLE001 - a failed reply is reported, never raised
-        return False
-    return True
+    return await deliver_text(
+        context.bot,
+        chat_id,
+        text,
+        limit=limit,
+        limiter=limiter,
+        sleep=sleep,
+    )
 
 
 def status_text(snapshot: HealthSnapshot, *, poller: str | None = None) -> str:
@@ -209,25 +229,40 @@ async def read_health(
         return None
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def start_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
+) -> None:
     """Handle ``/start``: one static paragraph.
 
     Args:
         update: the incoming update (its chat is the reply target).
         context: the handler context.
+        limit: characters per delivered message (P3-5 chunking).
+        limiter: the transport's per-chat bucket; ``None`` sends unthrottled.
 
     Returns: ``None``. Failure modes: none surfaced.
     """
-    await reply(context, _chat_id(update), START_TEXT)
+    await reply(context, _chat_id(update), START_TEXT, limit=limit, limiter=limiter)
 
 
-def make_help_handler(registry: CommandRegistry) -> HandlerCallback:
+def make_help_handler(
+    registry: CommandRegistry,
+    *,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
+) -> HandlerCallback:
     """Build the ``/help`` callback around the live command registry.
 
     Args:
         registry: the registry the transport registers its commands in. The text is
             rendered **at call time**, so ``/help`` always matches the handlers that
             are actually wired — including ``/help`` itself.
+        limit: characters per delivered message (P3-5 chunking).
+        limiter: the transport's per-chat bucket; ``None`` sends unthrottled.
 
     Returns:
         A handler callback with the ``python-telegram-bot`` signature.
@@ -236,24 +271,32 @@ def make_help_handler(registry: CommandRegistry) -> HandlerCallback:
     """
 
     async def _help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        await reply(context, _chat_id(update), registry.help_text())
+        await reply(context, _chat_id(update), registry.help_text(), limit=limit, limiter=limiter)
 
     return _help
 
 
-async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+async def unknown_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    *,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
+) -> None:
     """Handle any ``/command`` the registry does not know: one fixed hint.
 
     Args:
         update: the incoming update (only its chat is read).
         context: the handler context.
+        limit: characters per delivered message (P3-5 chunking).
+        limiter: the transport's per-chat bucket; ``None`` sends unthrottled.
 
     Returns:
         ``None``. The answer is :data:`UNKNOWN_COMMAND_TEXT` verbatim: the message text
         is never read, so nothing the sender typed can be echoed, and no Studio, media
         or approval code is reached (§4.8.7). Failure modes: none surfaced.
     """
-    await reply(context, _chat_id(update), UNKNOWN_COMMAND_TEXT)
+    await reply(context, _chat_id(update), UNKNOWN_COMMAND_TEXT, limit=limit, limiter=limiter)
 
 
 def accepted_user_count(access: AccessPolicy) -> int:
@@ -332,6 +375,8 @@ def make_settings_handler(
     access: AccessPolicy,
     *,
     poller_state: Callable[[], str] | None = None,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
 ) -> HandlerCallback:
     """Build the ``/settings`` callback around the injected settings snapshot.
 
@@ -339,6 +384,8 @@ def make_settings_handler(
         settings: the immutable ``telegram`` section this transport runs with.
         access: the allowlist policy, used only for the accepted-user count.
         poller_state: optional callable returning the transport's polling state.
+        limit: characters per delivered message (P3-5 chunking).
+        limiter: the transport's per-chat bucket; ``None`` sends unthrottled.
 
     Returns:
         A handler callback with the ``python-telegram-bot`` signature.
@@ -353,7 +400,13 @@ def make_settings_handler(
                 poller = poller_state()
             except Exception:  # noqa: BLE001 - a status label cannot fail the reply
                 poller = None
-        await reply(context, _chat_id(update), settings_text(settings, access, poller=poller))
+        await reply(
+            context,
+            _chat_id(update),
+            settings_text(settings, access, poller=poller),
+            limit=limit,
+            limiter=limiter,
+        )
 
     return _settings
 
@@ -363,6 +416,8 @@ def make_status_handler(
     *,
     poller_state: Callable[[], str] | None = None,
     timeout_s: float = STATUS_TIMEOUT_S,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
 ) -> HandlerCallback:
     """Build the ``/status`` callback around an injected health probe.
 
@@ -371,6 +426,8 @@ def make_status_handler(
             command answer that no health source is wired, rather than fake one.
         poller_state: optional callable returning the transport's polling state.
         timeout_s: probe budget passed to :func:`read_health`.
+        limit: characters per delivered message (P3-5 chunking).
+        limiter: the transport's per-chat bucket; ``None`` sends unthrottled.
 
     Returns:
         A handler callback with the ``python-telegram-bot`` signature.
@@ -381,11 +438,11 @@ def make_status_handler(
     async def _status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         chat_id = _chat_id(update)
         if health is None:
-            await reply(context, chat_id, _NO_HEALTH_TEXT)
+            await reply(context, chat_id, _NO_HEALTH_TEXT, limit=limit, limiter=limiter)
             return
         snapshot = await read_health(health, timeout_s=timeout_s)
         if snapshot is None:
-            await reply(context, chat_id, _HEALTH_FAILED_TEXT)
+            await reply(context, chat_id, _HEALTH_FAILED_TEXT, limit=limit, limiter=limiter)
             return
         poller = None
         if poller_state is not None:
@@ -393,7 +450,9 @@ def make_status_handler(
                 poller = poller_state()
             except Exception:  # noqa: BLE001 - a status label cannot fail the reply
                 poller = None
-        await reply(context, chat_id, status_text(snapshot, poller=poller))
+        await reply(
+            context, chat_id, status_text(snapshot, poller=poller), limit=limit, limiter=limiter
+        )
 
     return _status
 
