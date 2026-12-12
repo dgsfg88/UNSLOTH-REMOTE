@@ -60,18 +60,18 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
 | P4-0 | Promote httpx to runtime dependency | devops-engineer | done | httpx 0.28.1; commit `6e476a5` |
-| P4-0b | MCP SDK + ASGI server dependency | devops-engineer | in_progress | P4-0; task in `docs/tasks/P4-0b.md` |
+| P4-0b | MCP SDK + ASGI server dependency | devops-engineer | done | mcp 2.3.0, uvicorn 0.56.0; commit `c9b8a67` |
 | P4-1 | Studio HTTP client foundation | unsloth-integration-engineer | done | 1545 tests; commit `f89ea64` |
 | P4-2 | Models catalog + loaded state (read-only) | unsloth-integration-engineer | done | 1602 tests; commit `04f8cfd` |
 | P4-2b | Controlled load/unload probe and mutation API | unsloth-integration-engineer | todo | P4-2; requires owner-approved mutation test |
-| P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration-engineer | in_progress | P4-1, P4-2; task in `docs/tasks/P4-3.md` |
+| P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration-engineer | done | 1664 tests; commit `ac54732` |
 | P4-4 | Jobs/training status read paths | unsloth-integration-engineer | todo | P4-1 |
 | P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |
 | P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | todo | P4-1..P4-4 |
 | P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
-| P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | todo | P2-5, P3-3, P1-8 |
-| P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer + telegram + security + media | todo | P4-8 |
-| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | unsloth-integration-engineer + QA | todo | P4-9 |
+| P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | in_progress | P4-0b, P1-8, P2-5; task in `docs/tasks/P4-8-9.md` |
+| P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | in_progress | P4-8; same task |
+| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | unsloth-integration-engineer + QA | todo | P4-8/9 |
 
 ## Phase 8 — Release (parallel workstream)
 
