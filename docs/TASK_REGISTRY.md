@@ -76,7 +76,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
-| P8-3a | Packaging/install skeleton: config templates, scripts, docs | devops-engineer | in_progress | P2-5, P3-1b; task in `docs/tasks/P8-3a.md` |
+| P8-3a | Packaging/install skeleton: config templates, scripts, docs | devops-engineer | done | dry-run + syntax checks; commit `e63ba30` |
 | P8-3b | Console entry point, dependency audit, final packaging | devops-engineer | todo | P8-3a |
 | P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | todo | P8-3b |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-4 |
@@ -107,4 +107,5 @@ explicit path scope at that time.
 | 2026-12-12 | P2-3 accepted | orchestrator | 38 payloads, bounded bus/latch/journal; 815 tests; commit `1501eac`; reason_code v1.0d |
 | 2026-12-12 | P2-4 accepted | orchestrator | JSON logs, redaction, health; 943 tests; commit `f46c0d9`; B-2 uses gateway.log_message_bodies, B-3 component+origin_module, B-4 Clock/Ids to P2-5, B-6 cap constant |
 | 2026-12-12 | P2-5 accepted | orchestrator | Runtime lifecycle + Clock/Ids; 1029 tests; commit `7da445d`; app.started later, secret seam P2-1b, health loop P4-6, process-level restart |
+| 2026-12-12 | P8-3a accepted | orchestrator | Config templates + Windows/Linux installers + docs; commit `e63ba30`; no service/autostart yet |
 | 2026-12-12 | Phase 2 complete | orchestrator | 1259 passed, 3 skipped; 92% coverage; tag `phase-2`; Phase 3 Telegram starts |
