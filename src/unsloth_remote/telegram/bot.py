@@ -1,0 +1,891 @@
+"""Telegram transport bootstrap: long polling, gate, dedupe, shutdown (task P3-1).
+
+What this module owns
+---------------------
+
+* One ``python-telegram-bot`` 22.x :class:`~telegram.ext.Application`, built **only**
+  from ``telegram.bot_token`` and driven by **outbound long polling**. No webhook is
+  ever set; ``telegram.webhook_url`` is refused (config already forbids it) and the
+  polling bootstrap deletes any webhook left on the bot account.
+* A handler-group ``-1`` gate: ``update_id`` dedupe → allowlist → chat scope. Nothing
+  else runs for a rejected update, and an unknown user gets one short refusal.
+* ``/start``, ``/help``, ``/status``; no general text handler yet (P3-4).
+* A redacted error handler and a bounded shutdown: stop polling, let ``Application``
+  drain, cancel leftover handler tasks, close the Application. Every step is
+  idempotent, so a second ``stop()`` is a no-op and a second ``start()`` while running
+  does nothing.
+
+Reconnection
+------------
+
+``docs/tasks/P3-1.md`` asks for PTB-driven reconnection with a bounded log policy.
+PTB's polling loop retries a failed ``getUpdates`` indefinitely with an exponential
+backoff capped at 30 s (and honours ``RetryAfter``), and only the initial bootstrap
+(delete-webhook / allowed-updates) is bounded here (``POLL_BOOTSTRAP_RETRIES``). Every
+retry reaches :meth:`TelegramBot.on_poll_error`, which records ``backoff`` for health
+and logs a redacted ``error_code`` — never the exception text and never the token. A
+supervised *process* restart is out of scope (P3-5 owns the reconnection policy).
+
+Known limits of this task
+-------------------------
+
+``telegram.poll_limit`` is validated by config but not plumbed: PTB 22's
+``Updater.start_polling`` has no ``limit`` parameter and the Bot API default is
+already 100, which is the configured default. Revisiting it belongs to P3-5.
+
+Token handling
+--------------
+
+The token is read from :class:`pydantic.SecretStr` exactly once, inside
+:func:`build_application`, and handed straight to the PTB builder. It is never stored
+in a log field, never formatted into an error and never included in a refusal or notice
+string; the logging pipeline additionally masks its exact value (§4.8.5). Building the
+application also raises the ``telegram`` library logger's floor to WARNING, because
+PTB's DEBUG output includes the base URL (which embeds the token) — see
+:func:`_harden_library_logging`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable, Sequence
+from enum import StrEnum
+from typing import Any, Final, Protocol
+
+from telegram import Update
+from telegram.error import (
+    BadRequest,
+    Conflict,
+    Forbidden,
+    InvalidToken,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+    TimedOut,
+)
+from telegram.ext import (
+    Application,
+    ApplicationHandlerStop,
+    CommandHandler,
+    ContextTypes,
+    TypeHandler,
+)
+
+from unsloth_remote.config import (
+    CONFIG_INVALID,
+    CONFIG_SECRET_MISSING,
+    SECRET_TELEGRAM_BOT_TOKEN,
+    ConfigError,
+    TelegramSettings,
+)
+from unsloth_remote.errors import ALL_ERROR_CODES, UnslothRemoteError
+from unsloth_remote.monitoring.ids import SystemIdGenerator
+from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
+from unsloth_remote.ports import IdGenerator, IdKind
+
+from .access import AccessDecision, AccessPolicy, RefusalThrottle
+from .commands import (
+    REFUSAL_TEXT,
+    HandlerCallback,
+    HealthProbe,
+    help_command,
+    make_status_handler,
+    reply,
+    start_command,
+)
+from .dedupe import UpdateDeduper
+from .tasks import HandlerTasks
+
+__all__ = [
+    "ALLOWED_UPDATES",
+    "APPLICATION_ERROR_CODE",
+    "POLL_BOOTSTRAP_RETRIES",
+    "BotState",
+    "TelegramBot",
+    "build_application",
+    "error_code_for",
+]
+
+#: Update kinds this phase asks Telegram for. P3-3 adds ``callback_query`` together
+#: with the inline-keyboard handlers, so a tap is never delivered without a handler.
+ALLOWED_UPDATES: Final[tuple[str, ...]] = ("message",)
+
+#: Bounded bootstrap attempts (delete-webhook + allowed-updates). The long-poll loop
+#: itself retries forever with its own capped backoff; only this first phase must not
+#: block a startup indefinitely.
+POLL_BOOTSTRAP_RETRIES: Final[int] = 3
+
+#: Default error code for a handler failure that is neither an ``UnslothRemoteError``
+#: nor a Telegram transport error.
+APPLICATION_ERROR_CODE: Final[str] = "internal"
+
+_POLL_RUNNING: Final[str] = "running"
+_POLL_BACKOFF: Final[str] = "backoff"
+_POLL_STOPPED: Final[str] = "stopped"
+
+#: The library logger whose DEBUG output can contain the bot token (see
+#: :func:`_harden_library_logging`), and the floor this transport keeps.
+_PTB_LOGGER_NAME: Final[str] = "telegram"
+_PTB_LOG_FLOOR: Final[int] = logging.WARNING
+
+_NOTICE_TEMPLATE: Final[str] = (
+    "Something went wrong while handling that request. Reference: {corr_id}"
+)
+
+_LOG: Final[ComponentLogger] = get_logger("telegram")
+
+
+class BotState(StrEnum):
+    """Lifecycle state of one :class:`TelegramBot` (mirrors ``RuntimePhase``)."""
+
+    CREATED = "created"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    FAILED = "failed"
+
+
+class PollingUpdater(Protocol):
+    """The slice of ``telegram.ext.Updater`` this transport drives."""
+
+    @property
+    def running(self) -> bool:
+        """Whether the updater is polling right now."""
+        ...
+
+    async def start_polling(
+        self,
+        *,
+        poll_interval: float = 0.0,
+        timeout: int = 10,  # noqa: ASYNC109 - PTB names the long-poll hold "timeout"
+        bootstrap_retries: int = 0,
+        allowed_updates: Sequence[str] | None = None,
+        drop_pending_updates: bool | None = None,
+        error_callback: Callable[[TelegramError], None] | None = None,
+    ) -> object:
+        """Start long polling and return the update queue (ignored here)."""
+        ...
+
+    async def stop(self) -> None:
+        """Stop polling and wait for the polling task."""
+        ...
+
+
+class ApplicationLike(Protocol):
+    """The slice of ``telegram.ext.Application`` this transport needs.
+
+    Declared as a protocol so a unit test can drive the lifecycle with a fake whose
+    methods only record calls: no socket, no token validation, no event loop policy.
+    """
+
+    @property
+    def updater(self) -> PollingUpdater | None:
+        """The polling updater, or ``None`` when the application has none."""
+        ...
+
+    @property
+    def running(self) -> bool:
+        """Whether the application is running."""
+        ...
+
+    @property
+    def bot(self) -> Any:
+        """The bot used by handlers."""
+        ...
+
+    async def initialize(self) -> None:
+        """Fetch bot identity and prepare the application."""
+        ...
+
+    async def start(self) -> None:
+        """Start the update processor."""
+        ...
+
+    async def stop(self) -> None:
+        """Stop fetching updates and drain the queue."""
+        ...
+
+    async def shutdown(self) -> None:
+        """Close the bot and the updater."""
+        ...
+
+    def add_handler(self, handler: Any, group: int = 0) -> None:
+        """Register one handler in a group."""
+        ...
+
+    def add_error_handler(self, callback: Any, block: bool = True) -> None:
+        """Register the application-level error handler."""
+        ...
+
+
+def build_application(settings: TelegramSettings) -> ApplicationLike:
+    """Build the real ``python-telegram-bot`` application for long polling.
+
+    Args:
+        settings: the validated ``telegram`` section. ``bot_token`` must be set; the
+            owner ids and allowlist are enforced by :class:`AccessPolicy`, not here.
+
+    Returns:
+        An uninitialised :class:`~telegram.ext.Application` with
+        ``concurrent_updates(False)``: updates are processed one at a time, which keeps
+        ordering and the "one refusal per unknown user" rule deterministic for a
+        single-owner bot. Building performs no network I/O.
+
+    Failure modes:
+        :class:`~unsloth_remote.config.ConfigError` ``config_secret_missing`` when the
+        token is absent — a value-free error that never echoes the token.
+    """
+    token = _bot_token(settings)
+    _harden_library_logging()
+    return Application.builder().token(token).concurrent_updates(False).build()
+
+
+def _harden_library_logging() -> None:
+    """Raise PTB's own log floor to WARNING so its DEBUG URL line never leaks the token.
+
+    ``telegram.Bot`` logs ``"Set Bot API URL: <base url>"`` at DEBUG, and the base URL
+    embeds ``https://api.telegram.org/bot<token>``. That is the one place the Bot API
+    client could put the token into a *log* line, so the transport (the only owner of
+    the bot token) raises the library logger's floor once, before the bot exists.
+
+    The floor is never lowered: a deployment that deliberately set ``telegram`` to
+    ERROR keeps it. Our own records are redacted by ``monitoring/redaction.py``
+    independently of this line.
+
+    Returns: ``None``. Failure modes: none.
+    """
+    logger = logging.getLogger(_PTB_LOGGER_NAME)
+    if logger.level == logging.NOTSET or logger.level < _PTB_LOG_FLOOR:
+        logger.setLevel(_PTB_LOG_FLOOR)
+
+
+class TelegramBot:
+    """Own the Telegram long-polling lifecycle of one process.
+
+    Args:
+        settings: the immutable ``telegram`` settings snapshot.
+        health: optional health probe for ``/status`` (``Runtime.snapshot`` or
+            ``Runtime.health``). ``None`` makes ``/status`` say no source is wired.
+        application_factory: builds the application; defaults to
+            :func:`build_application`. Tests pass a fake.
+        ids: injected :class:`~unsloth_remote.ports.IdGenerator` (Q-4.5); used only to
+            mint the ``corr_id`` of an error record.
+        clock: monotonic seconds source for dedupe and refusal throttling.
+        dedupe: pre-built dedupe cache; defaults to one sized by
+            ``telegram.update_dedupe_ttl_s``.
+        shutdown_grace_s: how long ``stop`` may wait for PTB to drain and for leftover
+            handler tasks to unwind.
+
+    Inputs: settings plus the injected collaborators. Outputs: :meth:`start`,
+    :meth:`stop`, :attr:`state`, :attr:`poller`, :attr:`application`.
+    Failure modes: :meth:`start` raises ``config_*`` for an unusable configuration and
+    re-raises any failure of PTB initialisation after rolling back; :meth:`stop` never
+    raises for a normal failure.
+
+    Not thread-safe; one instance is driven by one asyncio loop.
+    """
+
+    __slots__ = (
+        "_access",
+        "_application",
+        "_clock",
+        "_dedupe",
+        "_factory",
+        "_health",
+        "_ids",
+        "_lock",
+        "_poll_state",
+        "_refusals",
+        "_settings",
+        "_shutdown_grace_s",
+        "_state",
+        "_tasks",
+    )
+
+    def __init__(
+        self,
+        settings: TelegramSettings,
+        *,
+        health: HealthProbe | None = None,
+        application_factory: Callable[[TelegramSettings], ApplicationLike] | None = None,
+        ids: IdGenerator | None = None,
+        clock: Callable[[], float] | None = None,
+        dedupe: UpdateDeduper | None = None,
+        shutdown_grace_s: float = 10.0,
+    ) -> None:
+        """Build an unstarted transport (see the class docstring)."""
+        self._settings = settings
+        self._health = health
+        self._factory: Callable[[TelegramSettings], ApplicationLike] = (
+            application_factory or build_application
+        )
+        self._ids = ids if ids is not None else SystemIdGenerator()
+        self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._dedupe = (
+            dedupe
+            if dedupe is not None
+            else UpdateDeduper(settings.update_dedupe_ttl_s, clock=self._clock)
+        )
+        self._refusals = RefusalThrottle(clock=self._clock)
+        self._access = AccessPolicy.from_settings(settings)
+        self._tasks = HandlerTasks()
+        self._shutdown_grace_s = max(0.0, float(shutdown_grace_s))
+        self._lock = asyncio.Lock()
+        self._application: ApplicationLike | None = None
+        self._state = BotState.CREATED
+        self._poll_state = _POLL_STOPPED
+
+    # -- inspection --------------------------------------------------------- #
+
+    @property
+    def settings(self) -> TelegramSettings:
+        """The immutable settings snapshot this transport was built with."""
+        return self._settings
+
+    @property
+    def access(self) -> AccessPolicy:
+        """The allowlist/chat policy the gate enforces."""
+        return self._access
+
+    @property
+    def state(self) -> BotState:
+        """The lifecycle state."""
+        return self._state
+
+    @property
+    def poller(self) -> str:
+        """The ``TelegramHealth.poller`` token: ``running``, ``backoff`` or ``stopped``."""
+        if self._state is BotState.RUNNING:
+            return self._poll_state
+        return _POLL_STOPPED
+
+    @property
+    def application(self) -> ApplicationLike | None:
+        """The built application, or ``None`` before :meth:`start` / after :meth:`stop`."""
+        return self._application
+
+    def build(self) -> ApplicationLike:
+        """Build the application and register this phase's handlers, without starting it.
+
+        Returns:
+            The application, carrying the group ``-1`` gate, the three commands and the
+            error handler.
+
+        Failure modes: whatever the factory or PTB handler registration raises. Nothing
+        is cached when registration fails, so a retry rebuilds cleanly.
+        """
+        return self._ensure_application()
+
+    @property
+    def dedupe(self) -> UpdateDeduper:
+        """The update-id cache in use (exposed for diagnostics and tests)."""
+        return self._dedupe
+
+    # -- lifecycle ---------------------------------------------------------- #
+
+    async def start(self) -> None:
+        """Build, initialise and start long polling.
+
+        Inputs: none.
+        Outputs: ``None``; :attr:`state` becomes ``running`` and :attr:`poller`
+        ``running`` on success.
+
+        Failure modes:
+            * :class:`~unsloth_remote.config.ConfigError` for a disabled transport, a
+              missing owner/token or a configured webhook URL (long polling only).
+            * Any exception from PTB initialisation; the application is rolled back
+              first and :attr:`state` is left ``failed``.
+            * ``internal`` when called while already starting, stopping, stopped or
+              failed; calling it again while ``running`` is a no-op.
+            * Propagates :class:`asyncio.CancelledError` after the same rollback.
+        """
+        async with self._lock:
+            if self._state is BotState.RUNNING:
+                return
+            if self._state is not BotState.CREATED:
+                raise _internal(f"start() is refused from state {self._state.value!r}")
+            self._require_startable()
+            self._state = BotState.STARTING
+            try:
+                application = self._ensure_application()
+                await application.initialize()
+                await application.start()
+                updater = application.updater
+                if updater is None:  # pragma: no cover - defensive: builder always adds one
+                    raise _internal("long polling requires an updater")
+                await updater.start_polling(
+                    timeout=self._settings.poll_timeout_s,
+                    bootstrap_retries=POLL_BOOTSTRAP_RETRIES,
+                    allowed_updates=list(ALLOWED_UPDATES),
+                    drop_pending_updates=self._settings.drop_pending_updates,
+                    error_callback=self.on_poll_error,
+                )
+            except BaseException as exc:
+                # BaseException: a cancellation must also close what it opened.
+                await self._rollback_start()
+                self._state = BotState.FAILED
+                _LOG.error(
+                    "telegram.start_failed", exc=_as_exception(exc), error_code=error_code_for(exc)
+                )
+                raise
+            self._state = BotState.RUNNING
+            self._poll_state = _POLL_RUNNING
+            _LOG.info(
+                "telegram.started",
+                poll_timeout_s=self._settings.poll_timeout_s,
+                drop_pending_updates=self._settings.drop_pending_updates,
+                allowed_updates=",".join(ALLOWED_UPDATES),
+                dedupe_ttl_s=self._dedupe.ttl_s,
+                allow_multiple_users=self._settings.allow_multiple_users,
+                allowlist_size=len(self._access.allowed_user_ids),
+                bootstrap_retries=POLL_BOOTSTRAP_RETRIES,
+            )
+
+    async def stop(self) -> None:
+        """Stop polling, cancel leftover handlers and close the application.
+
+        Inputs: none.
+        Outputs: ``None``; :attr:`state` becomes ``stopped`` and :attr:`application`
+        ``None``.
+
+        Order: ``updater.stop`` (no new updates) → ``application.stop`` inside the
+        shutdown grace (PTB drains the queue) → cancel any handler still running →
+        ``application.shutdown``. A drain timeout is logged and does not fail shutdown,
+        because a stuck handler must not be able to keep the process alive.
+
+        Failure modes: none surfaced for a normal failure (it is logged at WARNING);
+        calling it twice, or before ``start``, is a no-op. Propagates
+        :class:`asyncio.CancelledError`.
+        """
+        async with self._lock:
+            if self._state in (BotState.STOPPED, BotState.STOPPING):
+                return
+            application, self._application = self._application, None
+            if self._state is BotState.CREATED or application is None:
+                self._state = BotState.STOPPED
+                self._poll_state = _POLL_STOPPED
+                return
+            self._state = BotState.STOPPING
+            _LOG.info(
+                "telegram.stopping", poller=self._poll_state, active_handlers=self._tasks.active
+            )
+            try:
+                cancelled = await self._teardown(application)
+            except asyncio.CancelledError:
+                # A cancelled shutdown stays retryable: the application goes back on the
+                # instance so the next stop() runs the remaining closers instead of
+                # returning on a half-stopped transport.
+                self._application = application
+                self._state = BotState.FAILED
+                raise
+            self._poll_state = _POLL_STOPPED
+            self._state = BotState.STOPPED
+            _LOG.info("telegram.stopped", cancelled_handlers=cancelled)
+
+    async def _teardown(self, application: ApplicationLike) -> int:
+        """Stop polling, drain, cancel leftover handlers and close the application.
+
+        Args:
+            application: the application to close; the caller already detached it.
+
+        Returns:
+            The number of handler tasks that had to be cancelled.
+
+        Failure modes: none surfaced for normal failures (each is logged and the next
+        step still runs, because a stuck handler must not keep the process alive);
+        propagates :class:`asyncio.CancelledError`.
+        """
+        updater = application.updater
+        if updater is not None:
+            try:
+                await updater.stop()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - shutdown must reach the close step
+                _LOG.warning("telegram.updater_stop_failed")
+
+        try:
+            async with asyncio.timeout(self._shutdown_grace_s):
+                if _is_running(application):
+                    await application.stop()
+        except TimeoutError:
+            _LOG.warning(
+                "telegram.drain_timeout",
+                grace_s=self._shutdown_grace_s,
+                active_handlers=self._tasks.active,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - shutdown must reach the close step
+            _LOG.warning("telegram.application_stop_failed")
+
+        cancelled = await self._tasks.cancel_all(timeout_s=self._shutdown_grace_s)
+        if cancelled:
+            _LOG.info("telegram.handlers_cancelled", count=cancelled)
+
+        try:
+            await application.shutdown()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - a close failure is reported, not raised
+            _LOG.warning("telegram.shutdown_failed")
+        return cancelled
+
+    # -- gate --------------------------------------------------------------- #
+
+    async def gate(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Group ``-1`` gate: dedupe, allowlist, chat scope.
+
+        Args:
+            update: any incoming update.
+            context: the handler context.
+
+        Returns:
+            ``None`` for an accepted update.
+
+        Raises:
+            telegram.ext.ApplicationHandlerStop: always for a rejected or duplicate
+            update, so no later group can run. Never raises for a send failure.
+
+        Failure modes: none; a refusal send failure is swallowed by :func:`reply`.
+        """
+        self._poll_state = _POLL_RUNNING
+        update_id = getattr(update, "update_id", None)
+        if self._dedupe.seen(update_id):
+            _LOG.debug("telegram.update_duplicate", update_id=update_id)
+            raise ApplicationHandlerStop
+        decision = self._decide(update)
+        if decision is not AccessDecision.ALLOWED:
+            await self._refuse(update, context, decision)
+            raise ApplicationHandlerStop
+
+    async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Application-level error handler: redacted log plus one generic notice.
+
+        Args:
+            update: the update being handled, or ``None``.
+            context: the handler context; ``context.error`` is the failure.
+
+        Returns: ``None``; nothing is ever re-raised, so one bad update cannot stop the
+        polling loop. Failure modes: none surfaced (the notice send is best-effort).
+        """
+        error = getattr(context, "error", None)
+        code = error_code_for(error)
+        corr_id = self._ids.new(IdKind.CORRELATION)
+        _LOG.error(
+            "telegram.handler_failed",
+            exc=_as_exception(error),
+            error_code=code,
+            corr_id=corr_id,
+        )
+        if update is None or self._decide(update) is not AccessDecision.ALLOWED:
+            return
+        notice = _NOTICE_TEMPLATE.format(corr_id=corr_id)
+        await reply(context, _chat_id(update), notice)
+
+    def on_poll_error(self, error: TelegramError) -> None:
+        """Record one failed polling attempt (PTB's ``error_callback``).
+
+        Args:
+            error: the Telegram error PTB is about to retry.
+
+        Returns: ``None``. Failure modes: none; this runs inside PTB's retry loop, which
+        aborts if the callback raises, so it cannot raise.
+
+        The loop keeps retrying (PTB backoff, cap 30 s); this method only records
+        ``backoff`` for health and logs a value-free ``error_code``. A terminal
+        ``InvalidToken`` is logged at ERROR because no retry can fix it.
+        """
+        self._poll_state = _POLL_BACKOFF
+        code = error_code_for(error)
+        if isinstance(error, InvalidToken):
+            _LOG.error("telegram.poll_failed", error_code=code, retryable=False)
+            return
+        _LOG.warning("telegram.poll_error", error_code=code, retryable=True)
+
+    # -- internals ---------------------------------------------------------- #
+
+    def _require_startable(self) -> None:
+        """Refuse a configuration the transport cannot safely run.
+
+        Failure modes:
+            * ``config_invalid`` for a disabled transport, a missing owner identity or
+              a non-null ``telegram.webhook_url`` (long polling only).
+            * ``config_secret_missing`` when ``telegram.bot_token`` is absent.
+            Every message names a field and never carries a value.
+        """
+        settings = self._settings
+        if not settings.enabled:
+            raise ConfigError(
+                CONFIG_INVALID,
+                field="telegram.enabled",
+                message="the Telegram transport is disabled",
+            )
+        if settings.webhook_url is not None:
+            raise ConfigError(
+                CONFIG_INVALID,
+                field="telegram.webhook_url",
+                message="must be null: the bot uses long polling only",
+            )
+        if settings.owner_user_id is None:
+            raise ConfigError(
+                CONFIG_INVALID,
+                field="telegram.owner_user_id",
+                message="is required to start the Telegram transport",
+            )
+        if settings.owner_chat_id is None:
+            raise ConfigError(
+                CONFIG_INVALID,
+                field="telegram.owner_chat_id",
+                message="is required to start the Telegram transport",
+            )
+        if settings.bot_token is None:
+            raise ConfigError(
+                CONFIG_SECRET_MISSING,
+                field=SECRET_TELEGRAM_BOT_TOKEN,
+                message=(
+                    "required secret is not set; add it to the environment or the secret file"
+                ),
+            )
+
+    def _ensure_application(self) -> ApplicationLike:
+        """Build the application once and register the gate, commands and error handler.
+
+        Returns:
+            The application, already carrying every handler of this phase.
+
+        Failure modes: whatever the factory raises (normally a ``config_*`` error or a
+        PTB construction error). Nothing is cached when registration fails.
+
+        PTB keeps handler groups sorted ascending and runs at most one handler per
+        group, so group ``-1`` is always evaluated first: the gate cannot be reordered
+        by a later registration.
+        """
+        if self._application is not None:
+            return self._application
+        application = self._factory(self._settings)
+        application.add_handler(TypeHandler(Update, self.gate), group=-1)
+        status = make_status_handler(self._health, poller_state=lambda: self.poller)
+        application.add_handler(CommandHandler("start", self._guarded(start_command)))
+        application.add_handler(CommandHandler("help", self._guarded(help_command)))
+        application.add_handler(CommandHandler("status", self._guarded(status)))
+        application.add_error_handler(self.on_error)
+        self._application = application
+        return application
+
+    def _guarded(self, handler: HandlerCallback) -> HandlerCallback:
+        """Wrap a command handler with a second allowlist check and task tracking.
+
+        Args:
+            handler: the command callback.
+
+        Returns:
+            A callback that refuses a non-allowlisted update *before* the handler runs
+            and registers the current task so :meth:`stop` can cancel it.
+
+        The gate in group ``-1`` already refused such an update; this is defence in
+        depth for a handler registered later or by a future phase (§4.1.2 rule "the
+        allowlist is enforced before any handler logic").
+        """
+
+        async def _run(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+            decision = self._decide(update)
+            if decision is not AccessDecision.ALLOWED:
+                await self._refuse(update, context, decision)
+                raise ApplicationHandlerStop
+            with self._tasks.track_current():
+                await handler(update, context)
+
+        return _run
+
+    def _decide(self, update: object) -> AccessDecision:
+        """Apply the access policy to one update.
+
+        Args:
+            update: any object with ``effective_user``/``effective_chat`` attributes.
+
+        Returns:
+            The :class:`AccessDecision`; a missing attribute counts as a missing
+            identity. Failure modes: none.
+        """
+        user = getattr(update, "effective_user", None)
+        chat = getattr(update, "effective_chat", None)
+        return self._access.permits(
+            user_id=getattr(user, "id", None),
+            chat_id=getattr(chat, "id", None),
+            chat_type=getattr(chat, "type", None),
+            is_bot=bool(getattr(user, "is_bot", False)),
+        )
+
+    async def _refuse(
+        self, update: object, context: ContextTypes.DEFAULT_TYPE, decision: AccessDecision
+    ) -> None:
+        """Log one rejected update and, for an unknown user, send one short refusal.
+
+        Args:
+            update: the rejected update.
+            context: the handler context (its bot answers the refusal).
+            decision: the policy verdict that caused the rejection.
+
+        Returns: ``None``. Failure modes: none; a send failure is not raised. Only the
+        user id, the reason code and the chat type are logged — never the message text.
+        """
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
+        if decision is AccessDecision.UNKNOWN_USER:
+            _LOG.warning("telegram.unknown_user", user_id=user_id)
+            if user_id is not None and self._refusals.allow(user_id):
+                await reply(context, _chat_id(update), REFUSAL_TEXT)
+            return
+        chat = getattr(update, "effective_chat", None)
+        _LOG.warning(
+            "telegram.update_rejected",
+            reason_code=decision.value,
+            user_id=user_id,
+            chat_type=str(getattr(chat, "type", "unknown")),
+        )
+
+    async def _rollback_start(self) -> None:
+        """Best-effort teardown after a failed start.
+
+        Returns: ``None``. Failure modes: none surfaced; every step swallows its own
+        error so the original exception stays the one the caller sees. Propagates
+        :class:`asyncio.CancelledError`.
+        """
+        application, self._application = self._application, None
+        self._poll_state = _POLL_STOPPED
+        if application is None:
+            return
+        updater = application.updater
+        if updater is not None:
+            try:
+                await updater.stop()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - rollback never masks the original error
+                pass
+        try:
+            if _is_running(application):
+                await application.stop()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - rollback never masks the original error
+            pass
+        try:
+            await application.shutdown()
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - rollback never masks the original error
+            pass
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+
+
+def error_code_for(error: object) -> str:
+    """Map an exception to a §4.4.2 error code without reading its message.
+
+    Args:
+        error: the failure being classified; any object is accepted.
+
+    Returns:
+        The error's own ``code`` when it is a known taxonomy code, otherwise the
+        transport mapping (``telegram_conflict``, ``telegram_rejected``,
+        ``telegram_rate_limited``, ``telegram_payload_invalid``,
+        ``telegram_unavailable``) or ``internal``.
+
+    Failure modes: none; malformed values are ignored.
+    """
+    code = getattr(error, "code", None)
+    if isinstance(code, str) and code in ALL_ERROR_CODES:
+        return code
+    if isinstance(error, RetryAfter):
+        return "telegram_rate_limited"
+    if isinstance(error, Conflict):
+        return "telegram_conflict"
+    if isinstance(error, Forbidden):
+        return "telegram_rejected"
+    if isinstance(error, BadRequest):
+        return "telegram_payload_invalid"
+    if isinstance(error, InvalidToken):
+        return "telegram_unavailable"
+    if isinstance(error, (NetworkError, TimedOut)):
+        return "telegram_unavailable"
+    if isinstance(error, TelegramError):
+        return "telegram_unavailable"
+    return APPLICATION_ERROR_CODE
+
+
+def _bot_token(settings: TelegramSettings) -> str:
+    """Return the plain token for the PTB builder, or refuse with a value-free error.
+
+    Args:
+        settings: the ``telegram`` section.
+
+    Returns:
+        The token; it is passed straight to PTB and never stored or logged.
+
+    Failure modes:
+        :class:`~unsloth_remote.config.ConfigError` ``config_secret_missing`` when the
+        token is not configured.
+    """
+    secret = settings.bot_token
+    if secret is None:
+        raise ConfigError(
+            CONFIG_SECRET_MISSING,
+            field=SECRET_TELEGRAM_BOT_TOKEN,
+            message="required secret is not set; add it to the environment or the secret file",
+        )
+    return secret.get_secret_value()
+
+
+def _chat_id(update: object) -> int | None:
+    """Return an update's chat id, or ``None`` when it has no chat.
+
+    Args:
+        update: the incoming update.
+
+    Returns: the id or ``None``. Failure modes: none.
+    """
+    chat = getattr(update, "effective_chat", None)
+    return None if chat is None else getattr(chat, "id", None)
+
+
+def _as_exception(error: object) -> BaseException | None:
+    """Return ``error`` when it is an exception, else ``None``.
+
+    Args:
+        error: a candidate.
+
+    Returns: the exception or ``None``. Failure modes: none.
+    """
+    return error if isinstance(error, BaseException) else None
+
+
+def _is_running(application: ApplicationLike) -> bool:
+    """Report whether a PTB application is running, tolerating a fake without it.
+
+    Args:
+        application: the application-like object.
+
+    Returns: the ``running`` flag, ``False`` when absent. Failure modes: none.
+    """
+    return bool(getattr(application, "running", False))
+
+
+def _internal(message: str) -> Exception:
+    """Build the ``internal`` error used for a lifecycle misuse.
+
+    Args:
+        message: one plain sentence naming the state, never a value.
+
+    Returns:
+        An :class:`~unsloth_remote.errors.UnslothRemoteError` with code ``internal``.
+        Failure modes: none.
+    """
+    return UnslothRemoteError(APPLICATION_ERROR_CODE, message=message)
