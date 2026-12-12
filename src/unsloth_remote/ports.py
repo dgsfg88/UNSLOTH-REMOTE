@@ -671,7 +671,7 @@ class Subscription:
     ``names`` is the closed set of event names it receives; ``dropped`` and ``errors``
     are counter reads taken from the bus (a drop is never a raise, §4.3.3).
 
-    The concrete subscription is created by ``events.events`` (P2-3), which subclasses
+    The concrete subscription is created by ``events/bus.py`` (P2-3), which subclasses
     this frozen carrier to override :meth:`close`; the base method exists so the
     contract is complete and a missing implementation fails loudly instead of silently
     leaking a queue.
@@ -689,7 +689,7 @@ class Subscription:
         detach a queue; that implementation overrides this method and never raises.
         """
         raise NotImplementedError(
-            "Subscription.close is implemented by events.events (P2-3); "
+            "Subscription.close is implemented by events/bus.py (P2-3); "
             "ports.py declares the contract only"
         )
 
@@ -1260,7 +1260,7 @@ class TelegramSender(Protocol):
 
 
 class EventBus(Protocol):
-    """In-process at-most-once event bus (§4.3). Implemented by ``events/events.py``."""
+    """In-process at-most-once event bus (§4.3). Implemented by ``events/bus.py``."""
 
     def subscribe(
         self,
