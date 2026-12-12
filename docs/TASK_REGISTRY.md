@@ -49,8 +49,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-1b | Wire TelegramBot into Runtime lifecycle | architecture-engineer | done | Runtime starts/stops bot, optional health; 1385 tests; commit `fc20248` |
 | P3-2 | Command framework + `/settings` + unknown command | telegram-engineer | done | registry + 4 real commands; 1437 tests; commit `44e214c` |
 | P3-3 | Inline approvals/questions, callbacks, replay protection | telegram-engineer | blocked | P3-1, P2-3, approvals P7 |
-| P3-4a | `/chat` handler + session mapping (ports) | telegram-engineer | in_progress | P3-1b, P4-3, P2-2; task in `docs/tasks/P3-4a.md` |
-| P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | todo | P3-4a |
+| P3-4a | `/chat` handler + session mapping (ports) | telegram-engineer | done | 1709 tests; commit `28910ac` |
+| P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | in_progress | P3-4a; task in `docs/tasks/P3-4b.md` |
 | P3-4 | Conversation/session mapping and history | telegram-engineer | blocked | P3-4a/P3-4b |
 | P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | todo | P3-1 |
 | P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
