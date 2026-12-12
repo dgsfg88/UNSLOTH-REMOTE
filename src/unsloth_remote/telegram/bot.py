@@ -10,9 +10,10 @@ What this module owns
 * A handler-group ``-1`` gate: ``update_id`` dedupe → allowlist → chat scope. Nothing
   else runs for a rejected update, and an unknown user gets one short refusal.
 * The command surface as a registry (:mod:`.registry`): ``/start``, ``/help``,
-  ``/status``, ``/settings``, plus a trailing ``MessageHandler(filters.COMMAND)`` that
-  answers any other command with one fixed hint. There is no general text handler yet
-  (P3-4).
+  ``/status``, ``/settings``, plus ``/chat`` **when** a Studio chat client and a session
+  store are injected (P3-4a) and a trailing ``MessageHandler(filters.COMMAND)`` that
+  answers any other command with one fixed hint. There is still no general text handler:
+  a plain message is not routed anywhere, so the bot cannot silently drop or answer one.
 * A redacted error handler and a bounded shutdown: stop polling, let ``Application``
   drain, cancel leftover handler tasks, close the Application. Every step is
   idempotent, so a second ``stop()`` is a no-op and a second ``start()`` while running
@@ -54,6 +55,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
@@ -88,9 +90,10 @@ from unsloth_remote.config import (
 from unsloth_remote.errors import ALL_ERROR_CODES, UnslothRemoteError
 from unsloth_remote.monitoring.ids import SystemIdGenerator
 from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
-from unsloth_remote.ports import IdGenerator, IdKind
+from unsloth_remote.ports import IdGenerator, IdKind, SessionStore, StudioChatClient
 
 from .access import AccessDecision, AccessPolicy, RefusalThrottle
+from .chat import CHAT_DESCRIPTION, DEFAULT_PERSONA_SLUG, ChatLimits, make_chat_handler
 from .commands import (
     HELP_DESCRIPTION,
     REFUSAL_TEXT,
@@ -290,6 +293,15 @@ class TelegramBot:
             ``telegram.update_dedupe_ttl_s``.
         shutdown_grace_s: how long ``stop`` may wait for PTB to drain and for leftover
             handler tasks to unwind.
+        chat: optional Studio chat port (§4.2.4). ``/chat`` is registered only when this
+            **and** ``sessions`` are both supplied; the command is absent otherwise,
+            because a handler without a backend could only lie (P3-4a).
+        sessions: optional session/message port (§4.2.7); the other half of ``/chat``.
+        persona_slug: the persona a plain ``/chat`` conversation is bound to; defaults to
+            ``agents.default_persona``'s default.
+        chat_limits: context bounds for one turn; defaults to :class:`ChatLimits`.
+        now: aware-UTC wall clock injected into ``/chat`` (message timestamps and
+            ``Origin.received_at``); defaults to ``datetime.now(UTC)``.
 
     Inputs: settings plus the injected collaborators. Outputs: :meth:`start`,
     :meth:`stop`, :attr:`state`, :attr:`poller`, :attr:`application`.
@@ -303,6 +315,8 @@ class TelegramBot:
     __slots__ = (
         "_access",
         "_application",
+        "_chat",
+        "_chat_limits",
         "_clock",
         "_commands",
         "_dedupe",
@@ -310,8 +324,11 @@ class TelegramBot:
         "_health",
         "_ids",
         "_lock",
+        "_now",
+        "_persona_slug",
         "_poll_state",
         "_refusals",
+        "_sessions",
         "_settings",
         "_shutdown_grace_s",
         "_state",
@@ -328,6 +345,11 @@ class TelegramBot:
         clock: Callable[[], float] | None = None,
         dedupe: UpdateDeduper | None = None,
         shutdown_grace_s: float = 10.0,
+        chat: StudioChatClient | None = None,
+        sessions: SessionStore | None = None,
+        persona_slug: str = DEFAULT_PERSONA_SLUG,
+        chat_limits: ChatLimits | None = None,
+        now: Callable[[], datetime] | None = None,
     ) -> None:
         """Build an unstarted transport (see the class docstring)."""
         self._settings = settings
@@ -337,6 +359,11 @@ class TelegramBot:
         )
         self._ids = ids if ids is not None else SystemIdGenerator()
         self._clock: Callable[[], float] = clock if clock is not None else time.monotonic
+        self._chat = chat
+        self._sessions = sessions
+        self._persona_slug = persona_slug
+        self._chat_limits = chat_limits if chat_limits is not None else ChatLimits()
+        self._now: Callable[[], datetime] = now if now is not None else _utc_now
         self._dedupe = (
             dedupe
             if dedupe is not None
@@ -707,23 +734,28 @@ class TelegramBot:
 
         Returns:
             A registry with ``/start``, ``/help``, ``/status`` and ``/settings``, each
-            wrapped by :meth:`_guarded`. Registration order is the ``/help`` order and
-            the handler order.
+            wrapped by :meth:`_guarded`, plus ``/chat`` when both the Studio chat client
+            and the session store were injected. Registration order is the ``/help``
+            order and the handler order.
 
-        Commands whose backend does not exist yet (``/chat``, ``/model``, ``/approve``,
-        ``/gpu``, …) are **not** registered: their phases add their own spec. A
-        ``available=False`` spec would be skipped by :meth:`_ensure_application` and by
-        ``/help`` — no such spec exists here (P3-2 requirement 1).
+        Commands whose backend does not exist yet (``/model``, ``/approve``, ``/gpu``, …)
+        are **not** registered: their phases add their own spec. A ``available=False``
+        spec would be skipped by :meth:`_ensure_application` and by ``/help`` — no such
+        spec exists here (P3-2 requirement 1). ``/chat`` follows the same rule with a
+        runtime condition: one missing port means no handler at all, because a command
+        without a backend could only answer with a fake (P3-4a requirement 1).
 
         The registry is frozen before it is returned: ``/help`` and the handler
         registration read the same closed table.
 
-        Failure modes: none; every handler is a closure over already-validated state.
+        Failure modes: :class:`ValueError` from a command spec or from the ``/chat``
+        wiring check (invalid persona slug or reply size) — a wiring error, raised before
+        the bot can answer anyone.
         """
         registry = CommandRegistry()
         registry.register(CommandSpec("start", START_DESCRIPTION, self._guarded(start_command)))
-        # /help renders the registry at call time, so registering it before /status and
-        # /settings is safe: by the time a user types /help, all four are present.
+        # /help renders the registry at call time, so registering it before the other
+        # commands is safe: by the time a user types /help, all of them are present.
         registry.register(
             CommandSpec("help", HELP_DESCRIPTION, self._guarded(make_help_handler(registry)))
         )
@@ -745,6 +777,24 @@ class TelegramBot:
                 ),
             )
         )
+        if self._chat is not None and self._sessions is not None:
+            registry.register(
+                CommandSpec(
+                    "chat",
+                    CHAT_DESCRIPTION,
+                    self._guarded(
+                        make_chat_handler(
+                            self._chat,
+                            self._sessions,
+                            ids=self._ids,
+                            now=self._now,
+                            limits=self._chat_limits,
+                            persona_slug=self._persona_slug,
+                            reply_chars=self._settings.message_chunk_chars,
+                        )
+                    ),
+                )
+            )
         registry.freeze()
         return registry
 
@@ -937,6 +987,16 @@ def _as_exception(error: object) -> BaseException | None:
     Returns: the exception or ``None``. Failure modes: none.
     """
     return error if isinstance(error, BaseException) else None
+
+
+def _utc_now() -> datetime:
+    """Return the current instant as an aware UTC ``datetime`` (§4.8.1).
+
+    The default wall clock of ``/chat``: it is only used for ``created_at`` and
+    ``received_at``; every deadline in this transport is monotonic (:attr:`TelegramBot`'s
+    ``clock``).
+    """
+    return datetime.now(UTC)
 
 
 def _is_running(application: ApplicationLike) -> bool:
