@@ -46,26 +46,115 @@ the Telegram bot, the media store, and the Studio-side registration.
 | S-3 | Telegram bot token | `<bot_id>:<secret>` | env `UNSLOTH_REMOTE_TELEGRAM_BOT_TOKEN` or secret file | telegram module only | logs, results, git, gateway payloads |
 | S-4 | Secret-file encryption key (only if a secret file is encrypted) | — | OS keyring / env | `security/secrets.py` | as S-1 |
 
-**S-1…S-3 MUST be pairwise distinct.** `security/secrets.py` MUST compute the
-SHA-256 of each configured value at startup and refuse to start on a collision
-(SR-06). A test constructs a config with two equal secrets and asserts the
-startup error.
+**S-1…S-3 MUST be pairwise distinct.** `security/secrets.py` computes the
+SHA-256 of each configured value at startup and refuses to start on a collision
+(SR-06). The mechanism, its env-vs-file coverage and its accepted limits are
+recorded in §1.1; the tests are in `tests/unit/security/test_secrets_distinctness.py`
+and assert `config_secret_collision` for two equal secrets.
 
 ### 1.1 Loading rules (SR-07, SR-09)
 
+Implemented by task **P2-1b** in `src/unsloth_remote/security/secrets.py`
+(`SecretFileProvider`, which satisfies `config.SecretProvider`) and
+`src/unsloth_remote/security/_win_acl.py` (the only Win32 security surface).
+Tests: `tests/unit/security/**`. Loading is fail-closed: the first violated rule
+stops startup with a typed `ConfigError`, and no error, `repr` or log record of
+the loader ever carries a secret value or a filesystem path.
+
 - Precedence: environment variable → secret file → **fail** (no built-in
-  default, no `config.yaml` fallback, no prompt).
+  default, no `config.yaml` fallback, no prompt). Environment values win inside
+  the provider too: it only fills the names the environment does not define, so
+  it can never override an environment secret.
 - `config.yaml` holds **no** secret, not even an empty placeholder with the right
   key name. A key named like a secret in YAML is a startup error.
-- Secret file lives under `secrets/` (git-ignored) with `0600` / owner-only ACL.
-  Startup MUST verify: not group/world readable (`stat` on POSIX), not
-  inheriting ACLs on Windows; refuse otherwise with an actionable message.
+- Secret file lives under `secrets/` (git-ignored), owner-only. Startup verifies
+  the ACL before any byte of content is read; a failure refuses to start with
+  `config_secret_file_permissions` (the message names `security.secret_file` and
+  the unmet rule — never the path or a value; the owner fixes it with the §1.2
+  commands).
+- File grammar is deliberately smaller than a shell's: `KEY=VALUE` lines, blank
+  lines, whole-line `#` comments and optional quotes. No expansion, no `export`,
+  no inline comment (rejected rather than absorbed), no escape processing, no
+  duplicate key, no NUL or control character. An unknown key is a startup error
+  naming the key and line. A blank value means "unset". Caps: 64 KiB per file,
+  4096 characters per value.
 - Values are read once into memory at startup; nothing re-reads them from disk
   per request (also required by the discovery rule, SR-15).
 - Secrets MUST NOT be placed in `os.environ` of a child process, in a
   dataclass that is `repr`-ed, or in a Pydantic model without
   `SecretStr`-equivalent masking. `repr`, `str`, `model_dump` and logging of a
   secret-bearing object MUST print `***`.
+
+**Owner-only ACL — Windows (SR-09).** The file's DACL may name only these
+principals: `SYSTEM` (`S-1-5-18`), `Administrators` (`S-1-5-32-544`), the file
+owner, and the two owner-resolved placeholders `CREATOR OWNER` (`S-1-3-0`) and
+`OWNER RIGHTS` (`S-1-3-4`) — both resolve to the object's own owner, and normal
+`%TEMP%`/drive-root inheritance produces them, so refusing them would reject a
+legitimately owner-only file. Any other SID (`Users` `S-1-5-32-545`, `Everyone`
+`S-1-1-0`, `Authenticated Users`, a second user), a NULL DACL, an ACE type the
+reader does not model, or an ACL that cannot be read at all refuses startup with
+`config_secret_file_permissions`. A Win32 call failure is reported as
+"permissions could not be verified" — an unreadable ACL is never mistaken for a
+restrictive one.
+
+**Finding — inherited ACEs.** `GetExplicitEntriesFromAclW` returns **zero**
+entries for an ACL made only of inherited ACEs (measured against a real file that
+`icacls` shows as granting `SYSTEM`, `Administrators` and a user). Using it would
+have silently accepted a file inheriting a `Users:(R)` grant. The reader
+therefore walks the raw ACL with `GetAce` and converts each SID itself
+(`ConvertSidToStringSidW`), so inherited ACEs are reported. `INHERIT_ONLY` ACEs
+are skipped (they only shape children); deny, audit/alarm, mandatory-label,
+resource-attribute, scoped-policy and process-trust ACEs are skipped because they
+cannot grant access; an **unmodelled** ACE type fails closed instead of being
+assumed harmless. No `subprocess`, no `icacls` parsing in product code.
+
+**Owner-only ACL — POSIX (SR-09).** `mode & 0o077 == 0` (i.e. `0600` or
+stricter) **and** `st_uid == geteuid()`; otherwise
+`config_secret_file_permissions`. A named-user POSIX ACL always surfaces in the
+mask, i.e. in the group permission bits, so the mode test also covers the common
+extended-ACL case. **Accepted risk:** POSIX extended ACLs are not enumerated with
+`getfacl`, and no SELinux/AppArmor context is checked — a policy that grants
+access to the file through a mechanism other than the mode bits is not detected.
+
+**Path and file identity.** The file must be a regular file, not a symbolic link,
+junction or mount point (`lstat` `S_ISLNK` / `FILE_ATTRIBUTE_REPARSE_POINT`), its
+resolved location must stay inside `app.secrets_dir`, and it must be at most
+64 KiB. Reading uses `O_NOFOLLOW` and compares the descriptor's `fstat`
+identity (`st_dev`, `st_ino`) with the `lstat` taken before the ACL check, so a
+file swapped in between check and read is rejected instead of read.
+**Accepted risk (TOCTOU):** a local attacker able to create or replace files
+inside `secrets/` inside that window — or to write to the file after the check —
+already holds the owner's filesystem reach, which is `AR-1`; the check in front of
+it is defence in depth, not a sandbox.
+
+**Pairwise distinctness (SR-06).** Each configured value is hashed with SHA-256
+and the digests are compared with `hmac.compare_digest`, so no raw string
+comparison happens and the check is constant time. Any collision refuses startup
+with `config_secret_collision`, naming the two secrets only (never a value). The
+check covers the four canonical names, so it includes:
+`UNSLOTH_REMOTE_GATEWAY_TOKEN_PREVIOUS` equal to the current gateway token
+(a no-op rotation is a startup error), and an **environment** value equal to a
+**file** value (the provider is built with the same environment snapshot
+`load_settings` uses). Missing and blank secrets never collide, so a disabled
+gateway cannot produce a false collision. Because the provider only sees what it
+is given, the composition root also calls
+`security.secrets.verify_effective_secrets(settings)` once after
+`load_settings`; that re-runs the same check over the loaded tree and catches two
+equal environment values. Full digests are never exposed, logged or stored — only
+the fixed `token_id` of §1.3 identifies a token.
+
+**Scope — file only.** This task verifies the ACL of `secrets/secrets.env`. The
+ACLs of the directories themselves (`app.secrets_dir`, `app.data_dir`,
+`app.log_dir`, media roots) remain the operations work of **P8-4** (MC-17,
+SR-09); until then a directory that other users can create files in is not
+detected by this check.
+
+**Accepted risk — values in memory.** Secrets are held in process memory as
+plain `str` inside the provider (and as `SecretStr` in the settings tree).
+`SecretStr` only controls *rendering*: it is not encryption and does not defend
+against a process-memory reader or a debugger attached to the same OS user
+(`AR-1`). Nothing in the loader writes a value to disk, a log, an exception or a
+child environment.
 
 ### 1.2 Generating the gateway token
 
@@ -817,5 +906,6 @@ requires a change note in `docs/THREAT_MODEL.md` and orchestrator acceptance.
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
+| 2026-12-12 | v1.2 | P2-1b: §1.1 records the implemented secret-file controls — owner-only ACL on Windows (SYSTEM/Administrators/owner plus owner-resolved `CREATOR OWNER`/`OWNER RIGHTS`; any other SID, NULL DACL, unmodelled ACE type or unreadable ACL → `config_secret_file_permissions`), the `GetExplicitEntriesFromAclW` inherited-ACE finding and raw-ACE walk, POSIX `mode & 0o077 == 0` plus owner check, symlink/`O_NOFOLLOW`/fd-identity/path-containment checks, SHA-256 + `hmac.compare_digest` distinctness including env-vs-file and previous-vs-current, file-only ACL scope, and the accepted risks (TOCTOU window, no `getfacl`/SELinux/AppArmor check, values as `str` in process memory, digests never exposed). No control weakened. | `security-engineer` |
 | 2026-12-12 | v1.1 | P1-5 alignment (O-12/O-13): `token_id` is 12 hex chars (§1.3); artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (MC-04). No control weakened. | `security-engineer` |
 | 2026-12-12 | v1 | Created under P1-7: secret inventory, request pipeline, token lifecycle (planned + emergency), Telegram/approval integrity, untrusted-text policy, media constraints MC-01…MC-20, audit/logging, 9 incident runbooks, 10 release gates. | `security-engineer` |
