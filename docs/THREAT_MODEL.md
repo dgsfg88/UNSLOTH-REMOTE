@@ -1,0 +1,377 @@
+# Threat Model v0 — Unsloth Remote
+
+Version: **v0.1** · Date: **2026-12-12** · Owner: `security-engineer` (task **P1-7**)
+Status: **proposed** — v0 is an input to P1-5 (freeze) and a gate for P4/P7. The
+residual risks in §6 are **not accepted until `project-orchestrator` records the
+acceptance**; the conditions in §5 and the verdict summary below are the security
+gate on `docs/INTERFACES.md` §3 (P1-8) and ADR-003.
+
+Contract reviewed: `docs/INTERFACES.md` §3 **FROZEN-1.0 (candidate)** + ADR-003
+(Proposed). Evidence base: `docs/MCP_TOOLS.md` (P1-3, referenced as **P1-3 §x**),
+`docs/STUDIO_API.md` (P1-2), `docs/INTEGRATION.md` (P1-1), ADR-001, ADR-002,
+`docs/REQUIREMENTS_REVISED.md`.
+
+Companion document: **`docs/SECURITY.md`** — the normative operational rules
+(what an implementer must do). This file is the *analysis*; `SECURITY.md` is the
+*rulebook*. Where the two overlap, `SECURITY.md` carries the wording an
+implementation is tested against.
+
+## Verdict on P1-8 / ADR-003 (summary)
+
+**Approve with conditions.** The contract's security shape is sound: closed
+six-tool allowlist, loopback bind + peer + Host + Origin guards, dedicated
+rotatable bearer token, exact-action fingerprint, guarded single-`UPDATE` state
+transitions, fail-closed restart, artifact ids instead of paths, and a
+static/discovery path with no I/O. ADR-003's central choice — *do not pretend the
+gateway can consume a decision by execution* — is correct and is the only honest
+position given that the gateway never executes anything.
+
+Two **blockers** and four **high** findings must be closed before the contract is
+frozen (`docs/INTERFACES.md` §3 is currently marked "subject to P1-7 security
+review"). The exact minimal changes are listed in §5.0 and restated in the task
+report to the orchestrator.
+
+| Blockers | Why they block |
+| --- | --- |
+| **B-1** card text can be shorter than the fingerprinted text (§3.7.2, §3.7.4) | The owner would approve text they never saw → action substitution by truncation. Defeats exact-action binding at the human layer. |
+| **B-2** no outbound secret-shape control on text sent to Telegram (§3.7.1, §3.16) | `notify_user`/`ask_user`/`send_file` publish text to a third-party cloud; an agent that quotes a credential leaks a secret off-device where it persists. |
+
+## 0. How to read this document
+
+**Impact** — `Critical` = owner's money/physical safety, credential compromise,
+or an action the owner did not authorise; `High` = wrong or unauthorised action on
+the local machine, loss of the approval channel; `Medium` = information disclosure
+to a party who is already local, or degraded availability; `Low` = nuisance, audit
+noise.
+
+**Likelihood** — `High` = reachable by a local process holding a Studio API key
+(the documented minimum bar for an attacker, P1-3 §2.3) or by a routine failure;
+`Medium` = requires an unusual configuration or a second mistake; `Low` = requires
+local code execution as the owner's OS user or physical access; `Very low` =
+requires the OS user's account to be fully compromised *and* an additional
+assumption to fail.
+
+**Test ID** — the row must be demonstrable by a test. IDs `TM-nn` are the contract
+matrix in `docs/INTERFACES.md` §3.19; `TM-76`…`TM-92` and `MT-nn` are **additions
+requested by this document** (§9). "Proof" means the control is guaranteed by
+construction and cannot regress without deleting a structural invariant.
+
+## 1. Deployment model and assumptions
+
+```
+        Telegram cloud (third party)                Unsloth Studio (localhost)
+                 ^   | outbound HTTPS long poll            ^  |
+                 |   v                                      |  | MCP client
+  +--------------+-------------------+          +-----------+--+-----------+
+  |   telegram module (bot)           |          |  routes/mcp_servers.py   |
+  |   allowlist, callbacks, cards     |          |  studio.db: headers_json |
+  +--------------+-------------------+          +-----------+--------------+
+                 |                                          |
+     ports (in-process, no network)          bearer urg_…   |  loopback HTTP
+                 |                                          v
+  +--------------+------------------------------------------+--------------+
+  |  gateway (127.0.0.1:8790/mcp)  6 tools, no execution, records only      |
+  +--------------+------------------------------------------+--------------+
+                 |                                          |
+             media store (data/, ACL 0600)          audit log (append-only)
+```
+
+| ID | Assumption | If it fails |
+| --- | --- | --- |
+| AS-1 | Single-owner deployment: exactly one Telegram user is the owner and the approval authority. | Attribution collapses (P1-3 §7.1: no session identity). Multi-user allowlists are **not** supported; see SR-13. |
+| AS-2 | The host is a personal workstation, not a shared server. Studio binds `127.0.0.1` only (`secure:false`, no Cloudflare; P1-1). | The loopback threat model in §4 AC-2 becomes AC-1, and the gateway token's blast radius grows. Requires a new review. |
+| AS-3 | Studio API keys are **full access** (`/api/auth/status` → `full_access:true`) and Studio exposes ~700 paths including `/api/settings/*`, `/api/accounts`, `/api/shutdown`, `/api/sandbox`, `/api/computer-use` (`docs/STUDIO_API.md` §3.6). | If Studio ever gains a *read-only* key scope, the residual-risk calculus in AR-2 improves; nothing in this model depends on it. |
+| AS-4 | The OS user account is trusted. A process running as that user can read `studio.db`, our secret file and our media root. | A compromised OS user is game over by definition; see AR-1. |
+| AS-5 | Paired install: Telegram **bot** token and Studio **API key** are distinct from the **gateway** token and from each other (§3.4.1). | Reuse would make one leak a two-system compromise; SR-06 forbids it. |
+| AS-6 | Studio never transmits chat/thread/session identity to a tool (P1-3 §7.1, DOCUMENTED-SOURCE). | If a future build adds context, §3.12 already reserves `ResolvedChannel`; it must stay an *explicit* argument, never inferred. |
+| AS-7 | The gateway process executes **no** model-supplied action. It creates records and messages only. | If any future tool executes, this threat model is void and needs a new ADR. See RR-1. |
+| AS-8 | Studio's MCP headers are stored plaintext in `studio.db` and are returned by `GET /api/mcp/servers/` to any Studio API-key holder (P1-3 §2.3, §3.4). | Cannot be fixed from our side (ADR-001 §2). This is the root of AR-2 and drives SR-04/SR-05. |
+
+## 2. Assets
+
+| ID | Asset | Why it matters | Where it lives | Sensitivity |
+| --- | --- | --- | --- | --- |
+| A-1 | Telegram bot token | Full control of the bot: read the owner's messages, send as the bot | env / secret file | **Critical** |
+| A-2 | Studio API key (`sk-unsloth-…`) | Full control of Studio: chat, models, training, settings, shutdown (AS-3) | env / secret file | **Critical** |
+| A-3 | Gateway token (`urg_…`) | The six communication tools against the owner's Telegram | env / secret file **and** `studio.db` (AS-8) | **High** |
+| A-4 | Approval integrity | Whether "approved" means the owner authorised *this exact text* | SQLite + Telegram cards | **Critical** |
+| A-5 | Owner identity and chat binding | Who may decide; where messages go | config | **High** |
+| A-6 | Media artifacts | Owner's files and Studio output; may contain private data | `data/` filesystem | **High** |
+| A-7 | Audit log | The only record of what was asked, decided and sent | append-only file / SQLite | **High** (integrity) |
+| A-8 | Studio availability and GPU time | The owner's working session; a wedged Studio costs the whole machine | Studio process | Medium |
+| A-9 | Gateway availability | If it is down, the agent cannot reach the owner at all | process/port 8790 | Medium |
+| A-10 | Telegram channel integrity | The owner must be able to trust what arrives in the bot | Telegram account/chat | **High** |
+| A-11 | Owner's attention | Approval and notification channel; flooding destroys its value | human | **High** |
+| A-12 | Repository contents | No secret may be committed | git | **Critical** |
+
+## 3. Trust boundaries
+
+| ID | Boundary | What crosses | Enforcement point | Failure mode if crossed |
+| --- | --- | --- | --- | --- |
+| TB-1 | Telegram cloud ↔ bot (outbound long poll only) | Updates (untrusted text, user ids, callback data), messages | P3: allowlist + callback validation, before routing (SR-10…SR-14) | Unknown user acts as owner |
+| TB-2 | Local OS user ↔ our process | Files, env, config, port 8790 | Bind guard, peering, token, file ACLs (SR-03…SR-09) | Local process impersonates Studio or reads secrets |
+| TB-3 | Studio ↔ gateway | JSON-RPC tool calls carrying model-authored text + the bearer token | §3.4 auth, §3.7 schemas, §3.16 allowlist (SR-04, SR-20) | Unbounded capability, secret leak, DoS |
+| TB-4 | MCP client ↔ gateway (protocol) | `initialize`, `tools/list`, `tools/call`, session id | Static catalogue, closed tool set, body caps (SR-15, SR-19) | Discovery failure → silent channel loss |
+| TB-5 | Filesystem ↔ media store | Received and produced bytes | Magic-byte MIME, generated ids, containment, no execution (`SECURITY.md` §8, MC-01…MC-20) | Path traversal, bombs, arbitrary egress |
+| TB-6 | Model output ↔ tools | Model-authored `action`, `summary`, `details`, `question`, `caption`, `task_id` | Sanitisation + exact-action binding + card wording (SR-16…SR-18) | Approval farming, phishing, secret exfiltration |
+| TB-7 | Human decision ↔ agent execution | `approved` / `denied` / answer | Approval record, fingerprint, windows (SR-21…SR-28) | Unauthorised or doubled execution |
+
+## 4. Attacker model
+
+| ID | Attacker | Capability assumed | Reachable assets |
+| --- | --- | --- | --- |
+| AC-1 | Remote Telegram user | Can message the bot, send files, send arbitrary callback data | TB-1 |
+| AC-2 | Local non-privileged process, **same OS user** (this includes any process holding a Studio API key, AS-8) | Read `studio.db` and our secret file, connect to `127.0.0.1:8790`, register an MCP server in Studio, run a chat with the model, call `POST /api/mcp/servers/{id}/ui-tool-call` | TB-2, TB-3, TB-5 |
+| AC-3 | Local process, **different OS user** | Connect to loopback ports some services expose; cannot read our files | TB-2 |
+| AC-4 | LAN / internet peer | Nothing, unless a service binds non-loopback | TB-2 |
+| AC-5 | Malicious or compromised **content** the model reads (file, web page, MCP result) | Indirect prompt injection into the agent's context → drives the six tools | TB-6, TB-7 |
+| AC-6 | Compromised Studio (malicious skill/plugin/update, stolen API key) | Everything Studio can do, plus the gateway token (AS-8) | TB-3 + everything |
+| AC-7 | Backup / disk image / cloud-sync copy of `data/`, `secrets/`, `studio.db` | Offline read of all local secrets | A-1, A-2, A-3, A-6 |
+
+**Explicitly out of scope** (no control claimed): a compromised OS kernel/root, a
+compromised Telegram server, a compromised Python interpreter or our own supply
+chain at install time (partially addressed by P8-3 dependency audit), and
+physical coercion of the owner.
+
+## 5. Threats
+
+Column `Residual` names the accepted risk (`AR-n`) or states "must be fixed";
+`—` means the contract as written is sufficient. Rows whose controls are marked
+**B-n**/**H-n**/**M-n** carry a finding listed in §5.0.
+
+### 5.0 Findings against the reviewed contract
+
+**Verdict: approve with conditions.** Two blockers and four high findings must be
+closed before `docs/INTERFACES.md` §3 leaves "subject to P1-7 security review".
+Everything else is a medium/low hardening item with a named test.
+
+| # | Sev | Finding | Contract ref | Required change (minimal) |
+| --- | --- | --- | --- | --- |
+| **B-1** | Blocker | `details` may be 8000 chars and `summary` 2000, but one Telegram message holds ≤ 4096. The fingerprint covers text the owner cannot see, so an agent can hide the operative part of the action after the truncation point. Exact-action binding fails at the human layer. | §3.7.2, §3.7.4, §3.16 | Define one `card_text` = fixed lines + `action` + `summary` + `details`; require `card_text` ≤ one message with an inline keyboard (≈3500 chars); overflow → `invalid_argument` naming the field; **never** truncate, split or link; assert `card_text == fingerprinted_text` in TM-76/TM-77. Tighten the schema maxima accordingly (`summary` ≤ 1200, `details` ≤ 2400). |
+| **B-2** | Blocker | Nothing stops a model from putting a credential into `message`, `summary`, `details`, `question`, an option or `caption`. Telegram is a third-party cloud where it persists. §3.7.1 only *asks* for "no secrets". | §3.7.1, §3.16 | Mandatory outbound scan of every user-visible string for `urg_…`, `sk-unsloth-…`, `<bot_id>:<secret>`, private-key blocks and a configurable high-entropy guard → `invalid_argument` + audit `secret_shaped_content`; nothing is sent. Add TM-78. |
+| **H-1** | High | A decided record stays **resolvable** for the whole 24 h retention, so `wait_for_approval` returns the same machine-readable `approved` hours later. The "short, decision-anchored window" applies only to `request_approval`, not to `wait_for_approval`. | §3.7.3, §3.9, ADR-003 §2 | One window, one meaning: resolvability ends at `decided_at + approval_replay_window_s` → `unknown_approval`; retention is audit-only and discloses nothing. Add TM-79. |
+| **H-2** | High | The contract never says what happens to an unknown or expired `Mcp-Session-Id`. If the implementation answers `404`, Studio treats it as `Session terminated` and replays the call once (P1-3 §5.2) — a second approval request and a duplicate card. | §3.2.4, §3.3.1, §3.15 | Explicit: an unknown/expired/malformed session id is tolerated — mint a new one and process the call; `DELETE` for an unknown session → `204`; never `404` on `/mcp`. Add TM-80. |
+| **H-3** | High | Rotation has only the planned path: 600 s grace keeps a leaked token valid, and O-3 forbids rotating while an approval is pending — i.e. exactly when you must. There is no emergency mode. | §3.4.3 | Add emergency revocation: `rotation_grace_s` may be `0`, old token rejected immediately, pending approvals/questions expired with `expired_reason=token_rotated`, audit `gateway.token_revoked`; document the "delete the MCP server row" variant. Add TM-81/TM-89. |
+| **H-4** | High | The global 120/min limit, the 16-session cap and the 32-request cap all sit in front of `initialize`/`tools/list`. A local process holding the token can exhaust them, discovery fails, Studio cools off for 60 s and the agent silently loses all six tools. | §3.2.4, §3.5, §3.13 | Exempt `initialize`/`tools/list` from the global limit; never `429` them; evict the least-recently-used idle session instead of refusing `initialize`. Add TM-82. |
+| **M-1** | Medium | `approval_replay_window_s` default 900 s. The lost-response case needs seconds, not 15 minutes; 900 s triples the double-execution window for no recovery benefit. | §3.17, ADR-003 §3 | Default **300 s** (validation 0–3600). ADR-003 change note. |
+| **M-2** | Medium | No cap on approval cards per hour. Ten cards a minute is within limits and destroys the value of the channel (AR-6). | §3.5, §3.13 | `gateway.approval_cards_per_hour` default 30 → `rate_limited` + audit. Add TM-83. |
+| **M-3** | Medium | `send_file` verifies the digest but the contract does not require hash and upload to use the **same descriptor**, leaving a swap window. The id-entropy half is **closed by O-13** (`{22,40}` is now frozen). | §3.6.2, §3.7.5 | Remaining: open once → identity check → re-hash → upload on the same descriptor. Add TM-88. |
+| **M-4** | Medium | "Peer address is loopback" is under-specified. `ipaddress` handles IPv4-mapped addresses differently across versions, so `::ffff:127.0.0.1` may be reported as **not** loopback — a dual-stack listener then silently rejects legitimate peers, and a naive rewrite accepts anything. | §3.4.2 | Bind the IPv4 literal only; normalise IPv4-mapped IPv6 to IPv4 **before** the loopback test; never rely on `is_loopback()` alone; explicit test in both directions. Add TM-84. |
+| **M-5** | Medium | §3.3.3 requires zero storage I/O on discovery, §3.16 requires an audit row per request. Both cannot hold if discovery is audited synchronously. | §3.3.3, §3.16 | State that `initialize`/`tools/list` are audited asynchronously via the event bus (bounded queue), never on the request path. Add TM-85. |
+| **M-6** | Medium | `_meta.ui.visibility: ["model"]` is INFERRED (P1-3 §4.5). If it fails open, any Studio API-key holder can invoke the six tools without a model — a scriptable phishing path. | §3.3.3, TM-75 | Keep the declaration; make TM-75 (`ui-tool-call` → `403`) a P7-4 release gate, and note in §3.4.4 that the blast radius includes scripted `ask_user`. |
+| **M-7** | Medium | Sentinel neutralisation (`__MCP_UI__:` / `__MCP_IMAGES__`) is specified for `notify_user` only, but `reason`, `answer.text` and the echoed `caption` also flow into results. | §3.6.1(7), §3.7.3, §3.7.4 | Apply the neutralisation to **every** untrusted string before it enters a result. Add TM-86. |
+| **M-8** | Medium | The contract does not require the card to say that a Telegram approval is advisory and does not bind Studio's own tool execution. Owners will assume it does. | §3.7.2, §3.16 | Freeze the §4.4 card wording of `SECURITY.md` (attribution + scope sentence). |
+| **M-9** | Medium | Audit fields omit `decided_by`, and the contract does not require append-only/rotation/retention or an auth-failure row with the presented `token_id`. | §3.16 | Add those fields and rules (SR-32/SR-33). Add TM-92. |
+| **M-10** | Medium | `answer.text` has no maximum length in the result contract. | §3.7.4 | Cap at 4000 chars, sanitised, quoted as data. |
+| **L-1** | Low | `/healthz` is unauthenticated and discloses the gateway version. | §3.2.3 | Accepted; keep it to `status`/`version`/`uptime_s`/`tools` and apply the peer guard. |
+| **L-2** | Low | Two-token comparison can be written as `a == t or b == t`, which short-circuits and leaks a byte. | §3.4.1 | `hmac.compare_digest(a, t) or hmac.compare_digest(b, t)` — but **both** calls must be evaluated before the boolean is combined (no short-circuit). |
+| **L-3** | Low | `token_id` derivation was 32 bits, so ids could collide across a long history. | §3.4.1 | **Closed by O-12**: §3.4.1 freezes 12 hex chars (48 bits); collision risk is negligible. Kept for traceability. |
+| **L-4** | Low | No rule about `parse_mode`/link previews, so a model-supplied URL in an approval could render as a link. | §3.7, §3.16 | Never set `parse_mode`; `disable_web_page_preview`; no clickable links inside approval cards. |
+| **L-5** | Low | `risk` is model-supplied but reads as an assessment. | §3.7.2 | Render as "agent-declared"; it must never reduce friction or auto-approve (RR-4). |
+| **L-6** | Low | N callers can join one `pending` approval and all receive the same `approved`. | §3.7.2 | Cap joiners per approval (e.g. 8); audit the join count. |
+| **L-7** | Low | No `Content-Type` check; no rule for HTTP/1.0 without `Host`. | §3.3.1 | Require `application/json` on `POST /mcp`; missing `Host` → `403`. |
+
+### 5.1 Telegram identity and callbacks (TB-1)
+
+| ID | Threat / vector | Impact | L | Controls | Residual | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| T-01 | Unknown Telegram user sends a command or a file | High | High | Allowlist membership checked **before** routing; non-member gets one minimal refusal and an audit row; no Studio call, no media download, no model tokens spent (SR-10) | Refusal text exists at all (proves a bot is listening on that username); accepted | TM-90 (new) |
+| T-02 | Unknown user sends a hand-crafted callback with a guessed `apr_` id | Critical | Very low | Callback accepted only if `chat_id == owner_chat_id` **and** `from.id == owner_user_id` **and** the `approval_id` resolves **and** the card's `telegram_message_id` matches (SR-11); 64-bit ids | None known | TM-40 (exists) + TM-91 |
+| T-03 | Old card re-tapped after the decision (replay) | High | Medium | Guarded `UPDATE … WHERE state='pending' AND expires_at > now`; `rowcount=0` → UI acknowledges, no state change, one audit row (SR-23) | None known | TM-34 |
+| T-04 | An allowlisted **non-owner** user decides | Critical | Medium (only if AS-1 is violated) | `decided_by` must equal `telegram.owner_user_id`; router rejects others with `forbidden_actor` (SR-12) | A multi-user allowlist silently makes non-owners second-class; unsupported → SR-13 | TM-40 |
+| T-05 | Callback for an expired/undeliverable record tries to revive it | Critical | Low | No code path transitions `expired`/`closed` → `pending`; callback answers "this approval is closed" and audit-logs it (SR-24) | — | TM-35, TM-87 |
+| T-06 | Forwarded or screenshotted card used to decide | High | Very low | Telegram forwards drop inline keyboards; ids are not secrets but deciding still requires owner identity + chat binding | None known | TM-40 |
+| T-07 | **Crash between "card sent" and "message id committed"** leaves a live card for a record that will be expired on load | High (owner believes they approved; nothing was approved) | Medium | Send → capture `telegram_message_id` → commit; on commit failure, best-effort edit/delete the card; a callback for `expired` + `card_state='failed'` must answer "nothing was approved" explicitly (SR-25) | One commit wide; the wording makes the failure safe for the human | TM-87 (new) |
+
+### 5.2 Gateway authentication and reachability (TB-2, TB-3)
+
+| ID | Threat / vector | Impact | L | Controls | Residual | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| T-08 | Gateway token read from `studio.db` or `GET /api/mcp/servers/` by a Studio API-key holder or a same-user process | High | **High** (documented, P1-3 §2.3) | Dedicated audience, loopback-only reachability, closed tool allowlist, per-tool rate limits, per-call audit, rotation, **no secret in any result**. Blast radius: messages, questions, approval requests and artifact re-sends **to the owner only** — plus the phishing/approval-farming consequence in T-19/T-20 | **AR-2 accepted**; the token is a "message the owner" capability for any local full-access Studio key holder | TM-05, TM-69, TM-75 |
+| T-09 | Gateway token leaked through a log, traceback, `/healthz` or an error body | High | Medium | Token never logged (only `token_id = sha256(token)[:12]`); redaction of `urg_`, `sk-unsloth-`, bot-token shape, `Bearer <x>` at every level; error policy forbids exception text (§3.14.2); `/healthz` has no token and no counts | Redaction is regex-based; a *novel* secret format can slip through → AR-4 | TM-68, TM-67 |
+| T-10 | Gateway token leaked through the Studio MCP server JSON being exported, pasted into a chat/issue, or committed | High | Medium | `SECURITY.md` §3.5: never paste/commit the server JSON unredacted; repo secret scan before every release (SR-08) | Human behaviour | scan |
+| T-11 | A local process binds `127.0.0.1:8790` **before** us and answers Studio as the gateway (impersonation of the notification channel to the owner) | High | Low | Fixed port + **refuse to start** if taken (`GatewayBindError`, no fallback); `/healthz` and audit make a wrong process visible; the real owner can verify the process/port | A same-user attacker can bind first; the owner sees *a* card either way → AR-5 | TM-07 |
+| T-12 | Gateway configured to bind non-loopback (mistake or "convenience" flag) | Critical | Low | Config validation refuses a non-loopback `gateway.host`; **no override flag exists** (unlike `studio.base_url`); adding one requires an ADR (SR-03) | None (this is a hard refusal) | TM-06 |
+| T-13 | Browser-driven request via DNS rebinding or a malicious local page POSTs to the gateway | High | Low | Peer must be loopback; `Host` must be `127.0.0.1:<port>` / `localhost:<port>`; **any** `Origin` header → `403` (SR-03) | A local native process still passes — that is AC-2 | TM-04, TM-05 |
+| T-14 | Token brute force or a detail oracle that distinguishes "no token", "wrong token", "retired token" | High | Very low | `hmac.compare_digest`, 47-char CSPRNG token, identical `401` body, `WWW-Authenticate: Bearer`, no timing/path distinction (SR-04) | — | TM-01, TM-02 |
+| T-15 | IPv4-mapped IPv6 peer (`::ffff:a.b.c.d`) passes or fails the loopback test incorrectly | High | Low | Bind the IPv4 literal only; normalise a mapped peer before the loopback test and test both directions (SR-03, TM-84) | Depends on the ASGI server's peer representation | TM-84 (new) |
+| T-16 | Discovery is starved (session cap / global rate limit) so Studio's 8 s probe fails → 60 s cool-off → the agent silently loses all six tools | Medium (loss of the channel, A-9/A-10) | Medium | `initialize`/`tools/list` served from a static catalogue, exempt from the global rate limit, never `429`-ed by the session cap (LRU evict instead); no storage/network I/O on that path (SR-15) | A local process can still hold the port or the machine's CPU → AR-5 | TM-17, TM-18, TM-82 (new) |
+| T-17 | Notification/approval storm from a looping agent exhausts Telegram's rate limits and the owner's attention | High (A-11) | Medium | Per-tool + global limits; `rate_limited` is explicit, never a silent drop; hourly card cap; no auto-approve (SR-29) | The owner must still read; fatigue is the residual → AR-6 | TM-25, TM-44, TM-83 (new) |
+| T-18 | Slowloris / connection exhaustion / oversized body against the loopback listener | Medium | Low | 256 KiB body cap → `413` (not a socket reset); connect+read timeouts; bounded concurrent requests; bounded sessions (SR-19) | Local-only; a same-user attacker can always kill the port | TM-12, TM-16 |
+
+### 5.3 Approvals and decisions (TB-7)
+
+| ID | Threat / vector | Impact | L | Controls | Residual | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| T-19 | Prompt-injected agent calls `ask_user`/`notify_user` with attacker text to **phish the owner** (e.g. "reply with your API key to finish") | Critical (credential disclosure by the human) | Medium | Cards are structurally attributed ("Studio agent request"); a fixed line states the gateway never executes anything and never needs credentials; free-text answers are data; outbound secret-shape scan blocks echoing secrets; no markup, no link previews (SR-16, SR-17, B-2) | A determined injection can still ask a *plausible* question (AR-3) | TM-76, TM-78 |
+| T-20 | Approval **farming**: attacker text gets the owner to approve something plausible on Telegram, which then primes them to accept a *different* Studio-side card (the Telegram approval does not bind Studio's tool execution) | Critical | Medium | Card text is the *only* authorised text; card says "this approval covers only the text above; Studio may ask separately"; `details` must be fully displayed (B-1); no blanket approval (SR-18, SR-21) | **AR-3 accepted**: our approval is advisory to the human, not a control over Studio | TM-37, TM-39, TM-76 |
+| T-21 | **Action substitution by truncation**: `details` ≤ 8000 chars but a Telegram card holds ≤ 4096, so the fingerprinted text is not fully shown | Critical | **High** (structural) | **B-1 (blocker)**: one card budget; overflow → `invalid_argument`; fingerprint covers exactly the displayed text (SR-16) | — (must be fixed) | TM-76 (new) |
+| T-22 | Approval **replay** inside the replay window: agent re-issues the identical request and acts twice | High | Medium | Fingerprint dedupe → same record, `replay: true`, `delivery: "repeat"`, explicit warning text; short, decision-anchored window; `delivery_count` audited (SR-22) | A misbehaving agent can still execute twice inside the window → AR-7 (bounded) | TM-36, TM-37, TM-39 |
+| T-23 | **Standing authorisation**: a decided record stays resolvable by `wait_for_approval` for the 24 h retention, so the same machine-readable `approved` is returned hours later | Critical | High | **H-1 (must fix)**: resolvability bounded by `decided_at + approval_replay_window_s`, then `unknown_approval`; retention exists for audit only (SR-22) | After the fix, the window is the only grant lifetime | TM-79 (new) |
+| T-24 | Approval bound to a *different* action (fingerprint excludes something material) | Critical | Low | Fingerprint covers `action`+`summary`+`details`+`risk` after sanitisation, canonical JSON; excludes only retry mechanics (`timeout_s`, `task_id`, session); `additionalProperties:false` (SR-21) | Nothing excluded is user-visible authorisation | TM-38 |
+| T-25 | Expired approval accepted; clock skew abused; record resurrected after restart | Critical | Low | Expiry is server-side and monotonic; `expires_at <= now` closed on load; guarded UPDATE includes `expires_at > now`; ±2 s skew tolerance with ≥5 s budgets (SR-24) | — | TM-35, TM-41 |
+| T-26 | Two simultaneous taps / double click decides twice | High | Medium | Single conditional UPDATE; `rowcount` is the only authority; second tap acknowledged and discarded (SR-23) | — | TM-34 |
+| T-27 | Duplicate card or duplicate decision after a gateway restart or a Studio `404`-replay | High | Medium | `telegram_message_id` stored, cards never re-sent; unknown/expired `Mcp-Session-Id` must **never** `404` (would trigger Studio's one replay) → **H-2**; fingerprint dedupe absorbs the rest (SR-26) | — | TM-41, TM-80 (new) |
+| T-28 | Agent tries to approve on the owner's behalf, or to widen its own authority | Critical | Low | The gateway exposes no approval-granting input; `decided_by` comes only from a Telegram callback; `tools/list` is a static constant; no tool registers tools, models or permissions (SR-20) | — | TM-08, TM-40, TM-65 |
+
+### 5.4 Files, artifacts and media (TB-5)
+
+| ID | Threat / vector | Impact | L | Controls | Residual | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| T-29 | `send_file` sends an arbitrary file (path, glob, URL, gallery id) | Critical | Low | Only `artifact_id` is accepted (`^art_[A-Za-z0-9_-]{22,40}$`, ≥128 bits); resolution through the owner-scoped store; no path in the port signature; `artifact_missing` otherwise (SR-30) | The model may send any artifact **the owner already stored**; bounded by T-30 and by the owner chat being the only recipient | TM-55, TM-56 |
+| T-30 | Artifact id guessing or enumeration | High | Low | Ids ≥128-bit CSPRNG, schema `^art_[A-Za-z0-9_-]{22,40}$` (`SECURITY.md` MC-04); owner-scoped lookup; per-tool rate limit; audit | Id-entropy part of M-3 closed by the frozen 22-char minimum; the descriptor/TOCTOU part remains open (T-32) | TM-55 |
+| T-31 | Path traversal / absolute path / drive letter / ADS / UNC in a *received* filename | Critical | High | Names are metadata only; storage name is generated from the id + detected type; `realpath` containment; no-follow open; reject `..`, `/`, `\`, `:`, trailing dots, Windows reserved names (MC-04, MC-05) | — | MT-05, MT-06 |
+| T-32 | Symlink or TOCTOU swap: the file is replaced between hash check and upload | High | Low | Open once, verify identity (`st_dev`/`st_ino`, no symlink), re-check size and re-hash **on the same descriptor** used for the upload (MC-05, MC-07) | — | TM-88 (new), MT-09 |
+| T-33 | Malicious MIME: an executable or HTML/SVG disguised as `.jpg`, or a polyglot | Critical | Medium | Magic-byte detection is authoritative; extension and Telegram `mime_type` are untrusted metadata; allowlist only; executables/scripts/HTML/SVG refused (MC-02, MC-03) | A valid image with a valid PDF appended is accepted as an image and never opened by us | MT-03, MT-04 |
+| T-34 | Oversized download/upload, or Telegram accepting a size we then choke on | Medium | High | Pre-check `file.size` before download; configurable caps; egress re-check at `send_file`; runtime verification of Telegram limits at P5-8 (MC-01) | — | TM-57, MT-02 |
+| T-35 | ZIP bomb / nested archive / archive path traversal / encrypted entry | High | Medium | Never auto-extract; central-directory limits (entries, total uncompressed, ratio, depth); reject traversal names, symlink/device entries, encrypted entries; classification only (MC-08) | Extraction, if ever added, needs its own review | MT-10…MT-13 |
+| T-36 | Decompression bomb image (small file, enormous pixel buffer) | Medium | Medium | Pixel cap before decode; `DecompressionBombError` treated as a rejection (MC-18) | — | MT-14 |
+| T-37 | Received file executed (`subprocess`, shell interpolation, Python import) | Critical | Low | Nothing received is ever executed; FFmpeg only via explicit argv, no shell, `-nostdin`, bounded duration; no `eval`/`exec`/`pickle`/`yaml.load` on media (MC-09) | — | MT-15 |
+| T-38 | Secret or personal data left in artifact metadata / SQLite | High | Medium | Metadata carries ids, digests, sizes, detected type, sanitised display name only; no bodies, no binary blobs, no secrets (MC-10) | The *content* is the owner's own file; that is intended | MT-17 |
+
+### 5.5 Secret hygiene, audit, and the environment (TB-2, A-7, A-12)
+
+| ID | Threat / vector | Impact | L | Controls | Residual | Test |
+| --- | --- | --- | --- | --- | --- | --- |
+| T-39 | Secret committed to git (`.env`, `config.yaml`, a test fixture, a pasted header) | Critical | Medium | `.gitignore` covers `.env*`, `config.yaml`, `secrets/`, `*.secret`, `data/`, `logs/`, `*.db*`; secrets exist only in env/secret file; secret scan before every release (SR-08) | A human can force-add; the scan is the backstop | scan |
+| T-40 | Secret in an error message or a tool result the model then repeats to the owner | High | Medium | Error policy: fixed vocabulary, ≤300 chars, no path/token/SQL/traceback; `isError` only when nothing was delivered (SR-31) | — | TM-67 |
+| T-41 | Message bodies written to logs at INFO, or a full body in SQLite | High | Medium | Bodies forbidden at INFO; `gateway.log_message_bodies` default false and DEBUG-only with a cap; audit stores an args **digest**, not the args (SR-32) | A DEBUG session can capture a body → AR-4 | TM-68 |
+| T-42 | Audit log tampering / deletion hides what was asked, decided or sent | High | Low | Append-only writer (no UPDATE/DELETE path in code), daily rotation, owner-only ACL, retention ≥ 30 d, `fsync` on rotation (SR-33) | A same-user attacker can edit files (AC-2) → AR-8 | TM-92 (new) |
+| T-43 | Studio compromise (malicious skill/plugin/update, or a stolen API key) drives the gateway | Critical | Medium | The gateway is a *bounded* capability: six tools, owner-only target, rate limits, artifact ids only, no execution. It cannot escalate to shell/files/model/training (SR-20) | The attacker already holds Studio; they can also use the owner as an oracle → AR-2/AR-3 | TM-65, TM-75 |
+| T-44 | Our own process grows a dangerous capability later (shell, file read/write, model/training control) "just for convenience" | Critical | Low | The tool set is closed by contract; a new tool requires a new ADR; a `grep`-based release check asserts exactly six tool names and no `subprocess` in `mcp/**` (SR-20, SR-34) | — | review (P8-2) |
+| T-45 | `data/`, `logs/` or `secrets/` copied by a backup, disk image, or cloud-sync folder | Critical | Medium | Owner-only ACLs; documented "do not sync the data directory"; backup guidance excludes `secrets/`; rotation on any suspected copy (SR-35) | Physical/offline access → AR-1 | ops |
+| T-46 | Telegram's own cloud retains notification and card content indefinitely | High (A-6, A-10) | High | Never put secrets, file contents or long extracts in cards; body caps; secret-shape scan; documented retention reality (SR-17) | **AR-9 accepted** | TM-78 |
+
+## 6. Accepted risks (require orchestrator acceptance)
+
+**Orchestrator decision (2026-12-12):** AR-1…AR-9 are **accepted as documented**.
+P1-8/ADR-003 are **accepted** after B-1, B-2, H-1…H-4, M-1…M-10 and L-6 were
+applied in `docs/INTERFACES.md` v1.2 and ADR-003. The revisit points and phase
+owners in the table remain binding. Risks RR-1…RR-5 are refused and must not be
+reintroduced.
+
+| ID | Risk | Why we accept it | Compensating controls | Owner of the acceptance | Revisit |
+| --- | --- | --- | --- | --- | --- |
+| **AR-1** | A process/attacker running as the owner's OS user can read every secret and impersonate everything. | No local-only design can defend against code running as the same user without an OS-level boundary the product does not own (AS-4). | Loopback-only, dedicated audiences, ACLs, rotation, audit. | orchestrator | if a service/VM split is introduced |
+| **AR-2** | The gateway token is readable inside Studio (`studio.db`, `GET /api/mcp/servers/`) by any Studio API-key holder (P1-3 §2.3/§3.4). | Cannot be fixed without modifying Studio (ADR-001 §2). The exposure is bounded: six communication tools, owner-only target, no execution, no secret returned. | Dedicated `urg_` token, rotation + emergency revocation (H-3), per-call audit with `token_id`, rate limits, closed tool set, artifact-id-only egress. | orchestrator (ADR-002 already accepted the direction) | every Studio upgrade |
+| **AR-3** | A Studio agent (including a prompt-injected one) can ask the owner a plausible question or request a plausible approval. The Telegram approval does **not** bind Studio's own tool execution. | The gateway cannot evaluate intent and cannot see what Studio will execute; ADR-002 §4 explicitly places execution outside the gateway. | Structural card wording ("Studio agent request"; "covers only this text"; "Studio may ask separately"); fully displayed fingerprinted text; no markup; secret-shape scan; rate/fatigue caps; audit. | orchestrator | Phase 8 |
+| **AR-4** | Redaction and secret-shape detection are pattern-based and can miss novel formats; a DEBUG session can capture a message body. | Enumerating every secret format is impossible; DEBUG is opt-in and off by default. | Three concrete patterns + generic `Bearer` masking; bodies off at INFO; no body in audit; secret scan in CI/release. | orchestrator | Phase 8 |
+| **AR-5** | A same-user process can bind `127.0.0.1:8790` first, or kill/hold our port, hijacking or blocking the notification channel. | Port ownership cannot be authenticated without OS support; AS-4. | Refuse-to-start on bind failure (never fall back to another port); `/healthz` and audit expose the wrong process; rotation and log review. | orchestrator | if a service install is added |
+| **AR-6** | Approval/notification fatigue: an agent that produces many correct-but-noisy cards trains the owner to tap without reading. | The gateway can bound volume but not attention. | Per-tool + global limits, hourly card cap, explicit `rate_limited`, `dedupe_key`, no auto-approve, risk shown as agent-declared. | orchestrator | Phase 7 acceptance |
+| **AR-7** | Double execution inside the approval replay window (≤ `approval_replay_window_s`), and re-read of the same decision inside the same window. | The gateway cannot observe execution (ADR-003 §"the gateway never executes the action"), so "consumed by execution" is unimplementable. The alternative — strict consumption — loses a decision on any dropped response (ADR-003 alternatives). | Short decision-anchored window (recommend 300 s default, H/M-1), `replay`/`delivery` flags in every result, explicit "do not act twice" text, `delivery_count` in audit, single card per fingerprint. | orchestrator | Phase 7 (`TM-37`) |
+| **AR-8** | The audit log is a plain file: a same-user attacker can edit or delete it. | Tamper-evident logging needs an external anchor (another host or a TPM) the product does not require. | Append-only writer, rotation with `fsync`, owner-only ACL, retained ≥ 30 d, structured rows. | orchestrator | Phase 8 |
+| **AR-9** | Everything sent to Telegram is retained by Telegram's cloud and by the owner's devices. | Telegram is the product's transport by requirement; E2E-secret chats are not available to bots. | No secrets/file contents/extracts in cards, body caps, secret-shape scan, retention note in `SECURITY.md`. | orchestrator | Phase 8 |
+
+## 7. Risks refused (must not be accepted)
+
+| ID | Refused position | Why |
+| --- | --- | --- |
+| RR-1 | "Add a small shell/file tool to the gateway, it is only loopback." | ADR-002 §8, AGENTS.md rule 3. The entire blast-radius argument in AR-2 collapses the moment the tool set can execute or read paths. |
+| RR-2 | "Approve-all / remember-this-decision / always-allow." | ADR-002 §4, P1-3 §8.4. A blanket approval makes every other control cosmetic. |
+| RR-3 | "Bind the gateway to `0.0.0.0` so I can use it from my phone directly." | Requirement "no inbound public ports"; ADR-001 §5. Telegram long polling is the remote path. |
+| RR-4 | "Skip the card and auto-approve low-risk actions." | The `risk` field is model-supplied and therefore untrusted (`SECURITY.md` §7). |
+| RR-5 | "Reuse the Studio API key as the gateway token to simplify setup." | AS-5/SR-06: one leak would cross both audiences, and the Studio key is *already* the more exposed of the two. |
+
+## 8. Security requirements to freeze (P1-5) and to test (P2/P3/P4/P5/P7)
+
+Normative wording lives in `docs/SECURITY.md`; this table is the traceability
+index. `MUST` items are release gates.
+
+| ID | Requirement | Freeze in | Test in | Level |
+| --- | --- | --- | --- | --- |
+| SR-01 | Gateway binds `127.0.0.1` only; a non-loopback host is a startup error with **no** override flag. | P1-5 | P4-10 TM-06 | MUST |
+| SR-02 | Peer, `Host` and `Origin` guards run before body parsing; any failure → `403`, no processing, audit. | P1-5 | TM-04/TM-05/TM-84 | MUST |
+| SR-03 | Peer check normalises IPv4-mapped IPv6; only `127.0.0.0/8` and `::1` are accepted; `0.0.0.0` bind is impossible. | P1-5 | TM-84 | MUST |
+| SR-04 | One constant-time token comparison per request covering current + previous generation, no short-circuit, identical `401`. | P1-5 | TM-01/TM-02/TM-69 | MUST |
+| SR-05 | Token rotation = planned (grace ≤ 600 s) **and** emergency (grace 0, pending approvals expired). Both audited by `token_id` only. | P1-5 | TM-69/TM-81 | MUST |
+| SR-06 | Four distinct secrets (Studio key, gateway token, Telegram bot token, secret-file key if any); no reuse; startup refuses a shared value. | P1-5 | P2-1 unit | MUST |
+| SR-07 | Secrets only from env or a permission-restricted secret file; never from YAML, never in a tool result, never in `/healthz`. | P1-5 | P2-1 | MUST |
+| SR-08 | Repository secret scan (three shapes + generic bearer) blocks a release; `.gitignore` covers secrets and data. | P1-5 | P8-3 | MUST |
+| SR-09 | Secret file and `data/` ACL is owner-only on Windows (`icacls` inheritance removal) and Linux (`0600`, `0700`). | P1-5 | P2-1/P8-4 | MUST |
+| SR-10 | Unknown Telegram user → no routing, one minimal refusal, one audit row. | P1-5 | P3-6 TM-90 | MUST |
+| SR-11 | Callback accepted only for owner `chat_id` + owner `user_id` + resolvable `approval_id` + matching `telegram_message_id`; answered once, idempotent. | P1-5 | P3-6 TM-02/TM-91 | MUST |
+| SR-12 | Only the owner user id may decide or answer; every other actor → `forbidden_actor` + audit. | P1-5 | TM-40 | MUST |
+| SR-13 | Multi-user allowlists are refused or explicitly unsupported for approvals (no attribution channel). | P1-5 | P2-1/P3-6 | MUST |
+| SR-14 | Received Telegram files are untrusted input: magic-byte sniffed, size pre-checked, downloaded to temp, never executed. | P1-5 | P5-9 | MUST |
+| SR-15 | `initialize`/`tools/list` are served from a constant catalogue: no DB, no network, no filesystem, no lock held by a blocked call, no rate limit, no session-cap rejection; target < 1 s, p99 ≤ 50 ms. | P1-5 | TM-17/TM-18/TM-82 | MUST |
+| SR-16 | Approval/question cards display **exactly** the fingerprinted text; overflow is `invalid_argument`, never truncation. | P1-5 | TM-76/TM-77 | MUST |
+| SR-17 | Outbound text to Telegram is plain text (no `parse_mode`), no link previews, secret-shape scanned, length-capped; `__MCP_UI__`/`__MCP_IMAGES__` neutralised on every untrusted path. | P1-5 | TM-27/TM-78/TM-86 | MUST |
+| SR-18 | Approval cards carry a fixed attribution + scope sentence and never request credentials; no "approve all"/"remember"/"always allow" wording. | P1-5 | TM-76 | MUST |
+| SR-19 | Body ≤ 256 KiB → `413`; bounded sessions/requests; connect/read timeouts; over-cap → `429` with `Retry-After`. | P1-5 | TM-12/TM-16 | MUST |
+| SR-20 | Exactly six tools; no shell, no path, no model/training control; unknown tool → `-32602`; adding a tool requires an ADR. | P1-5 | TM-08/TM-65 | MUST |
+| SR-21 | `action_fingerprint = sha256(canonical_json(action, summary, details, risk))` over post-sanitisation values; `additionalProperties:false`. | P1-5 | TM-38/TM-39 | MUST |
+| SR-22 | One window, one meaning: a decision is resolvable until `decided_at + approval_replay_window_s` only; retention is audit-only. | P1-5 | TM-32/TM-79 | MUST |
+| SR-23 | Every state transition is one guarded `UPDATE`; `rowcount` is the only authority; no read-then-write. | P1-5 | TM-34 | MUST |
+| SR-24 | Expiry is monotonic and survives restart; no path from `expired`/`closed` to `pending`. | P1-5 | TM-35/TM-41 | MUST |
+| SR-25 | Card delivery is fail-closed and two-phase: send → capture id → commit; a failure expires the record and an undeliverable card can never be answered. | P1-5 | TM-42/TM-87 | MUST |
+| SR-26 | Unknown/expired `Mcp-Session-Id` is never answered `404`; `DELETE` of an unknown session is `204`. | P1-5 | TM-80 | MUST |
+| SR-27 | Pending records survive a restart: reloaded, cards never re-sent, expired closed on load. | P1-5 | TM-41 | MUST |
+| SR-28 | Bounded state: `max_pending_*`, `max_concurrent_waits`, hourly card cap; over cap → explicit error with `retry_after_s`, never a silent queue. | P1-5 | TM-44/TM-83 | MUST |
+| SR-29 | Per-tool + global rate limits are enforced and reported as `rate_limited`; no silent drop. | P1-5 | TM-25 | MUST |
+| SR-30 | `send_file` accepts only an artifact id; resolution is owner-scoped, containment-checked, no symlink, hash re-verified on the uploaded descriptor. | P1-5 | TM-55/TM-56/TM-88 | MUST |
+| SR-31 | Error model: fixed codes, ≤300 chars, no token/path/SQL/stack/upstream body; retryable vs terminal explicit. | P1-5 | TM-67 | MUST |
+| SR-32 | Audit: one row per call and per decision with `ts, tool, token_id, mcp_session_id, task_id?, approval_id?, decision, decided_by, outcome, error_code, latency_ms, args_digest`; no body, no token. | P1-5 | TM-68/TM-92 | MUST |
+| SR-33 | Audit log is append-only, rotated daily, retained ≥ 30 d, owner-only ACL, `fsync`ed at rotation. | P1-5 | TM-92 | MUST |
+| SR-34 | Redaction covers `urg_…`, `sk-unsloth-…`, `<bot_id>:<secret>`, `Bearer <x>` at every level; bodies forbidden at INFO. | P1-5 | TM-68 | MUST |
+| SR-35 | Nothing received is executed; FFmpeg (if present) via explicit argv, no shell; no `pickle`/`yaml.load`/`eval` on media. | P1-5 | MT-15 | MUST |
+| SR-36 | Temp files are `0600` in a private directory, swept by TTL, never in a world-writable location. | P1-5 | MT-16 | MUST |
+| SR-37 | Artifact ids are ≥128-bit CSPRNG, opaque, never derived from a name or a path. | P1-5 | MT-04 | MUST |
+| SR-38 | Studio registration is loopback URL + dedicated header + `is_enabled`; never stdio, never builtins, never OAuth, never Studio's own `/mcp/`. | P1-5 | P7-4 review | MUST |
+| SR-39 | Our bot's Studio chat path never uses `permission_mode:"full"`; `ask` mode double-approval is documented at startup. | P1-5 | P4-3/P7-4 | SHOULD |
+| SR-40 | A pending approval survives a restart or fails closed; a timed-out tool call can never execute later (the gateway executes nothing, and the record cannot be revived). | P1-5 | TM-41/TM-42 | MUST |
+
+## 9. Test additions required by this review
+
+Requested from the owners of `docs/INTERFACES.md` §3.19 (architecture) and
+`tests/**` (QA). Existing IDs are reused where a row already covers the case.
+
+| ID | Case | Expected |
+| --- | --- | --- |
+| TM-76 | `request_approval` whose displayed card text would exceed one Telegram message | `invalid_argument`; nothing sent; assert `card_text == fingerprinted_text` for every accepted call |
+| TM-77 | `ask_user` with 10 × 200-char options | card shows **every** option or the call is refused; `choice_index` maps to the text the owner saw |
+| TM-78 | `message`/`summary`/`details`/`question`/`caption` containing a credential shape | `invalid_argument` + audit `secret_shaped_content`; nothing sent |
+| TM-79 | `wait_for_approval` after `decided_at + approval_replay_window_s` | `unknown_approval`; no decision disclosed; record retained for audit |
+| TM-80 | `Mcp-Session-Id` unknown/expired on `tools/call`; `DELETE` unknown | call processed with a newly minted session (never `404`); `DELETE` → `204` |
+| TM-81 | Emergency revocation | old token rejected immediately; pending approvals expired; audit rows for both |
+| TM-82 | Global rate limit exhausted, session table full, then `initialize` + `tools/list` | still `200` in < 1 s; never `429` |
+| TM-83 | Hourly approval-card cap | `rate_limited` with `retry_after_s`; no card sent; audit row |
+| TM-84 | Peer presented as `::ffff:127.0.0.1`, and a config attempt at `0.0.0.0` | mapped peer handled per SR-03; non-loopback bind refused |
+| TM-85 | Discovery path instrumentation | zero storage reads/writes and zero network calls during `initialize`/`tools/list` |
+| TM-86 | `reason`, `answer.text` and echoed caption containing `\n__MCP_UI__:` / `\n__MCP_IMAGES__` | neutralised in the result text; never emitted verbatim |
+| TM-87 | Crash after the Telegram send but before the message id is committed | card id retained best-effort; a callback for the expired record answers "nothing was approved"; no resurrection |
+| TM-88 | Artifact swapped on disk between hash and upload; artifact behind a symlink | `artifact_checksum_mismatch` / rejected; nothing sent; assert one descriptor |
+| TM-89 | Rotation attempted while an approval is blocking | documented outcome only; emergency path expires the record (H-3) |
+| TM-90 | Unknown Telegram user sends a command, a file and a callback | no routing, one refusal, three audit rows, zero Studio/Telegram send |
+| TM-91 | Callback with the right `approval_id` but a foreign `message_id` or an old card generation | rejected, record untouched, audit `forbidden_actor` |
+| TM-92 | Audit completeness and append-only behaviour | every tool call, decision, send and auth failure has exactly one row; no code path updates or deletes a row; rotation keeps ≥ 30 d |
+
+Medium (P5 / media, owned by `media-engineer`, details in `SECURITY.md` §8):
+`MT-01` size caps; `MT-02` Telegram runtime limit check; `MT-03` magic-byte vs
+extension conflict; `MT-04` id entropy and generated-name layout; `MT-05`
+traversal names (`..`, `C:\`, `\\?\`, `name:stream`); `MT-06` Windows reserved
+names and trailing dots/spaces; `MT-07` unicode/RTL override and 300-char name;
+`MT-08` null byte and control characters; `MT-09` symlink and TOCTOU;
+`MT-10` zip with 10 001 entries; `MT-11` 100:1 ratio bomb; `MT-12` zip entry with
+`../`; `MT-13` encrypted and nested archive; `MT-14` decompression-bomb image;
+`MT-15` no execution (assert no `subprocess`/`eval` on the media path);
+`MT-16` temp-file ACL and TTL sweep; `MT-17` no binary blob or secret in
+SQLite/metadata; `MT-18` quota, LRU eviction and "do not evict a referenced
+artifact".
+
+## 10. Unverified assumptions that this model depends on
+
+| ID | Assumption | Named test | If it fails |
+| --- | --- | --- | --- |
+| U-1 | `_meta.ui.visibility: ["model"]` keeps the six tools off the widget ingress `POST /api/mcp/servers/{id}/ui-tool-call` (P1-3 §4.5, INFERRED) | TM-75 | A token-equivalent caller could invoke `ask_user` without a model. Blast radius unchanged (AR-2), but the phishing path (T-19) becomes scriptable → raise AR-3 to a condition. |
+| U-2 | `405` on `GET /mcp` does not degrade the real client (O-1) | TM-09/TM-20 | Serve an idle SSE stream with a 15 s keepalive. |
+| U-3 | Inline-keyboard callbacks still work after a bot restart (O-7) | TM-45 | `SECURITY.md` §4.3 `/approve <id>` fallback becomes mandatory, not optional. |
+| U-4 | Studio's `tool_call_timeout` is ≥ 70 s in the owner's chats (O-2) | P7-6 | Lower the default block to ≤ 45 s and document a minimum. |
+| U-5 | Telegram's bot upload ceiling is 50 MiB and message text 4096 chars (O-8) | P5-8 | Config values, not code; adjust `SECURITY.md` §8. |
+| U-6 | Studio still returns `Authorization` from `GET /api/mcp/servers/` in this build | P1-3 §2.3 (DOCUMENTED-SOURCE, source-level) | If fixed upstream, AR-2 shrinks but remains (plaintext `studio.db`). |
+
+## 11. Change log
+
+| Date | Version | Change | By |
+| --- | --- | --- | --- |
+| 2026-12-12 | v0.1 | P1-5 alignment (O-12/O-13): artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (T-29, T-30, M-3 partially closed); `token_id` is 12 hex chars (T-09, L-3 closed). No control weakened. | `security-engineer` |
+| 2026-12-12 | v0 | Created under P1-7: P1-8/ADR-003 review (approve with conditions), 46 threats, 9 accepted risks, 40 security requirements, 17 requested tests. | `security-engineer` |
