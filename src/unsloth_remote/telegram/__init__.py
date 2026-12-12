@@ -6,14 +6,17 @@ callbacks, the outbound sender and file upload. It never reaches into Studio, me
 the MCP gateway directly; those arrive through injected ports (``docs/INTERFACES.md``
 §4.1.2, §4.2.6).
 
-Phase 3.1 ships exactly:
+Phase 3 ships exactly:
 
 * :class:`~.bot.TelegramBot` — build, start, gate, stop, error handler;
 * :class:`~.access.AccessPolicy` / :class:`~.access.RefusalThrottle` — allowlist and
   one-refusal-per-window rule;
 * :class:`~.dedupe.UpdateDeduper` — bounded TTL cache of ``update_id``;
 * :class:`~.tasks.HandlerTasks` — in-flight handler tracking for shutdown;
-* ``/start``, ``/help``, ``/status`` in :mod:`.commands`.
+* :class:`~.registry.CommandRegistry` / :class:`~.registry.CommandSpec` — the command
+  table whose entries are rendered by ``/help`` and registered as handlers;
+* ``/start``, ``/help``, ``/status``, ``/settings`` and the fixed unknown-command hint
+  in :mod:`.commands`.
 """
 
 from __future__ import annotations
@@ -27,19 +30,30 @@ from .bot import (
     build_application,
     error_code_for,
 )
-from .commands import HELP_TEXT, REFUSAL_TEXT, START_TEXT, HealthProbe, reply, status_text
+from .commands import (
+    REFUSAL_TEXT,
+    START_TEXT,
+    UNKNOWN_COMMAND_TEXT,
+    HealthProbe,
+    reply,
+    settings_text,
+    status_text,
+)
 from .dedupe import UpdateDeduper
+from .registry import CommandRegistry, CommandSpec
 from .tasks import HandlerTasks
 
 __all__ = [
     "ALLOWED_UPDATES",
-    "HELP_TEXT",
     "POLL_BOOTSTRAP_RETRIES",
     "REFUSAL_TEXT",
     "START_TEXT",
+    "UNKNOWN_COMMAND_TEXT",
     "AccessDecision",
     "AccessPolicy",
     "BotState",
+    "CommandRegistry",
+    "CommandSpec",
     "HandlerTasks",
     "HealthProbe",
     "RefusalThrottle",
@@ -48,5 +62,6 @@ __all__ = [
     "build_application",
     "error_code_for",
     "reply",
+    "settings_text",
     "status_text",
 ]

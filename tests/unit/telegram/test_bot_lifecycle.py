@@ -39,7 +39,8 @@ def test_build_registers_the_gate_commands_and_error_handler() -> None:
     bot = make_bot(application)
     built = bot.build()
     assert built is application
-    assert application.groups == {-1: 1, 0: 3}
+    # Four commands plus the trailing unknown-command handler in group 0.
+    assert application.groups == {-1: 1, 0: 5}
     assert len(application.error_handlers) == 1
     assert bot.application is application
 
@@ -50,7 +51,7 @@ def test_build_is_idempotent() -> None:
     bot = make_bot(application)
     bot.build()
     bot.build()
-    assert application.groups == {-1: 1, 0: 3}
+    assert application.groups == {-1: 1, 0: 5}
 
 
 def test_the_real_application_is_built_with_the_configured_token() -> None:

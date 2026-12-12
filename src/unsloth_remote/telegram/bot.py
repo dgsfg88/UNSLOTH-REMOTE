@@ -9,7 +9,10 @@ What this module owns
   polling bootstrap deletes any webhook left on the bot account.
 * A handler-group ``-1`` gate: ``update_id`` dedupe → allowlist → chat scope. Nothing
   else runs for a rejected update, and an unknown user gets one short refusal.
-* ``/start``, ``/help``, ``/status``; no general text handler yet (P3-4).
+* The command surface as a registry (:mod:`.registry`): ``/start``, ``/help``,
+  ``/status``, ``/settings``, plus a trailing ``MessageHandler(filters.COMMAND)`` that
+  answers any other command with one fixed hint. There is no general text handler yet
+  (P3-4).
 * A redacted error handler and a bounded shutdown: stop polling, let ``Application``
   drain, cancel leftover handler tasks, close the Application. Every step is
   idempotent, so a second ``stop()`` is a no-op and a second ``start()`` while running
@@ -70,7 +73,9 @@ from telegram.ext import (
     ApplicationHandlerStop,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
     TypeHandler,
+    filters,
 )
 
 from unsloth_remote.config import (
@@ -87,15 +92,22 @@ from unsloth_remote.ports import IdGenerator, IdKind
 
 from .access import AccessDecision, AccessPolicy, RefusalThrottle
 from .commands import (
+    HELP_DESCRIPTION,
     REFUSAL_TEXT,
+    SETTINGS_DESCRIPTION,
+    START_DESCRIPTION,
+    STATUS_DESCRIPTION,
     HandlerCallback,
     HealthProbe,
-    help_command,
+    make_help_handler,
+    make_settings_handler,
     make_status_handler,
     reply,
     start_command,
+    unknown_command,
 )
 from .dedupe import UpdateDeduper
+from .registry import CommandRegistry, CommandSpec
 from .tasks import HandlerTasks
 
 __all__ = [
@@ -292,6 +304,7 @@ class TelegramBot:
         "_access",
         "_application",
         "_clock",
+        "_commands",
         "_dedupe",
         "_factory",
         "_health",
@@ -332,6 +345,7 @@ class TelegramBot:
         self._refusals = RefusalThrottle(clock=self._clock)
         self._access = AccessPolicy.from_settings(settings)
         self._tasks = HandlerTasks()
+        self._commands = self._build_commands()
         self._shutdown_grace_s = max(0.0, float(shutdown_grace_s))
         self._lock = asyncio.Lock()
         self._application: ApplicationLike | None = None
@@ -349,6 +363,15 @@ class TelegramBot:
     def access(self) -> AccessPolicy:
         """The allowlist/chat policy the gate enforces."""
         return self._access
+
+    @property
+    def commands(self) -> CommandRegistry:
+        """The command registry: exactly the commands this build implements.
+
+        ``/help`` renders it and :meth:`_ensure_application` registers it, so the list
+        a user sees and the handlers that exist cannot disagree (P3-2 requirement 1).
+        """
+        return self._commands
 
     @property
     def state(self) -> BotState:
@@ -371,8 +394,8 @@ class TelegramBot:
         """Build the application and register this phase's handlers, without starting it.
 
         Returns:
-            The application, carrying the group ``-1`` gate, the three commands and the
-            error handler.
+            The application, carrying the group ``-1`` gate, one handler per available
+            command, the trailing unknown-command handler and the error handler.
 
         Failure modes: whatever the factory or PTB handler registration raises. Nothing
         is cached when registration fails, so a retry rebuilds cleanly.
@@ -655,26 +678,75 @@ class TelegramBot:
         """Build the application once and register the gate, commands and error handler.
 
         Returns:
-            The application, already carrying every handler of this phase.
+            The application, already carrying every handler of this phase: the group
+            ``-1`` gate, one handler per available command and the trailing
+            unknown-command handler.
 
         Failure modes: whatever the factory raises (normally a ``config_*`` error or a
         PTB construction error). Nothing is cached when registration fails.
 
         PTB keeps handler groups sorted ascending and runs at most one handler per
-        group, so group ``-1`` is always evaluated first: the gate cannot be reordered
-        by a later registration.
+        group — the first whose ``check_update`` matches. Group ``-1`` therefore always
+        runs first (the gate cannot be reordered by a later registration), and within
+        group ``0`` the unknown-command ``MessageHandler`` sits after every
+        ``CommandHandler``, so it only sees a command no known handler claimed.
         """
         if self._application is not None:
             return self._application
         application = self._factory(self._settings)
         application.add_handler(TypeHandler(Update, self.gate), group=-1)
-        status = make_status_handler(self._health, poller_state=lambda: self.poller)
-        application.add_handler(CommandHandler("start", self._guarded(start_command)))
-        application.add_handler(CommandHandler("help", self._guarded(help_command)))
-        application.add_handler(CommandHandler("status", self._guarded(status)))
+        for spec in self._commands.available:
+            application.add_handler(CommandHandler(spec.name, spec.handler))
+        application.add_handler(MessageHandler(filters.COMMAND, self._guarded(unknown_command)))
         application.add_error_handler(self.on_error)
         self._application = application
         return application
+
+    def _build_commands(self) -> CommandRegistry:
+        """Assemble the command registry from the handlers this build implements.
+
+        Returns:
+            A registry with ``/start``, ``/help``, ``/status`` and ``/settings``, each
+            wrapped by :meth:`_guarded`. Registration order is the ``/help`` order and
+            the handler order.
+
+        Commands whose backend does not exist yet (``/chat``, ``/model``, ``/approve``,
+        ``/gpu``, …) are **not** registered: their phases add their own spec. A
+        ``available=False`` spec would be skipped by :meth:`_ensure_application` and by
+        ``/help`` — no such spec exists here (P3-2 requirement 1).
+
+        The registry is frozen before it is returned: ``/help`` and the handler
+        registration read the same closed table.
+
+        Failure modes: none; every handler is a closure over already-validated state.
+        """
+        registry = CommandRegistry()
+        registry.register(CommandSpec("start", START_DESCRIPTION, self._guarded(start_command)))
+        # /help renders the registry at call time, so registering it before /status and
+        # /settings is safe: by the time a user types /help, all four are present.
+        registry.register(
+            CommandSpec("help", HELP_DESCRIPTION, self._guarded(make_help_handler(registry)))
+        )
+        registry.register(
+            CommandSpec(
+                "status",
+                STATUS_DESCRIPTION,
+                self._guarded(make_status_handler(self._health, poller_state=lambda: self.poller)),
+            )
+        )
+        registry.register(
+            CommandSpec(
+                "settings",
+                SETTINGS_DESCRIPTION,
+                self._guarded(
+                    make_settings_handler(
+                        self._settings, self._access, poller_state=lambda: self.poller
+                    )
+                ),
+            )
+        )
+        registry.freeze()
+        return registry
 
     def _guarded(self, handler: HandlerCallback) -> HandlerCallback:
         """Wrap a command handler with a second allowlist check and task tracking.

@@ -1,4 +1,5 @@
-"""``/start``, ``/help`` and ``/status`` rendering (P3-1 requirement 4)."""
+"""``/start`` and ``/status`` rendering (P3-1). ``/help``/``/settings`` live in
+``test_help_and_unknown.py`` and ``test_settings.py`` (P3-2)."""
 
 from __future__ import annotations
 
@@ -11,10 +12,8 @@ from telegram_support import OWNER_CHAT_ID, FakeBot, FakeContext, FakeUpdate, sn
 
 from unsloth_remote.monitoring.health import ComponentHealth, ComponentStatus, HealthSnapshot
 from unsloth_remote.telegram.commands import (
-    HELP_TEXT,
     MAX_STATUS_CHARS,
     START_TEXT,
-    help_command,
     make_status_handler,
     reply,
     start_command,
@@ -33,16 +32,6 @@ async def test_start_sends_plain_text_to_the_chat() -> None:
     assert sent["text"] == START_TEXT
     assert sent["disable_web_page_preview"] is True
     assert sent["parse_mode"] is None
-
-
-async def test_help_sends_the_command_list() -> None:
-    """``/help`` lists exactly the commands of this phase."""
-    context = FakeContext()
-    await help_command(FakeUpdate(), context)  # type: ignore[arg-type]
-    [sent] = context.bot.sent
-    assert sent["text"] == HELP_TEXT
-    for command in ("/start", "/help", "/status"):
-        assert command in sent["text"]
 
 
 async def test_an_update_without_a_chat_is_not_answered() -> None:

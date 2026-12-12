@@ -1,13 +1,22 @@
-"""Minimal command surface: ``/start``, ``/help`` and ``/status`` (task P3-1).
+"""Command surface: ``/start``, ``/help``, ``/status`` and ``/settings`` (task P3-2).
 
-Three commands only, all **plain text** (no ``parse_mode``, previews disabled —
-``docs/INTERFACES.md`` §4.8.7 L-4) and all reachable only after the allowlist gate in
-:mod:`unsloth_remote.telegram.bot`.
+Every command here is backed by data the bot already has:
 
-``/status`` renders an injected health probe. It is the :meth:`Runtime.snapshot` /
-:meth:`Runtime.health` callable supplied by the composition root, so the message can
-only show what the core platform actually reported; this module never invents a
-Studio, model or media state (P3-1 scope).
+* ``/start`` — one fixed paragraph;
+* ``/help`` — rendered from :class:`~unsloth_remote.telegram.registry.CommandRegistry`,
+  so it can never list a command the bot does not have;
+* ``/status`` — an injected health probe (:class:`HealthProbe`), i.e. the
+  :meth:`Runtime.snapshot` / :meth:`Runtime.health` callable of the composition root;
+* ``/settings`` — the ``telegram.*`` snapshot the transport is running with, minus
+  every secret and every id (§4.5.3, §4.8.7).
+
+Everything is **plain text** (no ``parse_mode``, previews disabled — ``docs/INTERFACES.md``
+§4.8.7 L-4) and reachable only after the allowlist gate in
+:mod:`unsloth_remote.telegram.bot` plus that module's per-handler re-check.
+
+An unknown command is answered by :func:`unknown_command`, registered as
+``MessageHandler(filters.COMMAND)`` *after* the known commands: one fixed hint
+(:data:`UNKNOWN_COMMAND_TEXT`) that never quotes what the user sent.
 
 There is deliberately **no general text handler** yet: a plain message is not routed
 anywhere until P3-4 adds the chat path, so the bot cannot silently drop or answer one.
@@ -17,32 +26,41 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Any, Final, Protocol
+from typing import Final, Protocol
 
 from telegram import Update
 from telegram.ext import ContextTypes
 
+from unsloth_remote.config import TelegramSettings
 from unsloth_remote.monitoring.health import HealthSnapshot
 
+from .access import AccessPolicy
+from .registry import CommandRegistry, HandlerCallback
+
 __all__ = [
-    "HELP_TEXT",
+    "HELP_DESCRIPTION",
     "MAX_STATUS_CHARS",
     "REFUSAL_TEXT",
+    "SETTINGS_DESCRIPTION",
+    "START_DESCRIPTION",
     "START_TEXT",
+    "STATUS_DESCRIPTION",
     "STATUS_TIMEOUT_S",
+    "UNKNOWN_COMMAND_TEXT",
     "HandlerCallback",
     "HealthProbe",
-    "help_command",
+    "accepted_user_count",
+    "make_help_handler",
+    "make_settings_handler",
     "make_status_handler",
     "reply",
+    "settings_text",
     "start_command",
     "status_text",
+    "unknown_command",
 ]
-
-#: Handler signature accepted by ``python-telegram-bot`` 22.x.
-HandlerCallback = Callable[[Update, ContextTypes.DEFAULT_TYPE], Coroutine[Any, Any, None]]
 
 #: The fixed refusal of ``docs/SECURITY.md`` §4.1 and the §4.4.2 ``not_authorised``
 #: user message: one short sentence, no detail, no hint about the owner.
@@ -55,16 +73,19 @@ START_TEXT: Final[str] = (
     "Use /help for the commands, /status for a health check."
 )
 
-#: ``/help`` — the command list of this phase. Later phases extend it.
-HELP_TEXT: Final[str] = (
-    "Unsloth Remote commands\n"
-    "/start - confirm the bot is reachable\n"
-    "/help - show this list\n"
-    "/status - report core platform health\n"
-    "\n"
-    "Only allowlisted users are answered. A notification, approval or chat reply "
-    "arrives here when Studio sends one."
-)
+#: One-line descriptions, the single source of truth for ``/help``. They are
+#: registered by the transport and rendered by
+#: :meth:`~unsloth_remote.telegram.registry.CommandRegistry.help_text`, so the list a
+#: user sees and the handlers the bot registers cannot drift apart.
+START_DESCRIPTION: Final[str] = "confirm the bot is reachable"
+HELP_DESCRIPTION: Final[str] = "list the available commands"
+STATUS_DESCRIPTION: Final[str] = "report core platform health"
+SETTINGS_DESCRIPTION: Final[str] = "show the Telegram settings in use"
+
+#: The one answer an unknown command gets. Fixed text: it never echoes the command
+#: the sender typed (untrusted input, §4.8.7) and never reveals whether a future
+#: command exists.
+UNKNOWN_COMMAND_TEXT: Final[str] = "Unknown command. Use /help for the available commands."
 
 #: Budget for the injected health probe. A hung probe must not hold the handler; the
 #: answer then says the snapshot is unavailable instead of guessing.
@@ -200,16 +221,141 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await reply(context, _chat_id(update), START_TEXT)
 
 
-async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle ``/help``: the command list of this phase.
+def make_help_handler(registry: CommandRegistry) -> HandlerCallback:
+    """Build the ``/help`` callback around the live command registry.
 
     Args:
-        update: the incoming update.
+        registry: the registry the transport registers its commands in. The text is
+            rendered **at call time**, so ``/help`` always matches the handlers that
+            are actually wired — including ``/help`` itself.
+
+    Returns:
+        A handler callback with the ``python-telegram-bot`` signature.
+
+    Failure modes: none; an empty registry renders its own "no command" line.
+    """
+
+    async def _help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        await reply(context, _chat_id(update), registry.help_text())
+
+    return _help
+
+
+async def unknown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle any ``/command`` the registry does not know: one fixed hint.
+
+    Args:
+        update: the incoming update (only its chat is read).
         context: the handler context.
 
-    Returns: ``None``. Failure modes: none surfaced.
+    Returns:
+        ``None``. The answer is :data:`UNKNOWN_COMMAND_TEXT` verbatim: the message text
+        is never read, so nothing the sender typed can be echoed, and no Studio, media
+        or approval code is reached (§4.8.7). Failure modes: none surfaced.
     """
-    await reply(context, _chat_id(update), HELP_TEXT)
+    await reply(context, _chat_id(update), UNKNOWN_COMMAND_TEXT)
+
+
+def accepted_user_count(access: AccessPolicy) -> int:
+    """Count the Telegram accounts this transport will actually answer.
+
+    Args:
+        access: the allowlist/chat policy the gate enforces.
+
+    Returns:
+        ``0`` when no owner is configured, ``1`` while only the owner is accepted (the
+        product default, even if ``telegram.allowed_user_ids`` names more), otherwise
+        the number of distinct accepted ids. The owner id itself is never returned or
+        rendered — only this count.
+
+    Failure modes: none.
+    """
+    owner = access.owner_user_id
+    if owner is None:
+        return 0
+    if not access.allow_multiple_users:
+        return 1
+    return len(access.allowed_user_ids | {owner})
+
+
+def settings_text(
+    settings: TelegramSettings,
+    access: AccessPolicy,
+    *,
+    poller: str | None = None,
+) -> str:
+    """Render the ``telegram.*`` settings the bot is running with, as plain text.
+
+    Args:
+        settings: the immutable ``telegram`` section (``docs/INTERFACES.md`` §4.5.3).
+        access: the allowlist policy, used only for the accepted-user **count**.
+        poller: this transport's polling state (``running``/``backoff``/``stopped``),
+            omitted from the line when the caller has none.
+
+    Returns:
+        A header line plus eight field lines, each a label and a value the bot really
+        holds: enabled, polling, owner configured (``yes``/``no``), accepted-user count,
+        message chunk size, edit interval, update-dedupe TTL and the webhook status. It
+        never contains the bot token, an owner/user/chat id, a URL or any other secret:
+        the only values are booleans, one count, three validated integers and fixed
+        phrases.
+
+    Failure modes: none.
+    """
+    polling = "long polling" if poller is None else f"long polling ({poller})"
+    if not access.allow_multiple_users:
+        users = f"{accepted_user_count(access)} (owner only)"
+    else:
+        users = f"{accepted_user_count(access)} (multiple users enabled)"
+    if settings.webhook_url is None:
+        webhook = "none (long polling only)"
+    else:
+        # Never render the URL: configuration validation already refuses a non-null
+        # value, and a URL can embed credentials.
+        webhook = "set, refused (long polling only)"
+    lines: list[str] = [
+        "Unsloth Remote Telegram settings",
+        f"enabled: {'yes' if settings.enabled else 'no'}",
+        f"polling: {polling}",
+        f"owner configured: {'yes' if settings.owner_user_id is not None else 'no'}",
+        f"allowed users: {users}",
+        f"message chunk: {settings.message_chunk_chars} characters",
+        f"edit interval: {settings.edit_interval_ms} ms",
+        f"update dedupe TTL: {settings.update_dedupe_ttl_s} s",
+        f"webhook: {webhook}",
+    ]
+    return "\n".join(lines)
+
+
+def make_settings_handler(
+    settings: TelegramSettings,
+    access: AccessPolicy,
+    *,
+    poller_state: Callable[[], str] | None = None,
+) -> HandlerCallback:
+    """Build the ``/settings`` callback around the injected settings snapshot.
+
+    Args:
+        settings: the immutable ``telegram`` section this transport runs with.
+        access: the allowlist policy, used only for the accepted-user count.
+        poller_state: optional callable returning the transport's polling state.
+
+    Returns:
+        A handler callback with the ``python-telegram-bot`` signature.
+
+    Failure modes: none; a raising ``poller_state`` only drops the state suffix.
+    """
+
+    async def _settings(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        poller = None
+        if poller_state is not None:
+            try:
+                poller = poller_state()
+            except Exception:  # noqa: BLE001 - a status label cannot fail the reply
+                poller = None
+        await reply(context, _chat_id(update), settings_text(settings, access, poller=poller))
+
+    return _settings
 
 
 def make_status_handler(

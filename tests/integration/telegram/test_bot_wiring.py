@@ -4,6 +4,12 @@ These tests build the genuine ``python-telegram-bot`` ``Application`` with a *sh
 token. Building performs no network I/O (only ``initialize`` would call ``getMe``), so
 the test asserts the wiring — handler groups, update types, the error handler and the
 injected ``Runtime.snapshot`` health callable — without touching Telegram.
+
+P3-2 adds the command-routing checks. PTB's dispatcher evaluates handler groups in
+ascending order and stops at the first handler of a group whose ``check_update``
+matches (``telegram/ext/_application.py``, ``process_update``: ``break  # Only a max of
+1 handler per group is handled``). Asserting ``check_update`` per registered handler is
+therefore the same decision the dispatcher makes, without starting a polling loop.
 """
 
 from __future__ import annotations
@@ -14,17 +20,18 @@ from typing import Any
 
 import pytest
 from pydantic import SecretStr
-from telegram import Update
-from telegram.ext import ApplicationHandlerStop, CommandHandler, TypeHandler
+from telegram import Update, User
+from telegram.ext import ApplicationHandlerStop, CommandHandler, MessageHandler, TypeHandler
 
 from unsloth_remote.config import LoggingSettings, Settings, StudioSettings, TelegramSettings
 from unsloth_remote.lifecycle import Runtime
 from unsloth_remote.telegram.bot import ALLOWED_UPDATES, TelegramBot, build_application
-from unsloth_remote.telegram.commands import REFUSAL_TEXT, START_TEXT
+from unsloth_remote.telegram.commands import REFUSAL_TEXT, START_TEXT, UNKNOWN_COMMAND_TEXT
 
 pytestmark = pytest.mark.integration
 
 BOT_TOKEN = "987654321:" + "Q1w2E3r4" * 4 + "xyz"
+BOT_USERNAME = "unsloth_test_bot"
 OWNER_ID = 313131
 OTHER_ID = 909090
 STUDIO_KEY = "sk-unsloth-" + "M4n5B6v7" * 5
@@ -82,7 +89,7 @@ def handlers_of(application: Any, group: int) -> list[Any]:
 
 
 def test_the_real_application_is_polling_only_and_carries_every_handler() -> None:
-    """One updater, no webhook, group -1 gate, three commands, one error handler."""
+    """One updater, no webhook, group -1 gate, four commands, the unknown handler."""
     application = build_application(telegram_settings())
     assert application.updater is not None
     assert application.updater.running is False
@@ -99,11 +106,16 @@ def test_the_real_application_is_polling_only_and_carries_every_handler() -> Non
     assert isinstance(gate_handlers[0], TypeHandler)
     assert gate_handlers[0].type is Update
 
-    command_handlers = handlers_of(built, 0)
-    assert len(command_handlers) == 3
-    assert all(isinstance(handler, CommandHandler) for handler in command_handlers)
-    commands = {name for handler in command_handlers for name in handler.commands}
-    assert commands == {"start", "help", "status"}
+    group_zero = handlers_of(built, 0)
+    command_handlers = [handler for handler in group_zero if isinstance(handler, CommandHandler)]
+    assert len(command_handlers) == 4
+    commands = [name for handler in command_handlers for name in handler.commands]
+    assert commands == ["start", "help", "status", "settings"]
+
+    # The unknown-command hint is last in the group: PTB runs at most one handler per
+    # group (the first whose filter matches), so a known command never reaches it.
+    assert isinstance(group_zero[-1], MessageHandler)
+    assert len(group_zero) == len(command_handlers) + 1
 
     assert bot.on_error in built.error_handlers
 
@@ -170,6 +182,94 @@ async def test_the_registered_help_command_refuses_a_stranger() -> None:
             context,  # type: ignore[arg-type]
         )
     assert [entry["text"] for entry in context.bot.sent] == [REFUSAL_TEXT]
+
+
+# --------------------------------------------------------------------------- #
+# Command routing: known vs unknown, with real Bot API shaped updates
+# --------------------------------------------------------------------------- #
+
+
+def _command_update(application: Any, text: str) -> Update:
+    """Build a real ``Update`` for one command message, without touching the network.
+
+    ``CommandHandler.check_update`` reads ``message.get_bot().username``; PTB fills that
+    cache from ``getMe`` during ``initialize()``, which this offline test must not call,
+    so the cached bot identity is supplied directly.
+    """
+    application.bot._bot_user = User(  # noqa: SLF001 - avoids a network getMe
+        id=1, is_bot=True, first_name="Unsloth Remote", username=BOT_USERNAME
+    )
+    command = text.split()[0]
+    return Update.de_json(
+        {
+            "update_id": 7,
+            "message": {
+                "message_id": 1,
+                "date": 1700000000,
+                "chat": {"id": OWNER_ID, "type": "private"},
+                "from": {"id": OWNER_ID, "is_bot": False, "first_name": "Owner"},
+                "text": text,
+                "entities": [{"type": "bot_command", "offset": 0, "length": len(command)}],
+            },
+        },
+        application.bot,
+    )
+
+
+def test_a_known_command_is_claimed_by_exactly_one_command_handler() -> None:
+    """PTB takes the first matching handler of a group; ``/settings`` must be it."""
+    application = build_application(telegram_settings())
+    bot = TelegramBot(telegram_settings(), application_factory=lambda _s: application)
+    group_zero = handlers_of(bot.build(), 0)
+    update = _command_update(application, "/settings")
+
+    first_match = next(handler for handler in group_zero if handler.check_update(update))
+    assert isinstance(first_match, CommandHandler)
+    assert set(first_match.commands) == {"settings"}
+
+
+def test_an_unknown_command_is_claimed_only_by_the_trailing_message_handler() -> None:
+    """No known command matches, so the fixed hint — and nothing else — answers."""
+    application = build_application(telegram_settings())
+    bot = TelegramBot(telegram_settings(), application_factory=lambda _s: application)
+    group_zero = handlers_of(bot.build(), 0)
+    update = _command_update(application, "/zork")
+
+    assert [handler for handler in group_zero if _command_match(handler, update)] == []
+    assert isinstance(group_zero[-1], MessageHandler)
+    assert group_zero[-1].check_update(update) is True
+
+
+def _command_match(handler: Any, update: Update) -> bool:
+    """Whether a ``CommandHandler`` (not the trailing filter) claims the update."""
+    return isinstance(handler, CommandHandler) and bool(handler.check_update(update))
+
+
+async def test_the_registered_settings_command_renders_the_running_settings() -> None:
+    """End to end: the owner gets the settings lines, and no secret."""
+    application = build_application(telegram_settings())
+    bot = TelegramBot(telegram_settings(), application_factory=lambda _s: application)
+    settings_handler = next(
+        handler for handler in handlers_of(bot.build(), 0) if "settings" in handler.commands
+    )
+    context = FakeContext()
+    await settings_handler.callback(_owner_update(), context)  # type: ignore[arg-type]
+    [text] = [entry["text"] for entry in context.bot.sent]
+    assert text.startswith("Unsloth Remote Telegram settings")
+    assert "owner configured: yes" in text
+    assert BOT_TOKEN not in text
+    assert str(OWNER_ID) not in text
+
+
+async def test_the_registered_unknown_handler_answers_with_the_fixed_hint() -> None:
+    """End to end: the trailing handler answers an unknown command, allowlist first."""
+    application = build_application(telegram_settings())
+    bot = TelegramBot(telegram_settings(), application_factory=lambda _s: application)
+    group_zero = handlers_of(bot.build(), 0)
+    unknown = group_zero[-1]
+    context = FakeContext()
+    await unknown.callback(_owner_update(), context)  # type: ignore[arg-type]
+    assert [entry["text"] for entry in context.bot.sent] == [UNKNOWN_COMMAND_TEXT]
 
 
 # --------------------------------------------------------------------------- #
