@@ -74,6 +74,7 @@ contract frozen; threat model v0 accepted. **PASSED 2026-12-12** —
 | P2-0 | Package/test bootstrap: `pyproject.toml`, minimal package, tool config | devops | P1-5 |
 | P2-1 | Pydantic config: YAML + env, secret separation, safe defaults | architecture | P2-0, P1-5 |
 | P2-1b | Secret file loader, ACL and pairwise distinctness | security | P2-1 |
+| P2-1c | Shared `errors.py` and `ports.py` from INTERFACES §4.2/§4.4 | architecture | P2-1 |
 | P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture | P2-0, P1-5 |
 | P2-3 | Async event bus, typed events, subscriber isolation | architecture | P2-0, P1-5 |
 | P2-4 | Structured logging, redaction, health primitives | architecture | P2-0, P1-5 |
