@@ -1,13 +1,13 @@
-"""Process lifecycle and composition root (task P2-5, ``ARCHITECTURE.md`` §1.4).
+"""Process lifecycle and composition root (task P2-5 / P3-1b, ``ARCHITECTURE.md`` §1.4).
 
 One :class:`Runtime` object owns the start and stop sequence of the core platform.
-It is the only place that knows the concrete storage, events, monitoring and secret
-classes (§2.2 rule 5) and it holds **no business logic**: it wires, starts, reports
-health and stops. Telegram, Studio, the MCP gateway and media are deliberately absent —
-later phases add them at the marked points, not here.
+It is the only place that knows the concrete storage, events, monitoring, secret and
+Telegram classes (§2.2 rule 5) and it holds **no business logic**: it wires, starts,
+reports health and stops. Studio, the MCP gateway, media and agents are deliberately
+absent — later phases add them at the marked points, not here.
 
-Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus readiness)
-------------------------------------------------------------------
+Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and readiness)
+---------------------------------------------------------------------------------------
 
 #. **config** — the immutable :class:`~unsloth_remote.config.Settings` snapshot;
    refuse a non-loopback ``gateway.host`` (§4.5.4, ``SECURITY.md`` §2 rule 1).
@@ -28,14 +28,33 @@ Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus readiness)
    listener. With ``gateway.rotation_grace_s = 0`` every pending approval and
    question is expired with ``token_rotated`` first (H-3, §3.6).
 #. **events** — the bounded journal plus the bus, started as one unit.
-#. **health** — register ``config``/``storage``/``events``/``logging``, take the
-   first observation, and require readiness before serving anything.
-#. **ready** — the runtime is running.
+#. **health** — register ``config``/``storage``/``events``/``logging`` plus the
+   optional ``telegram`` component, take the first observation, and require
+   readiness before serving anything.
+#. **telegram** — build and start the long-polling transport (P3-1b). Skipped
+   entirely when ``telegram.enabled`` is false: no step is recorded, no component
+   appears and nothing is reported ``down``.
+#. **ready** — the runtime is running; ``app.ready`` logs the final aggregate.
 
-Shutdown is the reverse order (§1.3): mark not ready, drain and stop the bus, close
-the database with ``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers.
-Every step is idempotent; a failed start rolls back what it created and leaves the
-runtime ``failed``, never half-running.
+Shutdown is the reverse order (§1.3): mark not ready, stop the Telegram transport,
+drain and stop the bus, close the database with ``PRAGMA wal_checkpoint(TRUNCATE)``,
+flush the log handlers. Every step is idempotent; a failed start rolls back what it
+created — including a half-started transport — and leaves the runtime ``failed``,
+never half-running.
+
+Telegram is optional, never a readiness gate (P3-1b)
+----------------------------------------------------
+
+``ARCHITECTURE.md`` §1.4 says "discovery must never fail because Telegram is still
+connecting", so the transport is registered as an **optional** component
+(``required=False``): ``running`` is ``ok``, ``backoff`` is ``degraded`` and
+``stopped`` is ``down``, and none of the three changes readiness. A transport that
+fails to start therefore rolls the whole start back (the same contract as every other
+step) instead of leaving a process that claims to be running without its human
+channel; the bot itself is stopped first, so no listener and no task survives.
+
+The token never reaches this module's log records: the transport reads it once inside
+its own builder, and the logging pipeline masks its exact value as well (§4.8.5).
 
 Secrets never hot-reload (§4.5.5)
 ---------------------------------
@@ -60,17 +79,18 @@ from __future__ import annotations
 
 import asyncio
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Final
+from typing import Final, Protocol
 
 from unsloth_remote.config import (
     CONFIG_INVALID,
     CONFIG_LOOPBACK_REFUSED,
     ConfigError,
     Settings,
+    TelegramSettings,
     load_settings,
 )
 from unsloth_remote.errors import UnslothRemoteError
@@ -89,18 +109,23 @@ from unsloth_remote.monitoring.logging import (
     configure_logging,
     get_logger,
 )
-from unsloth_remote.ports import Clock, IdGenerator
+from unsloth_remote.ports import Clock, IdGenerator, TelegramHealth
 from unsloth_remote.security.secrets import SecretFileProvider, verify_effective_secrets
 from unsloth_remote.storage import Database, ReconcileOptions, reconcile
 from unsloth_remote.storage.records import ReconciliationReport
+from unsloth_remote.telegram import TelegramBot
 
 __all__ = [
     "CHECK_TIMEOUT_S",
     "HEALTH_COMPONENTS",
+    "TELEGRAM_COMPONENT",
     "LifecycleStep",
     "Runtime",
     "RuntimePhase",
+    "TelegramFactory",
+    "TelegramTransport",
     "build_secret_provider",
+    "build_telegram_transport",
 ]
 
 _LOG: Final[ComponentLogger] = get_logger("main")
@@ -109,10 +134,31 @@ _LOG: Final[ComponentLogger] = get_logger("main")
 #: takes longer than this is a `down`, not a slow start.
 CHECK_TIMEOUT_S: Final[float] = 5.0
 
-#: The components this composition root registers. Later phases add ``studio``,
-#: ``telegram`` and ``gateway``; none of them exists yet, and an unregistered component
-#: is never reported as ``down`` (§4.7).
+#: The components this composition root registers. Later phases add ``studio`` and
+#: ``gateway``; none of them exists yet, and an unregistered component is never
+#: reported as ``down`` (§4.7).
 HEALTH_COMPONENTS: Final[tuple[str, ...]] = ("config", "storage", "events", "logging")
+
+#: The optional Telegram component (P3-1b). Registered only when the transport is
+#: enabled, always ``required=False``: Telegram never gates readiness.
+TELEGRAM_COMPONENT: Final[str] = "telegram"
+
+#: The three ``TelegramHealth.poller`` tokens of §4.2.9 — the only values that may
+#: ever appear in the carrier or in a health record.
+POLL_RUNNING: Final[str] = "running"
+POLL_BACKOFF: Final[str] = "backoff"
+POLL_STOPPED: Final[str] = "stopped"
+
+#: §4.4.2 code for "the Telegram transport cannot deliver right now".
+TELEGRAM_UNAVAILABLE: Final[str] = "telegram_unavailable"
+
+#: ``Runtime.telegram_state`` when ``telegram.enabled`` is false: not an error, not
+#: ``stopped``, and never a health verdict (§4.7 "unregistered is never down").
+TELEGRAM_DISABLED: Final[str] = "disabled"
+
+#: ``Runtime.telegram_state`` for an enabled transport that is not built yet (before
+#: the telegram step, or after a failed start that rolled it back).
+TELEGRAM_UNKNOWN: Final[str] = "unknown"
 
 #: The only loopback literal the gateway may bind (§2 rule 1, §4.5.4).
 _LOOPBACK_HOST: Final[str] = "127.0.0.1"
@@ -169,6 +215,115 @@ def _canonical(path: Path) -> Path:
         return Path(os.path.abspath(path))
 
 
+class TelegramTransport(Protocol):
+    """The slice of the Telegram transport the composition root drives (P3-1b).
+
+    Declared as a protocol with flat primitives so the lifecycle can be driven by the
+    real :class:`~unsloth_remote.telegram.TelegramBot` **and** by a unit-test fake, with
+    no import of ``python-telegram-bot`` in a test and no token anywhere near the
+    runtime. The runtime only ever asks three questions: start, stop, and the poller
+    token the frozen ``TelegramHealth`` carries (§4.2.9).
+    """
+
+    @property
+    def poller(self) -> str:
+        """Return the poller token: ``running``, ``backoff`` or ``stopped``.
+
+        Inputs: none. Outputs: one of the three §4.2.9 tokens. Failure modes: none —
+        a value outside the set is normalised by :func:`_poller_token` before it is
+        reported.
+        """
+        ...
+
+    async def start(self) -> None:
+        """Build, initialise and start long polling.
+
+        Inputs: none. Outputs: ``None`` once polling runs.
+
+        Failure modes: ``config_*`` for an unusable configuration, or any transport
+        error. The implementation rolls its own application back before raising; the
+        composition root then runs :meth:`stop` as part of its startup rollback, so a
+        failed start leaves neither a listener nor a task behind.
+        """
+        ...
+
+    async def stop(self) -> None:
+        """Stop polling and close the transport.
+
+        Inputs: none. Outputs: ``None``; idempotent (a second call is a no-op).
+
+        Failure modes: none surfaced for a normal failure; propagates
+        :class:`asyncio.CancelledError` so a cancelled shutdown can be retried.
+        """
+        ...
+
+
+class TelegramFactory(Protocol):
+    """Build the Telegram transport from the ``telegram`` section plus injectables.
+
+    The composition root is the only place that constructs a transport, so the
+    collaborator wiring (health probe, id generator, monotonic clock) is fixed here and
+    a test replaces the whole factory instead of patching internals.
+    """
+
+    def __call__(
+        self,
+        settings: TelegramSettings,
+        *,
+        health: Callable[[], HealthSnapshot],
+        ids: IdGenerator,
+        clock: Callable[[], float],
+    ) -> TelegramTransport:
+        """Return an unstarted transport.
+
+        Args:
+            settings: the immutable ``telegram`` section (it carries the token; it is
+                never logged).
+            health: the health probe ``/status`` renders (``Runtime.snapshot``: cheap,
+                no I/O).
+            ids: the injected id generator (§4.8.2, Q-4.5).
+            clock: monotonic seconds for dedupe and refusal throttling.
+
+        Returns:
+            An unstarted transport. Building performs no I/O.
+
+        Failure modes: ``config_*`` when the token is missing — a value-free error.
+        """
+        ...
+
+
+def build_telegram_transport(
+    settings: TelegramSettings,
+    *,
+    health: Callable[[], HealthSnapshot],
+    ids: IdGenerator,
+    clock: Callable[[], float],
+) -> TelegramTransport:
+    """Build the default Telegram transport: the real :class:`TelegramBot` (P3-1).
+
+    This is the production :class:`TelegramFactory`; :class:`Runtime` uses it unless a
+    test injects its own. Building is side-effect free: the
+    ``python-telegram-bot`` application is created on the first :meth:`start`, so no
+    socket, no token validation and no event-loop policy is touched here.
+
+    Args:
+        settings: the ``telegram`` section. ``enabled`` is the caller's decision; the
+            token is read later, inside the transport.
+        health: the probe ``/status`` renders; ``Runtime.snapshot`` is the intended
+            value (last observed verdicts, never a fresh network probe).
+        ids: the injected id generator, used for the ``corr_id`` of an error record.
+        clock: monotonic seconds source for dedupe and the refusal throttle.
+
+    Returns:
+        A :class:`~unsloth_remote.telegram.TelegramBot` that has not started.
+
+    Failure modes: none — construction validates nothing and performs no I/O; a
+    missing token is refused by :meth:`~unsloth_remote.telegram.TelegramBot.start`,
+    which surfaces ``config_secret_missing`` without naming a value.
+    """
+    return TelegramBot(settings, health=health, ids=ids, clock=clock)
+
+
 class RuntimePhase(StrEnum):
     """The coarse lifecycle state of one :class:`Runtime`.
 
@@ -192,7 +347,9 @@ class LifecycleStep(StrEnum):
     :attr:`Runtime.steps` is the ordered trace. It is the executable form of
     ``ARCHITECTURE.md`` §1.4, so a test can assert the contract without patching
     internals: a startup trace always begins
-    ``config, logging, secrets, storage, reconcile, events, health, ready``.
+    ``config, logging, secrets, storage, reconcile, events, health, ready``, with
+    ``telegram`` between ``health`` and ``ready`` **only** when the transport is
+    enabled (a disabled transport records no step at all — §1.4 step 9 is skipped).
     """
 
     CONFIG = "config"
@@ -202,6 +359,7 @@ class LifecycleStep(StrEnum):
     RECONCILE = "reconcile"
     EVENTS = "events"
     HEALTH = "health"
+    TELEGRAM = "telegram"
     READY = "ready"
     ROLLBACK = "rollback"
     STOP = "stop"
@@ -225,13 +383,37 @@ def _internal(message: str) -> UnslothRemoteError:
     return UnslothRemoteError("internal", message=message)
 
 
+def _poller_token(value: object) -> str:
+    """Normalise a transport's poller state to a frozen §4.2.9 token.
+
+    ``TelegramHealth.poller`` is a closed set of three strings, so a transport that
+    answers anything else (a fake in a test, a future implementation) must never leak
+    an out-of-contract value into a health record or a ``/status`` line.
+
+    Args:
+        value: whatever the transport reported.
+
+    Returns:
+        ``running``, ``backoff`` or ``stopped``; an unexpected value becomes
+        ``stopped``, which is the fail-safe reading (nothing is polling).
+
+    Failure modes: none.
+    """
+    if value == POLL_RUNNING:
+        return POLL_RUNNING
+    if value == POLL_BACKOFF:
+        return POLL_BACKOFF
+    return POLL_STOPPED
+
+
 class Runtime:
     """The composition root of the core platform: wire, start, report, stop.
 
     One instance per process, created by :mod:`unsloth_remote.main` and nowhere else.
-    It owns the clock, the id generator, the database, the event journal/bus and the
-    health registry; it exposes them as read-only attributes for the modules that will
-    be wired in later phases (Telegram, MCP gateway, media, agents).
+    It owns the clock, the id generator, the database, the event journal/bus, the
+    health registry and (when enabled) the Telegram transport; it exposes them as
+    read-only attributes for the modules that will be wired in later phases (MCP
+    gateway, media, agents).
 
     Args:
         settings: the immutable snapshot. ``None`` loads it once through
@@ -249,14 +431,18 @@ class Runtime:
             always see the same mapping (that is what lets the provider detect an
             environment/file collision). ``None`` means ``os.environ``; tests and
             embedding pass a mapping and never touch the process environment.
+        telegram_factory: builds the Telegram transport for the ``telegram`` step
+            (P3-1b); defaults to :func:`build_telegram_transport`, i.e. the real
+            :class:`~unsloth_remote.telegram.TelegramBot`. A test injects a fake so no
+            token, socket or ``python-telegram-bot`` application is created.
 
     Failure modes of the constructor:
         * :class:`~unsloth_remote.config.ConfigError` (``config_*``) when the snapshot is
           loaded and invalid, including a secret-file ACL failure, a malformed or
           linked secret file and a collision between two effective secrets. No handler
           is installed yet, so ``main`` prints only the fixed §4.4.2 sentence.
-        * Nothing else: no file, engine, thread, task or listener is created before
-          :meth:`start`.
+        * Nothing else: no file, engine, thread, task, listener or transport is created
+          before :meth:`start`.
 
     The class is not thread-safe; it is driven by one asyncio task on one loop.
     """
@@ -278,6 +464,8 @@ class Runtime:
         "_reconcile_report",
         "_settings",
         "_steps",
+        "_telegram",
+        "_telegram_factory",
     )
 
     def __init__(
@@ -288,10 +476,13 @@ class Runtime:
         ids: IdGenerator | None = None,
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
+        telegram_factory: TelegramFactory | None = None,
     ) -> None:
         """Build an unstarted runtime (see the class docstring)."""
         snapshot: Mapping[str, str] = dict(os.environ) if env is None else dict(env)
         self._env: Mapping[str, str] = snapshot
+        self._telegram_factory: TelegramFactory = telegram_factory or build_telegram_transport
+        self._telegram: TelegramTransport | None = None
         provider: SecretFileProvider | None
         if settings is None:
             provider = build_secret_provider(snapshot)
@@ -394,9 +585,64 @@ class Runtime:
         return self._checkpoint_result
 
     @property
+    def telegram(self) -> TelegramTransport | None:
+        """The running Telegram transport, or ``None`` before start / after stop.
+
+        It is ``None`` whenever the transport is disabled, was not built yet, or has
+        been closed — including after a failed start, so nothing outside this class can
+        hold a half-started poller.
+        """
+        return self._telegram
+
+    @property
+    def telegram_state(self) -> str:
+        """The Telegram state for diagnostics: ``disabled``, ``unknown`` or a poller token.
+
+        Returns:
+            ``disabled`` when ``telegram.enabled`` is false (not an error, and not a
+            health verdict); ``unknown`` when the transport is enabled but not running
+            (before the telegram step, or after a failed start); otherwise the frozen
+            §4.2.9 poller token ``running``/``backoff``/``stopped``.
+
+        Failure modes: none; it never performs I/O and never raises.
+        """
+        if not self._settings.telegram.enabled:
+            return TELEGRAM_DISABLED
+        transport = self._telegram
+        if transport is None:
+            return TELEGRAM_UNKNOWN
+        return _poller_token(transport.poller)
+
+    @property
     def is_running(self) -> bool:
         """``True`` between a completed :meth:`start` and the beginning of :meth:`stop`."""
         return self._phase is RuntimePhase.RUNNING
+
+    def telegram_health(self) -> TelegramHealth | None:
+        """Return the frozen ``TelegramHealth`` carrier for the running transport.
+
+        Returns:
+            ``None`` when no transport is running (disabled, not started yet, or
+            stopped). Otherwise ``TelegramHealth(reachable, last_ok_at, outbox,
+            poller)`` of §4.2.9, built only from what this phase actually knows:
+            ``poller`` is the transport's own token, ``reachable`` is
+            ``poller == "running"`` (a running long poll means ``getUpdates`` is being
+            served), and ``outbox``/``last_ok_at`` are ``0``/``None`` because P3-1 has
+            no outbox and no last-ok source — the sender of P3-5 supplies those. No
+            field is invented to look healthier than the transport reported.
+
+        Failure modes: none; it reads state and performs no I/O.
+        """
+        transport = self._telegram
+        if transport is None:
+            return None
+        poller = _poller_token(transport.poller)
+        return TelegramHealth(
+            reachable=poller == POLL_RUNNING,
+            last_ok_at=None,
+            outbox=0,
+            poller=poller,
+        )
 
     # -- startup ----------------------------------------------------------- #
 
@@ -405,14 +651,15 @@ class Runtime:
 
         Inputs: none.
         Outputs: ``None``. On success :attr:`phase` is ``running``, :attr:`db` and
-        :attr:`bus` are set, the four health components report ``ok`` and the runtime
-        is ready.
+        :attr:`bus` are set, the four required health components report ``ok``, the
+        optional ``telegram`` component reflects its poller and the runtime is ready.
 
         Failure modes:
             * Propagates the underlying :class:`~unsloth_remote.errors.UnslothRemoteError`
-              (``config_*``, ``storage_*``) or the wiring defect it hit. Everything
-              already created is rolled back first, so a failed start leaves no open
-              database, no bus task and no log handler.
+              (``config_*``, ``storage_*``, ``telegram_*``) or the wiring defect it hit.
+              Everything already created is rolled back first — including a
+              half-started Telegram transport — so a failed start leaves no open
+              database, no bus task, no poller and no log handler.
             * :class:`~unsloth_remote.errors.UnslothRemoteError` (``internal``) when the
               runtime is not in ``created`` — a second start after stop, or a re-entrant
               start, is refused rather than half-applied.
@@ -443,7 +690,10 @@ class Runtime:
                 self._record(LifecycleStep.EVENTS)
                 await self._start_health()
                 self._record(LifecycleStep.HEALTH)
+                if await self._start_telegram():
+                    self._record(LifecycleStep.TELEGRAM)
                 self._record(LifecycleStep.READY)
+                self._log_ready()
             except BaseException as exc:
                 # BaseException: a cancellation must also close what it opened.
                 await self._rollback(exc)
@@ -692,11 +942,18 @@ class Runtime:
         )
 
     async def _start_health(self) -> None:
-        """Register the four components, observe them once and require readiness.
+        """Register the components, observe them once and require readiness.
+
+        The four core components are registered first, then — only when the transport
+        is enabled — the optional ``telegram`` component (``required=False``, §1.4
+        step 9: Telegram may reconnect while the rest of the process serves). Its first
+        observation is ``unknown`` because the bot is not built yet; the telegram step
+        reports the real verdict.
 
         Readiness is required *before* the ``ready`` step: a required component that is
         ``down`` or ``unknown`` after one observation means this process must not serve
-        anything (``ARCHITECTURE.md`` §1.4, ``INTERFACES.md`` §4.7).
+        anything (``ARCHITECTURE.md`` §1.4, ``INTERFACES.md`` §4.7). An optional
+        component never affects it.
 
         Failure modes:
             * :class:`ValueError` for a duplicate/malformed component registration (a
@@ -716,24 +973,131 @@ class Runtime:
             raise _internal("the registered health components drifted from the contract")
         for name, check in checks.items():
             self._health.register(name, check, required=True, timeout_s=CHECK_TIMEOUT_S)
+        if self._settings.telegram.enabled:
+            self._health.register(
+                TELEGRAM_COMPONENT,
+                self._check_telegram,
+                required=False,
+                timeout_s=CHECK_TIMEOUT_S,
+            )
         snapshot = await self._health.run()
         if not snapshot.ready:
             failing = sorted(
                 component.name
                 for component in snapshot.components
-                if component.status.value != "ok"
+                if component.required and component.status.value != "ok"
             )
             raise _internal(
                 "a required component is not ready after startup: "
                 + (", ".join(failing) if failing else "no observation")
             )
+
+    def _log_ready(self) -> None:
+        """Log the final aggregate once every step — including Telegram — finished.
+
+        It is emitted after the telegram step on purpose: an operator reading
+        ``app.ready`` must see the status the process actually serves with, not a
+        snapshot taken while the transport was still ``unknown``. Nothing here carries
+        a token, a chat id or a path.
+
+        Failure modes: none.
+        """
+        snapshot = self._health.snapshot()
         _LOG.info(
             "app.ready",
             status=snapshot.status.value,
             components=len(snapshot.components),
+            telegram=self.telegram_state,
         )
 
+    # -- Telegram (P3-1b) --------------------------------------------------- #
+
+    async def _start_telegram(self) -> bool:
+        """Build and start the long-polling transport when it is enabled (§1.4 step 9).
+
+        Returns:
+            ``True`` when a transport was started (the caller records the
+            ``telegram`` step), ``False`` when the transport is disabled — the step is
+            skipped entirely, no component is registered and nothing is reported
+            ``down``.
+
+        Failure modes:
+            * Any exception from the factory or from ``TelegramTransport.start``. The
+              transport stays referenced so the caller's rollback runs its ``stop``
+              too — one extra, idempotent close that guarantees no listener and no task
+              survives a failed start even if an implementation did not clean up after
+              itself. The exception is re-raised unchanged and never formatted with a
+              value.
+
+        The token is never read, logged or formatted here: the transport owns it and the
+        logging pipeline masks its exact value (§4.8.5).
+        """
+        settings = self._settings.telegram
+        if not settings.enabled:
+            _LOG.info("app.telegram_skipped", reason="disabled", required=False)
+            return False
+        transport = self._telegram_factory(
+            settings,
+            health=self.snapshot,
+            ids=self._ids,
+            clock=self._clock.monotonic,
+        )
+        self._telegram = transport
+        await transport.start()
+        self._health.report(TELEGRAM_COMPONENT, self._check_telegram())
+        _LOG.info(
+            "app.telegram_started",
+            poller=self.telegram_state,
+            required=False,
+        )
+        return True
+
+    async def _close_telegram(self) -> None:
+        """Stop the transport and drop the reference; log, never raise.
+
+        Order inside shutdown and rollback is deliberate: the poller goes first, so no
+        handler can enqueue work into a bus or a database that is about to close.
+
+        Failure modes: none surfaced — a failing stop is logged at ERROR and the
+        remaining shutdown steps still run. Propagates :class:`asyncio.CancelledError`
+        after putting the transport back, so a cancelled shutdown stays retryable.
+        """
+        transport, self._telegram = self._telegram, None
+        if transport is None:
+            return
+        try:
+            await transport.stop()
+        except asyncio.CancelledError:
+            self._telegram = transport
+            raise
+        except Exception:  # noqa: BLE001 - a stuck poller cannot block the database close
+            _LOG.error("app.telegram_stop_failed", step="stop")
+            return
+        _LOG.info("app.telegram_stopped")
+
     # -- health probes ------------------------------------------------------ #
+
+    def _check_telegram(self) -> CheckOutcome:
+        """Probe the optional Telegram transport from its own poller token.
+
+        Returns:
+            ``ok`` while the long poll runs, ``degraded('telegram_unavailable')`` while
+            PTB retries with backoff (delivery is impaired, the process still serves)
+            and ``down('telegram_unavailable')`` when nothing is polling. Before the
+            transport is built, and when it is disabled, the answer is ``unknown`` — no
+            observation, never ``down`` (§4.7).
+
+        Failure modes: none; it reads state only.
+        """
+        transport = self._telegram
+        if transport is None:
+            return CheckOutcome.unknown()
+        poller = _poller_token(transport.poller)
+        if poller == POLL_RUNNING:
+            return CheckOutcome.ok()
+        if poller == POLL_BACKOFF:
+            return CheckOutcome.degraded(TELEGRAM_UNAVAILABLE)
+        return CheckOutcome.down(TELEGRAM_UNAVAILABLE)
 
     def _check_config(self) -> CheckOutcome:
         """Probe the settings invariants the root depends on (no I/O).
@@ -833,18 +1197,20 @@ class Runtime:
     async def stop(self) -> None:
         """Stop in the reverse §1.3 order. Idempotent and never raises.
 
-        Order: mark not ready (readiness false immediately) → drain and stop the bus
-        (which also stops the journal) → close the database with a WAL checkpoint →
-        flush and close the log handlers.
+        Order: mark not ready (readiness false immediately) → stop the Telegram
+        transport (no new handler can enqueue work) → drain and stop the bus (which also
+        stops the journal) → close the database with a WAL checkpoint → flush and close
+        the log handlers.
 
-        Inputs: none. Outputs: ``None``; :attr:`phase` is ``stopped``.
+        Inputs: none. Outputs: ``None``; :attr:`phase` is ``stopped``, :attr:`telegram`
+        is ``None`` and no task outlives the call.
 
         Failure modes:
-            None surfaced: a failing drain, checkpoint or handler close is logged at
-            ERROR and the remaining steps still run, because a shutdown must not be
-            able to lose the database close. Propagates
+            None surfaced: a failing transport stop, drain, checkpoint or handler close
+            is logged at ERROR and the remaining steps still run, because a shutdown
+            must not be able to lose the database close. Propagates
             :class:`asyncio.CancelledError` (a cancelled shutdown is retried by the
-            caller).
+            caller; the transport is put back so its own stop can run again).
         """
         async with self._lock:
             if self._phase is RuntimePhase.CREATED:
@@ -858,6 +1224,7 @@ class Runtime:
             self._health.mark_shutting_down()
             _LOG.info("app.stopping", steps=len(self._steps))
 
+            await self._close_telegram()
             await self._close_bus()
             self._record(LifecycleStep.DRAIN)
             await self._close_storage()
@@ -931,7 +1298,7 @@ class Runtime:
             return
 
     async def _rollback(self, error: BaseException) -> None:
-        """Undo a partial start: bus, database, then the log handlers.
+        """Undo a partial start: Telegram, bus, database, then the log handlers.
 
         Args:
             error: the exception that aborted startup. It is logged (redacted) before
@@ -940,10 +1307,13 @@ class Runtime:
 
         Steps already recorded stay recorded (they are the diagnosis of the failure);
         a final ``rollback`` step is appended. Every closer swallows its own error so
-        the original exception is the one the caller sees.
+        the original exception is the one the caller sees. The transport goes first: a
+        failed start must never leave a listener that could still deliver an update into
+        a bus or a database that is closing.
 
         Failure modes: none surfaced; propagates :class:`asyncio.CancelledError`.
         """
+        await self._close_telegram()
         await self._close_bus()
         await self._close_storage()
         _LOG.error(
@@ -1005,6 +1375,10 @@ class Runtime:
             ``{"phase", "ready", "live", "at", "steps", "schema_version",
             "checkpoint"}`` where ``steps`` is the names of the completed lifecycle
             steps. It contains no path, URL, id or secret.
+
+        The key set is frozen by the accepted P2-6 integration expectations, so the
+        Telegram state is **not** a key here: :attr:`telegram_state` is the accessor for
+        it (``disabled``/``unknown``/a poller token) and ``main`` logs it separately.
 
         Failure modes: none.
         """

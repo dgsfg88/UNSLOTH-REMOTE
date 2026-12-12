@@ -1,13 +1,13 @@
-"""Process entry point for the core platform (task P2-5).
+"""Process entry point for the core platform (task P2-5, extended by P3-1b).
 
 This module is deliberately tiny: it loads settings, builds one
 :class:`~unsloth_remote.lifecycle.Runtime`, waits for a shutdown signal and stops it.
-It contains **no** feature wiring — no Telegram bot, no Studio client, no MCP gateway,
-no media store, no security service. Each of those is added by its own phase at the
-``Runtime`` hand-off points, so this file never grows into a second implementation of
-them.
+It contains **no** feature wiring of its own — the Telegram transport is started and
+stopped by the :class:`Runtime` (P3-1b), and the Studio client, MCP gateway, media
+store and security service are added by their own phases at the ``Runtime`` hand-off
+points, so this file never grows into a second implementation of them.
 
-There is no console script and no package entry point in P2-5 (that is P8). Run it as::
+There is no console script and no package entry point yet (that is P8). Run it as::
 
     python -m unsloth_remote.main
 
@@ -27,9 +27,9 @@ from ``docs/INTERFACES.md`` §4.4.2.
 
 The frozen ``app.started`` **event** (``events/types.py``) is deliberately not
 published here. Its payload asserts the gateway tool count and Studio reachability,
-neither of which exists in P2-5; publishing it from a platform with no listener would
-be a false claim (AGENTS.md rule 8). The phase that binds the gateway and starts the
-Telegram bot emits it, exactly as ``ARCHITECTURE.md`` §1.4 step 10 requires.
+neither of which exists yet; publishing it from a platform with no listener would be a
+false claim (AGENTS.md rule 8). The phase that binds the gateway emits it, exactly as
+``ARCHITECTURE.md`` §1.4 step 10 requires.
 """
 
 from __future__ import annotations
@@ -158,6 +158,7 @@ async def main(settings: Settings | None = None) -> int:
         schema_version=None if runtime.db is None else runtime.db.schema_version,
         journal_enabled=None if runtime.journal is None else runtime.journal.enabled,
         steps=len(runtime.steps),
+        telegram=runtime.telegram_state,
     )
     try:
         await _wait_for_shutdown()
