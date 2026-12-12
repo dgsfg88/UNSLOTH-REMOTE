@@ -154,7 +154,7 @@ still respect §2.2.
 | Component | Responsibility | Owned paths | Inputs → outputs | Forbidden dependencies |
 | --- | --- | --- | --- | --- |
 | **Composition root** | Wire dependencies, run the lifecycle, own no business logic | `src/unsloth_remote/main.py`, `lifecycle.py` | config → started/stopped subsystems | anything domain-specific beyond wiring calls |
-| **config** | Pydantic settings, env + YAML precedence, validation, safe loopback defaults, immutable snapshot | `src/unsloth_remote/config/**` | env, YAML, (secret values supplied by `security/secrets`) → `Settings` | any other package module |
+| **config** | Pydantic settings, env + YAML precedence, validation, safe loopback defaults, immutable snapshot | `src/unsloth_remote/config.py` | env, YAML, (secret values supplied by `security/secrets`) → `Settings` | any other package module |
 | **storage** | SQLite engine/session, models, migrations, repositories, WAL, backup hooks | `src/unsloth_remote/storage/**` | repository calls → rows | `telegram`, `mcp`, `studio`, `media`, `security`, `agents` |
 | **events** | Typed event bus, subscriber isolation, bounded queues, event journal, resolution latch | `src/unsloth_remote/events/**` | `Event` → subscriber callbacks | `telegram`, `mcp`, `studio`, `media`, `security`, `agents` |
 | **monitoring** | Structured logging, redaction, correlation ids, clock, id generator, health primitives | `src/unsloth_remote/monitoring/**` | log calls, clock reads, health probes → JSONL records, ids, health state | `telegram`, `mcp`, `studio`, `media`, `security`, `agents` |
@@ -751,10 +751,7 @@ unsloth-remote/
 │   ├── lifecycle.py               # start/stop ordering, signals     (architecture)
 │   ├── ports.py                   # every cross-module Protocol      (architecture)
 │   ├── errors.py                  # shared error taxonomy            (architecture)
-│   ├── config/                    #                                    (architecture)
-│   │   ├── __init__.py
-│   │   ├── settings.py            # Pydantic models, precedence
-│   │   └── validation.py          # loopback + cross-field rules
+│   ├── config.py                  # Pydantic settings + validation   (architecture)
 │   ├── storage/                   #                                    (architecture)
 │   │   ├── __init__.py
 │   │   ├── engine.py              # engine, PRAGMAs, single-writer executor
@@ -847,8 +844,8 @@ Grouped so a reviewer can find the module that must satisfy a `SR-nn` without re
 
 | Requirement group | Primary module | Secondary |
 | --- | --- | --- |
-| SR-01…SR-05 (loopback, guards, token) | `security/gateway_auth` | `config/validation`, `mcp/http` |
-| SR-06…SR-09 (secrets, ACLs, scans) | `security/secrets` | `config/validation`, `monitoring/redaction` |
+| SR-01…SR-05 (loopback, guards, token) | `security/gateway_auth` | `config`, `mcp/http` |
+| SR-06…SR-09 (secrets, ACLs, scans) | `security/secrets` | `config`, `monitoring/redaction` |
 | SR-10…SR-13 (Telegram identity) | `telegram/allowlist`, `security/allowlist` | `telegram/callbacks` |
 | SR-14 (files are untrusted) | `media/ingest` | `media/sniff` |
 | SR-15 (discovery is sacred) | `mcp/catalog`, `mcp/http` | `events/bus` |
