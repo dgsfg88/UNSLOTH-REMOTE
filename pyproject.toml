@@ -1,0 +1,128 @@
+# Build, dependency and tool configuration for unsloth-remote.
+# Owner: devops-engineer (docs/TEAM.md). Introduced by task P2-0.
+#
+# Every runtime dependency below is required by a frozen contract in
+# docs/INTERFACES.md §4 or by AGENTS.md "Architecture constraints"; the reason is
+# recorded next to each entry. Nothing is added "for convenience" (AGENTS.md rule 10).
+# No console entry point yet: P2-5 adds one when src/unsloth_remote/main.py exists.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unsloth-remote"
+version = "0.1.0a0"
+description = "Loopback MCP gateway and Telegram bridge for a local Unsloth Studio"
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["unsloth", "studio", "mcp", "telegram"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
+
+# Runtime dependencies. Keep this list minimal: one entry per verified need.
+dependencies = [
+    # §4.5 settings models and §4.2 carrier validation (schemas/config: Pydantic).
+    "pydantic>=2.7,<3",
+    # §4.5.1 precedence env > secret file > config.yaml > default; SecretStr masking.
+    "pydantic-settings>=2.2,<3",
+    # §4.6 frozen SQLite schema, typed table models, async engine (P2-2).
+    "SQLAlchemy>=2.0,<3",
+    # §4.6.1 async SQLite driver behind the single-writer executor.
+    "aiosqlite>=0.20,<1",
+    # §4.8.3 structured JSON log records with bound context (P2-4).
+    "structlog>=24.1,<26",
+    # §4.5.1 config.yaml loading (YAML is the only human-edited config format).
+    "PyYAML>=6.0,<7",
+]
+
+[project.optional-dependencies]
+# Installed with `pip install -e ".[dev]"`. Test/tooling only, never at runtime.
+# `pip` does not install PEP 735 [dependency-groups] yet, so the group lives here.
+dev = [
+    "pytest>=8,<9",
+    "pytest-asyncio>=0.23,<1",  # asyncio_mode = "auto" below; every core API is async
+    "pytest-cov>=5,<7",         # §4.8.9 testing contract / coverage evidence
+    "respx>=0.21,<1",           # HTTP mocking for the Studio client (P4-7)
+    "httpx>=0.27,<1",           # the Studio REST transport itself (P4-1); also respx's base
+    "ruff>=0.5,<1",             # lint + format gate (AGENTS.md workflow step 4)
+    "mypy>=1.10,<2",            # full type hints are mandatory (AGENTS.md rule 10)
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+# PEP 561 marker: the package ships its own type information.
+unsloth_remote = ["py.typed"]
+
+# --------------------------------------------------------------------------- #
+# ruff
+# --------------------------------------------------------------------------- #
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+extend-exclude = [".venv", "data", "logs", "secrets"]
+
+[tool.ruff.lint]
+# E/F: pycodestyle + pyflakes; I: import order; UP: pyupgrade to 3.11;
+# B: bugbear (leak/loop hazards); ASYNC: async correctness.
+select = ["E", "F", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["unsloth_remote"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+# --------------------------------------------------------------------------- #
+# pytest (§4.8.9: unit + integration + e2e, all mocked, no real credentials)
+# --------------------------------------------------------------------------- #
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+asyncio_mode = "auto"
+# Explicit, so the loop scope never depends on a pytest-asyncio default and a
+# future release cannot start warning about it. Equals today's default.
+asyncio_default_fixture_loop_scope = "function"
+addopts = "-ra --strict-markers --strict-config"
+# Every marker must be declared here before use.
+markers = [
+    "unit: fast, fully mocked unit test",
+    "integration: two or more modules wired together, still offline",
+    "e2e: full composition root with mocked Telegram and a fake Studio",
+    "slow: takes more than a couple of seconds",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["unsloth_remote"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+# --------------------------------------------------------------------------- #
+# mypy — strict on definitions, because every module must be fully annotated
+# --------------------------------------------------------------------------- #
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+plugins = ["pydantic.mypy"]
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_unused_ignores = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_configs = true
+show_error_codes = true
