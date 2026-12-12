@@ -31,10 +31,10 @@ dependencies = [
     "pydantic>=2.7,<3",
     # §4.5.1 precedence env > secret file > config.yaml > default; SecretStr masking.
     "pydantic-settings>=2.2,<3",
-    # §4.6 frozen SQLite schema, typed table models, async engine (P2-2).
+    # §4.6 frozen SQLite schema and typed table models; §4.6.1 keeps the engine
+    # synchronous (SQLAlchemy over the stdlib `sqlite3` driver) behind the
+    # single-writer executor, so no asyncio extension or `greenlet` is required.
     "SQLAlchemy>=2.0,<3",
-    # §4.6.1 async SQLite driver behind the single-writer executor.
-    "aiosqlite>=0.20,<1",
     # §4.8.3 structured JSON log records with bound context (P2-4).
     "structlog>=24.1,<26",
     # §4.5.1 config.yaml loading (YAML is the only human-edited config format).
@@ -61,8 +61,10 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-# PEP 561 marker: the package ships its own type information.
-unsloth_remote = ["py.typed"]
+# PEP 561 marker plus the frozen schema SQL, which the migration runner reads
+# from the installed package: a wheel without `storage/migrations/*.sql` cannot
+# create a database.
+unsloth_remote = ["py.typed", "storage/migrations/*.sql"]
 
 # --------------------------------------------------------------------------- #
 # ruff
