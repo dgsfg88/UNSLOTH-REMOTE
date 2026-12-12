@@ -1,6 +1,6 @@
 # Architecture — Unsloth Remote
 
-Version: **v0.2 (P1-5)** · Date: **2026-12-12** · Owner: `architecture-engineer`
+Version: **v0.3 (P2-2 doc correction)** · Date: **2026-12-12** · Owner: `architecture-engineer`
 Phase: 1 (analysis and design) · Status: **proposed — frozen together with
 `docs/INTERFACES.md` §4 (FROZEN-2.0, ACCEPTED by project-orchestrator 2026-12-12)**.
 
@@ -692,9 +692,19 @@ Full column lists, indexes and retention: `docs/INTERFACES.md` §4.6.
 | Media artifacts | `media.artifact_ttl_h` 168 h and quota LRU | `media` every `media.cleanup_interval_s` | one row per deletion |
 | Send records (`media_sends`) | `gateway.artifact_dedupe_window_s` 600 s, then swept | `media` cleanup sweeper | failure rows only |
 | Temp files | `media.tmp_ttl_s` 3600 s, swept at startup and periodically | `media` | failures only |
-| Audit rows (DB) | `security.audit_retention_days` 30 | `security` daily, after export | rotation row |
-| Audit files | ≥ 30 d, rotated daily, `fsync` at rotation | `security` | — |
+| Audit rows (DB) | **permanent / append-only** for the database's lifetime — no retention deletion exists | none: the `audit_logs` triggers refuse `DELETE` and every content `UPDATE` | — |
+| Audit files (tier 2, JSONL) | ≥ 30 d (`security.audit_retention_days`), rotated daily, `fsync` at rotation | `security` | rotation row |
 | Events journal | `events.journal_ttl_s` 86400 s and a row cap | `events` | — |
+
+> **Correction v0.3 (P2-2, documentation only).** The earlier row *"Audit rows (DB) —
+> `security.audit_retention_days` 30 — `security` daily, after export"* contradicted the frozen
+> schema: `audit_logs` is append-only through three database triggers (`trg_audit_no_delete`,
+> `trg_audit_no_update`, `trg_audit_export_once`, `docs/INTERFACES.md` §4.6.2), so no module has —
+> or may add — a `DELETE` or content-`UPDATE` path. **Database audit rows are therefore permanent
+> for the lifetime of the database.** `security.audit_retention_days` (30 d) governs only the
+> **tier-2 JSONL files** (`logs/audit-YYYY-MM-DD.jsonl`), which rotate daily and age out; long-term
+> audit history is carried by those files and by database backups (§6.1), never by deleting rows.
+> Purging rows would need a §4 change note first. See `docs/INTERFACES.md` §6 change note **v1.0c**.
 
 Cleanup never evicts an artifact referenced by a pending `send_file` (MC-11) and never
 follows a symlink.
@@ -892,3 +902,4 @@ branches on it (`INTERFACES.md` §4.5.3, §4.6.2).
 | --- | --- | --- | --- |
 | v0.1 | 2026-12-12 | Created under P1-4. Context/deployment, component table with forbidden dependencies, acyclic dependency graph, six sequence diagrams (notify, approval with callback/timeout/restart, phone chat, media in/out, startup/health, emergency revocation), failure/recovery matrix with a bounded retry ladder, security boundary map, data ownership and retention, deployment/ops, target repository tree, SR traceability. References `docs/INTERFACES.md` §3 (no restatement) and §4 (draft). No source code, no secrets, no Studio mutation. | `architecture-engineer` |
 | v0.2 | 2026-12-12 | **P1-5 consistency pass (no architectural change).** Added `media_sends` to the table→module map (§6.2) and to the retention table (§6.3) — the one structural consequence of the `INTERFACES.md` §4 freeze, because `send_id` and the `send_file` dedupe key had no storage home (defect D-9); `media_files` keeps artifact identity only. §10 now records that `Q-4.1…Q-4.12` are resolved and that a persona never pins a model (the stale "open question Q-4.10" reference in §3.3 is closed, and §1.4 step 5 names the full startup reconciliation of `INTERFACES.md` §4.6.3). Header status set to "frozen with §4, accepted by project-orchestrator 2026-12-12"; the validation record for all eleven Mermaid blocks (eight in this file) is `INTERFACES.md` §4.10, including the reason rendering is deferred to P8-5. No component, boundary, flow, diagram or security claim was changed. | `architecture-engineer` |
+| v0.3 | 2026-12-12 | **P2-2 documentation-only correction of §6.3 (no architectural change).** Removed the claim that database audit rows are purged daily under `security.audit_retention_days`: `audit_logs` is append-only through the three frozen triggers of `INTERFACES.md` §4.6.2, so no `DELETE` or content-`UPDATE` path exists. §6.3 now states that DB audit rows are permanent for the database's lifetime, that the 30 d retention applies to the tier-2 JSONL files only, and that purging rows would need a §4 change note. The table keeps its shape (one row corrected, one row relabelled as tier 2). No component, boundary, flow, diagram, schema or field was changed; `INTERFACES.md` §3 and §4 are untouched by this version (see that file's §6 note v1.0c). | `architecture-engineer` |
