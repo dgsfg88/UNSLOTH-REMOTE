@@ -88,6 +88,11 @@ git diff --cached | Select-String -Pattern 'sk-unsloth-[A-Za-z0-9_-]{20,}|urg_[A
 If the scan returns a live value, unstage and remove it; never commit it and
 never rewrite it into a later commit.
 
+Synthetic test credentials must be obvious and must not appear as a complete
+credential-shaped literal. Build them by concatenation (e.g.
+`"123456789:" + "AbCd..."`) and mark them `# synthetic test fixture; not a credential`,
+so a secret scanner does not flag the test suite.
+
 ## 8. Recovery
 
 Because commits are atomic:
