@@ -349,7 +349,9 @@ async def test_main_entry_point_runs_the_real_lifecycle(
 async def test_main_maps_a_failing_configuration_loader_to_exit_two(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    def _refuse() -> Settings:
+    # The real loader may be called with env=/secret_provider=; the fake accepts and
+    # ignores them so the fail-closed path stays the same.
+    def _refuse(*_args: object, **_kwargs: object) -> Settings:
         raise ConfigError(
             "config_secret_missing",
             field="UNSLOTH_REMOTE_TELEGRAM_BOT_TOKEN",

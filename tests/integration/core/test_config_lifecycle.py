@@ -287,7 +287,9 @@ async def test_the_runtime_refuses_non_loopback_settings_before_opening_storage(
 async def test_a_failing_loader_prevents_any_runtime_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _refuse() -> Settings:
+    # The real loader may be called with env=/secret_provider=; the fake accepts and
+    # ignores them so the fail-closed path stays the same.
+    def _refuse(*_args: object, **_kwargs: object) -> Settings:
         raise ConfigError(
             "config_secret_missing",
             field=SECRET_TELEGRAM_BOT_TOKEN,
