@@ -184,3 +184,232 @@ No functional defect was found in the core platform during this task.
 3. P3-1 onward: reuse `tests/conftest.py` (`core_clock`, `core_ids`) and the
    `core_support` factories; add mocked Telegram update fixtures under
    `tests/integration/telegram/`.
+
+---
+
+# Test Report — P4-10 Upstream MCP gateway acceptance
+
+- Date: 2026-12-12
+- Task: P4-10 (independent verification of the upstream MCP gateway, `docs/tasks/P4-10.md`)
+- Owner: `qa-engineer`
+- Scope: transport and auth, discovery, the six tools against fake ports, drain/bind/log
+  hygiene — through a **real MCP client** and a **real listener**.
+- Suite: `tests/e2e/mcp/**` (105 collected) + this report. No `src/**` edit.
+- Environment: Windows (`win32`), CPython 3.13.12, pytest 8.4.2, ruff 0.17.7, project
+  venv `.venv`, MCP SDK `mcp` 2.3.0 (`mcp-types` 2.3.0), `httpx2` 2.18.1, uvicorn 0.56.0.
+  No real Telegram/Studio/media/GPU and no credential: every token is a fixture assembled
+  from the public `urg_` prefix constant, so the repository holds no credential-shaped
+  literal.
+
+## Verdict
+
+**Phase 4 gateway functional exit gate: PASS.** A real `mcp.client.streamable_http`
+client discovers exactly the six frozen tools and calls all six against a real
+`127.0.0.1:<ephemeral>` listener; the transport guards, the bearer-token matrix, `405`/
+`204`/`413`/`415`/`503` behaviour, `/healthz`, discovery availability (including
+the H-4 exemptions and the 8 s probe budget), the approval/question pending/replay/
+joiner/expiry matrix, and log hygiene all match `docs/INTERFACES.md` §3. The `429`
+session-limit path is the one transport row left unproven end-to-end (gap 2).
+
+One **non-blocking lifecycle defect** (D-1: a second `start()` on the *same*
+`GatewayServer` object escapes a `SystemExit(3)`) and three contract observations (O-1
+… O-3) are recorded below. D-1 is currently unreachable — nothing outside
+`unsloth_remote.mcp` constructs a `GatewayServer` yet — so it does not gate Phase 4; it is
+tracked with a reproduction and an `xfail` regression test to close before the P7-4/P7-5
+wiring lands.
+
+## How this suite is independent
+
+- The five port fakes are a **trimmed copy** in `tests/e2e/mcp/gateway_support.py`, not
+  the unit-suite module, so a change made for another suite cannot change what an
+  acceptance test observes.
+- Every test starts a **real uvicorn listener** (`127.0.0.1:0`, ephemeral, so no
+  developer-machine collision) and talks TCP; the MCP calls use the **official SDK
+  client**, not the ASGI shortcut used by `tests/integration/mcp`.
+- Two cases cannot be produced by a loopback-only listener and are driven through the
+  same application object at the ASGI boundary: the **peer guard** (a listener can never
+  have a non-loopback peer) and the **absent-`Host`** case. Both are marked in the code.
+- The clock is `ManualClock` (a TTL is advanced, never slept through); ids are a
+  deterministic sequence.
+
+## Tests added (105 collected: 104 pass, 1 xfail)
+
+| File | Tests | What it proves |
+| --- | --- | --- |
+| `tests/e2e/mcp/gateway_support.py` | harness | independent port fakes, real-listener context manager, real-client session helper, raw JSON-RPC helpers, ASGI driver for the two impossible-over-TCP cases, log capture |
+| `test_gateway_transport.py` | 22 | `/healthz` needs no token and discloses only liveness (200/405/503, no secret); 401 + `WWW-Authenticate: Bearer` byte-identical for missing/malformed/wrong/retired/revoked tokens; rotation grace then revocation; auth before method and before body; peer guard (remote, IPv4-mapped remote, `::1`, mapped loopback); `Host` allowlist incl. wrong port, DNS-rebinding host, bare host, absent `Host`; any `Origin` rejected; guards before body parse (no 413 for a refused probe); proxy headers ignored; `GET /mcp` → 405 + `Allow`; `DELETE` → 204 for unknown/malformed/absent session; **no 404 on `/mcp`** (unknown session, `/mcp/`, unknown method → 200); `413` fixed and chunked; `415`; JSON-RPC `-32700`; 401 audit uses `token_id` only; authority refuses a short/foreign token |
+| `test_gateway_discovery.py` | 10 | real client `initialize` + `tools/list`; exactly six names in catalogue order; frozen descriptions, schemas and `_meta.ui.visibility`; wire `_meta` (not `meta`); `{"tools":{"listChanged":false}}` only, no resources/prompts/logging; prompts/resources → `-32601`; discovery touches **no port and no record** (control call proves the fakes observe traffic); cold discovery < 8 s and warm < 1 s; **H-4** 130 × `tools/list` + 10 × `initialize` all 200; discovery answers in < 1 s while an approval call is blocked; **O-1** measured: `405` on the `GET` stream is tolerated (≤ 2 attempts) and does not fail the session |
+| `test_gateway_tools.py` | 31 | `notify_user` delivered/queued/dedupe/rate-limit (30/min, `retry_after_s`)/secret-shaped (gateway token and Telegram-token shape refused, nothing sent, no echo)/transport failures mapped; `get_status` snapshot shape, read-only, degrades to `internal`; `send_file` delivered (send_id only, no path, no `file_id`), path/malformed id rejected with **zero** egress calls, missing/oversized mapped, dedupe, raising egress → `internal`; 17 invalid-argument cases each naming the offending field with no port call; unknown tool → JSON-RPC `-32602` (client raises, raw body confirms); a single test calls all six tools through the real client |
+| `test_gateway_approvals.py` | 27 | approve/deny; card layout, complete bytes and **display-equals-fingerprint** with an independently computed SHA-256; no forbidden wording/link; pending at the budget then resume; expiry then `unknown_approval` past the 300 s one-window rule (new card afterwards); replay returns the same record with no second card; material change → new approval; whitespace the sanitiser removes → same fingerprint; double-click — first decision wins, `delivery: repeat`; undeliverable/raising card fails closed (`expired`/`undeliverable`, never answerable); joiner cap (2 joiners admitted, 3rd `rate_limited`, one card, `join_count == 2`); blocking-wait cap; pending approval cap; pending question cap; hourly card budget (3rd card `rate_limited`, `retry_after_s: 3600`); card overflow names `details`/`options` and sends nothing; `wait_for_approval` unknown; `ask_user` choice/free text (sentinels stripped, reply quoted as data)/pending-resume/expiry→unknown/first-answer-wins |
+| `test_gateway_lifecycle.py` | 15 | taken port → typed `GatewayBindError`, no fallback, idempotent `stop()`; non-loopback host refused before bind; missing token refuses to serve (`config_secret_missing`); idempotent start/stop; port released and reusable; no `gateway-serve` orphan task; drain → `503` + `Retry-After: 10` while `/healthz` stays 200 and `DELETE` stays 204; shutdown drains a blocked call into `pending` and keeps the record; a decision before the drain wins; **no token, no body and no filesystem path in any log line**; startup record carries host/port, never the secret; unauthenticated `DELETE` → 401; `/healthz` untokened while everything else is tokened; `xfail` regression for **D-1** |
+| `tests/e2e/mcp/conftest.py` | wiring | puts the suite directory on `sys.path` so `gateway_support` imports cleanly |
+
+`tests/conftest.py` was **not** changed: no cross-area fixture was needed.
+
+## Criterion → test mapping (`docs/tasks/P4-10.md`)
+
+| Required item | Evidence |
+| --- | --- |
+| Real MCP client discovers and calls the six tools | `test_a_real_client_initializes_and_lists_exactly_the_six_frozen_tools`, `test_all_six_frozen_tools_are_callable_through_a_real_client` |
+| Missing/malformed/wrong/revoked token → 401 + `WWW-Authenticate`, no detail | `test_missing_malformed_wrong_and_retired_tokens_share_one_401_body`, `test_the_current_token_is_accepted_and_rotates_with_a_grace_window`, `test_a_hot_rotation_accepts_both_generations_then_drops_the_old_one` |
+| Peer/`Host`/`Origin` guards | `test_a_non_loopback_peer_is_refused_even_with_a_valid_token`, `test_the_peer_guard_accepts_both_loopback_forms_after_normalisation`, `test_the_host_guard_allows_only_the_loopback_pair`, `test_any_origin_header_is_rejected_even_from_loopback`, `test_the_guards_run_before_the_token_and_before_the_body` |
+| Body cap 413, `GET /mcp` 405, `DELETE` unknown 204, `/healthz`, never 404 on `/mcp` | `test_a_body_over_the_cap_is_413_not_a_socket_reset`, `test_get_mcp_is_405_with_allow_and_delete_is_204_for_any_session`, `test_the_mcp_path_never_answers_404`, `test_healthz_needs_no_token_and_discloses_nothing_but_liveness` |
+| Six tools, frozen names/schemas, `_meta.ui.visibility`, static/no I/O, < 8 s | `test_every_tool_reports_the_frozen_description_schema_and_meta`, `test_the_wire_payload_uses_the_underscored_meta_key_and_the_frozen_caps`, `test_discovery_touches_no_port_and_no_state`, `test_discovery_fits_the_studio_probe_budget`, `test_discovery_is_exempt_from_every_volume_control` |
+| `notify_user` success/dedupe/rate/secret-shaped | `test_notify_user_delivers_one_message_and_returns_the_id`, `test_notify_user_dedupe_key_sends_once_and_repeats_the_first_id`, `test_notify_user_is_rate_limited_after_thirty_calls_in_a_minute`, `test_notify_user_refuses_secret_shaped_content_and_sends_nothing` |
+| `request_approval` approve/deny/expire/pending/replay/double-click/joiner cap/card overflow/fingerprint | `test_request_approval_blocks_and_returns_the_owners_approval`, `…_returns_a_denial`, `…_returns_pending_at_the_budget_and_resumes`, `test_an_expired_approval_is_reported_then_forgotten_after_the_window`, `test_a_repeated_request_replays_the_same_record_without_a_second_card`, `test_a_double_click_changes_nothing_and_is_reported_as_a_repeat`, `test_joiners_share_one_pending_approval_up_to_the_cap`, `test_a_card_over_the_budget_names_the_field_and_sends_nothing`, `test_the_card_is_complete_and_binds_the_exact_action` |
+| `wait_for_approval` inside/outside 300 s, unknown | `test_a_repeated_request_…`, `test_an_expired_approval_is_reported_then_forgotten_after_the_window`, `test_wait_for_approval_reports_unknown_for_a_well_formed_absent_id` |
+| `ask_user` answer/pending/expiry/options | `test_ask_user_returns_the_owners_choice`, `test_ask_user_free_text_is_quoted_as_data_and_sentinels_are_stripped`, `test_ask_user_pending_then_resumes_with_the_question_id`, `test_a_question_expires_then_becomes_unknown` |
+| `send_file` valid/invalid/oversized | `test_send_file_delivers_a_stored_artifact_and_returns_only_a_send_id`, `test_send_file_rejects_a_path_or_a_malformed_id_without_touching_egress`, `test_send_file_maps_missing_and_oversized_artifacts` |
+| `get_status` read-only, never errors | `test_get_status_returns_a_read_only_snapshot`, `test_get_status_degrades_to_a_mapped_error_instead_of_crashing` |
+| Invalid args name the field; unknown tool `-32602` | `test_invalid_arguments_name_the_offending_field` (17 cases), `test_an_unknown_tool_is_a_jsonrpc_error_not_a_probeable_result` |
+| Drain/bind/idempotent stop/orphan tasks/no token-body-path in logs | `test_gateway_lifecycle.py` (all), `test_no_token_no_body_and_no_path_reaches_a_log_record` |
+
+## Commands and results (exact)
+
+```text
+.\.venv\Scripts\python.exe -m pytest tests/e2e/mcp -q
+104 passed, 1 xfailed in 27.43s
+
+.\.venv\Scripts\python.exe -m ruff check tests/e2e/mcp
+All checks passed!
+
+.\.venv\Scripts\python.exe -m ruff format --check tests/e2e/mcp
+7 files already formatted
+
+.\.venv\Scripts\python.exe -m mypy src
+Success: no issues found in 74 source files
+
+.\.venv\Scripts\python.exe -m pytest -q
+2123 passed, 3 skipped, 1 xfailed in 68.59s
+# skips are the three pre-existing POSIX-only ACL tests; the xfail is D-1 (P4-10)
+
+.\.venv\Scripts\python.exe -m pytest --ignore=tests/e2e -q
+2019 passed, 3 skipped in 42.66s        # baseline without this task's suite
+
+.\.venv\Scripts\python.exe -m ruff check .
+All checks passed!
+
+.\.venv\Scripts\python.exe -m ruff format --check .
+240 files already formatted
+```
+
+Stability: `tests/e2e/mcp` was run three consecutive times before the last two additions —
+`99 passed` each time — and the final selection has been green on every subsequent run.
+The suite takes ~28 s because every test starts and stops a real listener; the slowest
+single test is the deliberate O-1 probe (1.56 s, it waits out the SDK's 1 s retry), every
+other test is ≤ 0.7 s.
+
+## Coverage (this suite alone, `--cov=unsloth_remote.mcp`)
+
+```text
+TOTAL  1673 statements, 179 missed, 444 branches, 69 partial, 87 %
+```
+
+| Module | Cover | Remaining misses (relevance) |
+| --- | --- | --- |
+| `mcp/__init__.py`, `mcp/services.py` | 100 % | — |
+| `mcp/gateway_server.py` | 93 % | session-limit `429` (needs 16 busy sessions), lifespan fallback, defensive path/peer/scope helpers |
+| `mcp/text.py` | 88 % | unused `shannon_entropy("")`/`_fits` branches |
+| `mcp/gateway_tools.py` | 87 % | the unreachable `_Args.integer` helper (O-3), cancellation branches, defensive "port raised" paths already covered by `internal` tests |
+| `mcp/state.py`, `gateway_auth.py` | 86 % | retention/`closed` sweeper (no sweeper in this phase), constructor guards, `token_rotation` audit edges |
+| `mcp/sessions.py` | 84 % | constructor guards, idle prune of a busy session, `count()` |
+| `mcp/limits.py` | 78 % | `reset`/`peek`, negative-argument guards |
+| `mcp/status.py` | 41 % | the real `GatewayStatusProvider` belongs to the composition root (P7-1); the gateway tools use the injected `StatusPort` |
+
+## Defects
+
+### D-1 — a second `start()` on the same `GatewayServer` escapes `SystemExit(3)`
+
+- **Owner:** `unsloth-integration-engineer` (`src/unsloth_remote/mcp/gateway_server.py`).
+- **Severity:** low–medium. No current code path restarts a server instance (the gateway
+  is not wired into a composition root yet), but a future hot-restart attempt would
+  terminate the process instead of raising the typed error model, and `start()`'s
+  contract ("raises the frozen typed `GatewayBindError`") is then violated by an *untyped*
+  exit.
+- **Reproduction** (`pytest tests/e2e/mcp/test_gateway_lifecycle.py -k "second_start"`
+  reproduces it as an `xfail`):
+
+  ```python
+  server = GatewayServer(
+      settings=make_settings(), services=make_services(), clock=make_clock(), host="127.0.0.1", port=0
+  )
+  await server.start()
+  await server.stop()
+  await server.start()
+  ```
+
+- **Observed:** `RuntimeError: StreamableHTTPSessionManager .run() can only be called
+  once per instance. Create a new instance if you need to run again.` from
+  `mcp/server/streamable_http_manager.py:150` inside uvicorn's lifespan startup, which
+  uvicorn converts to `sys.exit(STARTUP_FAILURE)` → `SystemExit: 3` out of
+  `GatewayServer.start()`. Additionally `GatewayApp._draining` and
+  `GatewayRuntime._shutdown` are never reset, so even a successful re-bind would answer
+  `503` to every request.
+- **Suggested fix (owner):** either document/enforce one-shot semantics with a typed
+  error (`GatewayBindError`/a lifecycle error, never `SystemExit`), or rebuild the inner
+  app and reset the drain/shutdown flags on `start()`. Add the regression test from the
+  `xfail` above.
+- **Not a blocker for Phase 4:** nothing outside `unsloth_remote.mcp` constructs a
+  `GatewayServer` yet (`grep -r "GatewayServer" src/` finds only the package itself), so
+  no current code path can restart one; the accepted restart path (a new server object)
+  is proven by `test_a_released_port_can_be_reused_by_a_new_listener`. Worth fixing
+  before the P7-4/P7-5 wiring lands.
+
+No other functional defect was found.
+
+## Contract observations (no code change requested)
+
+- **O-1 (closes the interface's open question 405 → "no server-initiated stream").**
+  Verified with SDK 2.3.0: a real client completes `initialize`, `tools/list` and
+  `tools/call` against `GET /mcp → 405`; the session is never failed. **Nuance:** the SDK
+  does not special-case `405` — it treats it as a stream failure and retries once
+  (`MAX_RECONNECTION_ATTEMPTS = 2`, 1 s delay), so each session costs up to two extra
+  `GET`s and one background second. Conclusion: keep the `405`; the dormant SSE fallback
+  in §3.3.1 is **not** required. Owner to record the closure of O-1:
+  `architecture-engineer`.
+- **O-2 (`ask_user` resume requires `question`).** The frozen schema lists `question` as
+  required, so a resume must pass `question_id` **and** the original `question` again;
+  the handler validates the new text but resolves the *stored* record, so a resume with
+  different text silently answers the original card (nothing in the card changes, which is
+  the safe reading of §3.10 "never silently reuses a card for different text"). This is
+  consistent, but the model-facing guidance must say so. Owner:
+  `unsloth-integration-engineer` (`docs/MCP_TOOLS.md`) with `architecture-engineer` for
+  an INTERFACES §3.7.4 note.
+- **O-3 (`_Args.integer` is unreachable).** `gateway_tools._Args.integer` (lines
+  418–434) has **no caller**: every integer field is `timeout_s`, which uses the clamping
+  `timeout()` reader. Dead code in a validator is worth removing or wiring, but it is
+  unreachable, not wrong. Owner: `unsloth-integration-engineer`.
+
+## Risks and gaps
+
+1. **Cancellation/`aborted` branch (§3.11) is not exercised.** `gateway_tools` catches
+   `CancelledError` and keeps the record pending, but an in-process client cannot cancel
+   a server-side handler (uvicorn does not interrupt a running handler on disconnect), and
+   the drain path deliberately returns `pending` instead of cancelling. This is the one
+   matrix row marked *not proven*; a targeted unit test that cancels the tool task would
+   close it (recommended before P7-6).
+2. **`max_sessions` 429 (`session_limit`) is not exercised end-to-end.** Reaching it
+   needs 16 sessions all busy; `SessionRegistry` behaviour is unit-tested. Left as a gap.
+3. **Real Telegram/Studio/media ports are out of scope** (P7). The gateway is proven
+   against fakes; the end-to-end wiring and the real `GatewayStatusProvider`
+   (`mcp/status.py`, 41 % here) belong to P7-1/P7-5.
+4. **Time budget tests.** Two assertions are timing-based by design: cold discovery
+   `< 8 s` with a warm repeat `< 1 s` (the whole test, listener startup included, finishes
+   in well under 0.5 s, so the margin is large), and the O-1 probe's 1.3 s wait for the
+   SDK's retry. Both are the first candidates if CI ever gets noisy.
+5. **The peer guard and absent-`Host` case are ASGI-driven** (documented in the tests):
+   a `127.0.0.1` listener cannot produce a non-loopback peer, so a fully end-to-end
+   proof is impossible by construction, not skipped.
+6. **`_meta.ui.visibility` remains INFERRED** (TM-75): the gateway *advertises* it
+   correctly; whether Studio's widget ingress honours it is a Studio-side property that
+   only the TM-75 release check can verify.
+
+## Recommended next steps
+
+1. Orchestrator: accept P4-10 on this evidence, open a follow-up for **D-1** with
+   `unsloth-integration-engineer`, and hand **O-1/O-2/O-3** to their owners (`O-1`
+   closes an interface open question; `O-2` needs one documentation paragraph).
+2. P7-6: add the cancellation/`aborted` test from gap 1 and re-run the gateway matrix
+   against the real Telegram ports.
+3. P7-4: after registering the gateway in Studio, repeat `test_gateway_discovery.py`'s
+   probe timing from Studio's own client to confirm the 8 s budget on the real path.
