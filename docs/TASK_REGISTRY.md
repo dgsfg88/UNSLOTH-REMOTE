@@ -72,7 +72,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | done | 245 MCP tests; commit `e7c1866` |
 | P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | done | same task/commit `e7c1866` |
 | P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | qa-engineer | done | 105 E2E tests, PASS; commit `e5bb92e` |
-| P4-8c | Gateway restart fix (D-1) and dead-code cleanup | unsloth-integration-engineer | in_progress | P4-10; task in `docs/tasks/P4-8c.md` |
+| P4-8c | Gateway restart fix (D-1) and dead-code cleanup | unsloth-integration-engineer | done | restart-safe, no SystemExit; 357 MCP tests; commit `63ca3e3` |
 
 ## Phase 8 — Release (parallel workstream)
 
