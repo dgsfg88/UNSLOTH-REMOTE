@@ -555,12 +555,34 @@ def parse_secret_text(text: str) -> dict[str, str]:
     return values
 
 
+def _resolve_identity(path: Path) -> Path:
+    """Return the canonical absolute location of an existing file.
+
+    The composition root compares this value with
+    ``settings.security.secret_file``, which may come from ``config.yaml`` and may be
+    relative, so the identity must be absolute and normalised.
+
+    Args:
+        path: the path that was just validated (regular file, no link, ACL checked).
+
+    Returns:
+        ``path.resolve()``; ``os.path.abspath`` as a fallback when the platform cannot
+        canonicalise it (the file is already known to exist).
+
+    Failure modes: none; the fallback never raises for a validated path.
+    """
+    try:
+        return path.resolve()
+    except OSError:  # pragma: no cover - a validated path is resolvable in practice
+        return Path(os.path.abspath(path))
+
+
 def _read_secret_file(
     path: Path,
     *,
     require_owner_only_acl: bool,
     root: Path | None,
-) -> dict[str, str]:
+) -> tuple[Path | None, dict[str, str]]:
     """Load and validate the secret file, in the order the brief requires.
 
     Args:
@@ -570,7 +592,9 @@ def _read_secret_file(
         root: ``app.secrets_dir``; when given, the resolved file must stay inside it.
 
     Returns:
-        Canonical name → raw value; an empty mapping when the file does not exist.
+        ``(identity, values)``. ``identity`` is the canonical absolute path of the file
+        that was loaded, or ``None`` when the file does not exist; ``values`` is an empty
+        mapping in that case. The identity is a location only — never content.
 
     Raises:
         ConfigError: ``config_invalid`` for a missing parent, a link, a non-regular
@@ -582,7 +606,7 @@ def _read_secret_file(
     try:
         info = target.lstat()
     except FileNotFoundError:
-        return {}
+        return None, {}
     except OSError as exc:
         raise _invalid_error(
             "security.secret_file",
@@ -607,7 +631,7 @@ def _read_secret_file(
         raise _invalid_error(
             "security.secret_file", f"must be smaller than {MAX_SECRET_FILE_BYTES} bytes"
         )
-    return parse_secret_text(_decode(data))
+    return _resolve_identity(target), parse_secret_text(_decode(data))
 
 
 # --------------------------------------------------------------------------- #
@@ -755,8 +779,10 @@ class SecretFileProvider:
     Inputs: ``path``, ``require_owner_only_acl`` (prod default ``True``), ``root``
     (``app.secrets_dir`` containment) and ``env`` (the snapshot ``load_settings`` uses).
 
-    Outputs: an immutable provider; :attr:`names` lists the file's keys, :meth:`get`
-    returns a masked value or ``None``.
+    Outputs: an immutable provider; :attr:`names` lists the file's keys, :attr:`path` is
+    the resolved absolute location of the loaded file (``None`` when no file was loaded),
+    :attr:`defined` counts the effective secrets, :meth:`get` returns a masked value or
+    ``None``.
 
     Failure modes: :class:`~unsloth_remote.config.ConfigError` with
     ``config_secret_file_permissions``, ``config_secret_collision`` or
@@ -786,11 +812,12 @@ class SecretFileProvider:
         env_map = dict(env) if env is not None else None
         self._require_acl = require_owner_only_acl
 
-        raw = _read_secret_file(
+        resolved, raw = _read_secret_file(
             target,
             require_owner_only_acl=require_owner_only_acl,
             root=root_path,
         )
+        self._path: Path | None = resolved
         self._file_names: tuple[str, ...] = tuple(name for name in SECRET_NAMES if name in raw)
 
         effective: dict[str, str] = {}
@@ -870,6 +897,25 @@ class SecretFileProvider:
     def names(self) -> tuple[str, ...]:
         """Canonical names defined by the file itself (never the environment)."""
         return self._file_names
+
+    @property
+    def path(self) -> Path | None:
+        """Canonical absolute path of the loaded secret file, or ``None``.
+
+        This is the identity the composition root compares with the validated
+        ``settings.security.secret_file`` — which may come from ``config.yaml`` and may be
+        relative — so it is always resolved and absolute, and a mismatch must fail closed
+        (the provider would otherwise have read a different file than the one the
+        settings describe).
+
+        Returns:
+            The resolved path of the file that was loaded, or ``None`` when no file was
+            loaded (it does not exist). It is a *location* only: the property never
+            exposes content or a secret value, and it never re-reads the file.
+
+        Failure modes: none; the value is frozen at construction.
+        """
+        return self._path
 
     @property
     def defined(self) -> int:

@@ -257,3 +257,62 @@ def test_access_control_module_keeps_the_prod_default(tmp_path: Path) -> None:
 
     assert settings.app.env == "prod"
     assert settings.security.require_owner_only_acl is True
+
+
+# --------------------------------------------------------------------------- #
+# Path identity across the seam (P2-5b gap)
+# --------------------------------------------------------------------------- #
+
+
+def without(env: dict[str, str], *names: str) -> dict[str, str]:
+    """Return a copy of ``env`` without the named variables."""
+    return {key: value for key, value in env.items() if key not in names}
+
+
+def test_provider_path_matches_a_yaml_declared_secret_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``security.secret_file`` may come from ``config.yaml``; the identities must agree."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "security:\n  secret_file: secrets/secrets.env\n", encoding="utf-8"
+    )
+    write_secret_file(tmp_path, standard_body())
+    env = without(base_env(tmp_path), "UNSLOTH_REMOTE_SECURITY__SECRET_FILE")
+
+    provider = SecretFileProvider(
+        Path("secrets/secrets.env"),
+        require_owner_only_acl=False,
+        root=tmp_path / "secrets",
+        env=env,
+    )
+    settings = load_settings(env=env, secret_provider=provider)
+
+    assert settings.security.secret_file == Path("secrets/secrets.env")
+    assert provider.path == settings.security.secret_file.resolve()
+    assert provider.path == (tmp_path / "secrets" / "secrets.env").resolve()
+
+
+def test_a_disagreeing_secret_file_path_is_detectable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The composition root must be able to see that the two paths differ (P2-5b)."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "config.yaml").write_text(
+        "security:\n  secret_file: secrets/other.env\n", encoding="utf-8"
+    )
+    write_secret_file(tmp_path, standard_body())
+    env = without(base_env(tmp_path), "UNSLOTH_REMOTE_SECURITY__SECRET_FILE")
+
+    provider = SecretFileProvider(
+        Path("secrets/secrets.env"),
+        require_owner_only_acl=False,
+        root=tmp_path / "secrets",
+        env=env,
+    )
+    settings = load_settings(env=env, secret_provider=provider)
+
+    assert provider.path is not None
+    assert provider.path != settings.security.secret_file.resolve()
+    # The mismatch is decidable from names only: no content is needed to fail closed.
+    assert provider.path.name != settings.security.secret_file.name
