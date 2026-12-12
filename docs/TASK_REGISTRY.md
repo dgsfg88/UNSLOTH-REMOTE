@@ -45,7 +45,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
 | P3-0 | Telegram dependency bootstrap | devops-engineer | done | PTB 22.8; commit `9d81aa7` |
-| P3-1 | Bot bootstrap, polling, shutdown, dedup, error handler | telegram-engineer | in_progress | P3-0, P2-5; task in `docs/tasks/P3-1.md` |
+| P3-1 | Bot bootstrap, polling, shutdown, dedup, error handler | telegram-engineer | done | PTB 22.x long polling, allowlist, /start /help /status; 1369 tests; commit `9e1ff1e` |
+| P3-1b | Wire TelegramBot into Runtime lifecycle | architecture-engineer | in_progress | P3-1, P2-5; task in `docs/tasks/P3-1b.md` |
 | P3-2 | Commands and help/status surfaces | telegram-engineer | todo | P3-1 |
 | P3-3 | Inline approvals/questions, callbacks, replay protection | telegram-engineer | todo | P3-1, P2-3, security hooks |
 | P3-4 | Conversation/session mapping and history | telegram-engineer | todo | P3-1, P2-2, P2-3 |

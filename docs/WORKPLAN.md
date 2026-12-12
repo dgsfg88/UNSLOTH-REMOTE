@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 2 complete (accepted); Phase 3 in progress (P3-1 bot bootstrap).**
+Status: **Phase 2 complete (accepted); Phase 3 in progress (P3-1b bot wiring).**
 Scope authority: `docs/REQUIREMENTS_REVISED.md` + ADR-002. The original brief is
 the source of intent; Revision 2 (MCP-first) resolves it into a simpler product.
 
