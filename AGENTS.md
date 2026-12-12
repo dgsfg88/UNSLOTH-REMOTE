@@ -72,7 +72,10 @@ data/                 runtime media/database (git-ignored)
 1. Read `docs/WORKPLAN.md` and `docs/TASK_REGISTRY.md`.
 2. Confirm dependencies and that the interface contract for the area is accepted.
 3. Implement in the owned paths only, with tests.
-4. Run the area tests plus `ruff check .` and `ruff format --check .`.
+4. Run the **task gate**: tests for the changed area, `ruff check`/`format --check`
+   on changed paths, `mypy src`, and a staged-diff secret scan. Run the full
+   repository gate only at a milestone or for a shared-foundation change
+   (`docs/GIT_WORKFLOW.md` §8).
 5. Report: files changed, commands run, results, known limits, next dependency.
 6. The orchestrator reviews, requests cross-review (QA/security), updates the
    registry, and only then closes the milestone.

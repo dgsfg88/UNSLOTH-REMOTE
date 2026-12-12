@@ -91,6 +91,11 @@ requests QA/security review when applicable, updates `docs/TASK_REGISTRY.md`, an
 approves or reopens the task. **Subagents never commit.** The orchestrator commits
 each accepted task atomically after review (`docs/GIT_WORKFLOW.md`).
 
+Use the **task gate** for each task and the **full milestone gate** only at phase
+acceptance or for a shared-foundation change (`docs/GIT_WORKFLOW.md` §8). Batch
+small related tasks into one subagent run; do not pay a full-suite + repo-wide
+format cycle for a cosmetic fix.
+
 ## Commands
 
 | Command | Purpose |

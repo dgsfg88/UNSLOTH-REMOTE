@@ -93,7 +93,41 @@ credential-shaped literal. Build them by concatenation (e.g.
 `"123456789:" + "AbCd..."`) and mark them `# synthetic test fixture; not a credential`,
 so a secret scanner does not flag the test suite.
 
-## 8. Recovery
+## 8. Tiered gates (fast path vs milestone)
+
+Do not run the whole repository gate for every small task. Use two levels.
+
+### Task gate (every accepted task)
+
+- tests for the changed area only, e.g. `pytest tests/unit/telegram -q` or
+  `pytest tests/unit/studio/test_chat.py -q`;
+- the integration test for the same area when the task has one;
+- `ruff check <changed paths>` and `ruff format --check <changed paths>`;
+- `mypy src` (it is fast and catches cross-module breakage);
+- secret scan on the **staged diff**, not the whole repository;
+- no coverage run unless the task is a test task.
+
+### Milestone gate (phase acceptance / shared-foundation change)
+
+- full `pytest -q`;
+- full `ruff check .` and `ruff format --check .`;
+- `mypy src`;
+- repo-wide secret scan;
+- coverage report when the phase requires it;
+- QA/security cross-review where applicable.
+
+A change to `config.py`, `errors.py`, `ports.py`, `storage/**`, `events/**`,
+`monitoring/**`, `lifecycle.py` or a frozen contract is a shared-foundation
+change: run the full suite even if the task is small.
+
+### Batching
+
+Prefer one subagent run for several small, related tasks (e.g. health + bridge
+tests, chunking + Telegram tests, packaging + install docs) while keeping one
+atomic commit per logical change. Do not spawn a separate review cycle for a
+cosmetic documentation fix; batch it with the next task in that area.
+
+## 9. Recovery
 
 Because commits are atomic:
 
