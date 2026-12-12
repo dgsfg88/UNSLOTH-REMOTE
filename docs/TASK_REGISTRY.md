@@ -36,8 +36,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P2-1c | Shared `errors.py` and `ports.py` from INTERFACES §4.2/§4.4 | architecture-engineer | done | 51 codes, 20 protocols, 35 carriers; 439 core tests; commit `ffa5b48` |
 | P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture-engineer | done | 14 tables, 29 indexes, 3 triggers; 143 storage tests; commit `f500688` |
 | P2-3 | Async event bus, typed events, subscriber isolation | architecture-engineer | done | 38 payloads, bus/latch/journal; 233 tests; commit `1501eac` |
-| P2-4 | Structured logging, redaction, health primitives | architecture-engineer | in_progress | P2-1c, P2-2, P2-3; task in `docs/tasks/P2-4.md` |
-| P2-5 | Composition root and lifecycle | architecture-engineer | todo | P2-1..P2-4 |
+| P2-4 | Structured logging, redaction, health primitives | architecture-engineer | done | JSON logs, redaction, health; 128 monitoring tests; commit `f46c0d9` |
+| P2-5 | Composition root, lifecycle, Clock and IdGenerator | architecture-engineer | in_progress | P2-1..P2-4; task in `docs/tasks/P2-5.md` |
 | P2-6 | Core tests (config, DB, events, logging) | architecture-engineer + QA | todo | P2-1..P2-5 |
 
 ## Phases 3–8
@@ -64,3 +64,4 @@ explicit path scope at that time.
 | 2026-12-12 | P2-1c accepted | orchestrator | `errors.py`/`ports.py`; 439 core tests; commit `ffa5b48`; Event envelope in ports.py |
 | 2026-12-12 | P2-2 accepted | orchestrator | Sync SQLAlchemy over sqlite3, 14 tables, append-only audit, 582 tests; commit `f500688` |
 | 2026-12-12 | P2-3 accepted | orchestrator | 38 payloads, bounded bus/latch/journal; 815 tests; commit `1501eac`; reason_code v1.0d |
+| 2026-12-12 | P2-4 accepted | orchestrator | JSON logs, redaction, health; 943 tests; commit `f46c0d9`; B-2 uses gateway.log_message_bodies, B-3 component+origin_module, B-4 Clock/Ids to P2-5, B-6 cap constant |

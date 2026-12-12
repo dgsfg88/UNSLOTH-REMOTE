@@ -43,6 +43,9 @@ permissions:
     resource: "src/unsloth_remote/main.py"
     effect: allow
   - action: edit
+    resource: "src/unsloth_remote/lifecycle.py"
+    effect: allow
+  - action: edit
     resource: "src/unsloth_remote/storage/**"
     effect: allow
   - action: edit

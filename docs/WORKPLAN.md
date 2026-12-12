@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 1 complete (accepted); Phase 2 in progress (P2-4 monitoring).**
+Status: **Phase 1 complete (accepted); Phase 2 in progress (P2-5 composition root).**
 Scope authority: `docs/REQUIREMENTS_REVISED.md` + ADR-002. The original brief is
 the source of intent; Revision 2 (MCP-first) resolves it into a simpler product.
 
