@@ -71,7 +71,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
 | P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | done | 245 MCP tests; commit `e7c1866` |
 | P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | done | same task/commit `e7c1866` |
-| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | qa-engineer | in_progress | P4-8/9; task in `docs/tasks/P4-10.md` |
+| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | qa-engineer | done | 105 E2E tests, PASS; commit `e5bb92e` |
+| P4-8c | Gateway restart fix (D-1) and dead-code cleanup | unsloth-integration-engineer | in_progress | P4-10; task in `docs/tasks/P4-8c.md` |
 
 ## Phase 8 — Release (parallel workstream)
 
@@ -82,7 +83,18 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | todo | P8-3b |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-4 |
 
-## Phases 5–7
+## Phase 7 — Notifications, approvals and Studio E2E
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P7-1 | Telegram notification port | telegram-engineer | in_progress | P4-8/9, P3-1b, P3-5; task in `docs/tasks/P7-1.md` |
+| P7-2 | Storage-backed approval/question services | security-engineer | in_progress | P2-2, P2-3, P4-8/9, ADR-003; task in `docs/tasks/P7-2.md` |
+| P7-3 | Telegram approval cards, callbacks, `/approve` | telegram-engineer | todo | P7-2, P3-3 |
+| P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | todo | P7-1..P7-3, P4-8/9 |
+| P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
+| P7-6 | Timeout/pending/restart/token-rotation tests | qa-engineer | todo | P7-2..P7-5 |
+
+## Phases 5–6, 8
 
 Task IDs and dependencies are defined in `docs/WORKPLAN.md`. They enter this
 registry when their phase starts; the orchestrator assigns one owner and an

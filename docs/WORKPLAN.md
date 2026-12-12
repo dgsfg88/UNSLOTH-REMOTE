@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 3 transport complete; Phase 4 in progress (P4-10 gateway acceptance).**
+Status: **Phase 4 gateway accepted; Phase 7 in progress (P4-8c/P7-1/P7-2 parallel).**
 
 > **Parallel workstreams (2026-12-12).** P3-4b (Runtime wiring), P3-5 (Telegram
 > hardening) and P8-3a (install skeleton) touch disjoint paths and run in
