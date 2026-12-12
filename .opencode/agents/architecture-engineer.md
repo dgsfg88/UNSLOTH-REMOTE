@@ -34,6 +34,12 @@ permissions:
     resource: "src/unsloth_remote/config.py"
     effect: allow
   - action: edit
+    resource: "src/unsloth_remote/errors.py"
+    effect: allow
+  - action: edit
+    resource: "src/unsloth_remote/ports.py"
+    effect: allow
+  - action: edit
     resource: "src/unsloth_remote/main.py"
     effect: allow
   - action: edit
