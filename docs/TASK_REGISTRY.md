@@ -69,9 +69,9 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |
 | P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | todo | P4-1..P4-4 |
 | P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
-| P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | in_progress | P4-0b, P1-8, P2-5; task in `docs/tasks/P4-8-9.md` |
-| P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | in_progress | P4-8; same task |
-| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | unsloth-integration-engineer + QA | todo | P4-8/9 |
+| P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | done | 245 MCP tests; commit `e7c1866` |
+| P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | done | same task/commit `e7c1866` |
+| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | qa-engineer | in_progress | P4-8/9; task in `docs/tasks/P4-10.md` |
 
 ## Phase 8 — Release (parallel workstream)
 
