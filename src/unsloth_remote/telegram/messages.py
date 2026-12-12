@@ -1,7 +1,8 @@
-"""Chunking and rate-limited plain-text delivery (task P3-5).
+"""Chunking and rate-limited plain-text delivery (tasks P3-5, P7-1).
 
-Every outbound message of this transport passes through :func:`deliver_text`, which
-owns the three delivery rules that must not be duplicated per handler:
+Every outbound message of this transport passes through :func:`deliver` (or its
+boolean wrapper :func:`deliver_text`), which owns the three delivery rules that must
+not be duplicated per handler:
 
 1. **Chunking** (:func:`chunk_text`) — a body longer than ``limit`` becomes
    several messages, each at most ``limit`` characters, cut on a paragraph, then a
@@ -10,13 +11,20 @@ owns the three delivery rules that must not be duplicated per handler:
    short message is returned unchanged, and a UTF-16 surrogate pair is never split
    across two messages.
 2. **Rate limiting** (:class:`~.rate_limit.RateLimiter`) — one token per message
-   from the per-chat bucket; a refusal sends one fixed sentence instead of the
-   body, and never sleeps.
+   from the per-chat bucket; a refusal reports ``telegram_rate_limited`` instead of
+   sending the body, adds one fixed sentence for a waiting human when the caller
+   asks for notices, and never sleeps.
 3. **``RetryAfter``** — Telegram's flood control is honoured **once** with a
    bounded wait (:data:`RETRY_AFTER_MAX_WAIT_S`): a short server-provided delay is
    slept and the send retried exactly once; a delay longer than the bound is not
-   waited for at all. Either way the second failure sends one fixed sentence and
-   stops, so a handler can never be parked for an unbounded time.
+   waited for at all. Either way the second failure reports
+   ``telegram_rate_limited`` and stops, so a handler can never be parked for an
+   unbounded time.
+
+:func:`deliver` returns a :class:`DeliveryResult` — a value with the outcome, the
+last message id and the §4.4.2 code — because the notification port
+(:mod:`.notifier`, P7-1) has to fill a ``NotifyReceipt`` from the same three rules
+rather than re-implement them. The result carries no text.
 
 The Bot API limit
 -----------------
@@ -41,10 +49,11 @@ token and no exception text is ever logged — a failure logs the event name, th
 from __future__ import annotations
 
 import asyncio
+import math
 import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import timedelta
-from enum import StrEnum
 from typing import Final, Protocol
 
 from telegram.error import RetryAfter
@@ -59,9 +68,11 @@ __all__ = [
     "RETRY_AFTER_MAX_WAIT_S",
     "TELEGRAM_MAX_MESSAGE_CHARS",
     "THROTTLED_TEXT",
+    "DeliveryResult",
     "MessageSender",
     "SleepFn",
     "chunk_text",
+    "deliver",
     "deliver_text",
     "retry_after_seconds",
 ]
@@ -120,12 +131,39 @@ class MessageSender(Protocol):
         ...
 
 
-class _SendResult(StrEnum):
-    """Outcome of one chunk send (private: callers see only a ``bool``)."""
+@dataclass(frozen=True, slots=True)
+class DeliveryResult:
+    """What one :func:`deliver` call achieved, as a value rather than an exception.
 
-    SENT = "sent"
-    FLOODED = "flooded"
-    FAILED = "failed"
+    Args:
+        delivered: every piece was accepted by Telegram.
+        message_id: ``message_id`` of the last accepted piece (the message a receipt
+            should reference), or ``None`` when nothing was delivered or the sender
+            returned an object without one.
+        error_code: the §4.4.2 code of the first failure
+            (``telegram_rate_limited``, ``telegram_unavailable``,
+            ``telegram_rejected``, ``telegram_payload_invalid``,
+            ``telegram_conflict``, ``internal``), or ``None`` on success. A local
+            bucket refusal is reported as ``telegram_rate_limited`` with
+            ``retry_after_s`` filled in.
+        retry_after_s: whole seconds a caller should wait before retrying, when the
+            transport gave one. ``None`` otherwise.
+
+    The type is how :class:`~unsloth_remote.telegram.notifier.TelegramNotificationPort`
+    fills a ``NotifyReceipt`` without re-implementing chunking, the bucket or the
+    ``RetryAfter`` rule. It deliberately carries no text.
+
+    Frozen and truthy when delivered, so ``if not await deliver(...)`` reads as before.
+    """
+
+    delivered: bool
+    message_id: int | None = None
+    error_code: str | None = None
+    retry_after_s: int | None = None
+
+    def __bool__(self) -> bool:
+        """Report delivery, so a caller may treat the result as a boolean."""
+        return self.delivered
 
 
 def chunk_text(text: str, limit: int = DEFAULT_CHUNK_CHARS) -> tuple[str, ...]:
@@ -215,7 +253,7 @@ def retry_after_seconds(error: object) -> float | None:
     return None
 
 
-async def deliver_text(
+async def deliver(
     sender: MessageSender,
     chat_id: int | None,
     text: str,
@@ -223,8 +261,9 @@ async def deliver_text(
     limit: int = DEFAULT_CHUNK_CHARS,
     limiter: RateLimiter | None = None,
     sleep: SleepFn | None = None,
+    notices: bool = True,
     logger: ComponentLogger | None = None,
-) -> bool:
+) -> DeliveryResult:
     """Deliver one plain-text body, chunked and rate limited (module docstring).
 
     Args:
@@ -239,26 +278,36 @@ async def deliver_text(
             deliberately opts out (its own throttle owns that rule).
         sleep: wait function for a flood retry; defaults to :func:`asyncio.sleep`.
             Injected by tests, which must never really sleep.
+        notices: whether a throttled or flooded send may add one fixed explanation
+            message for the human who is waiting (a command reply, an error notice).
+            A fire-and-forget notification passes ``False``: its caller gets the
+            reason in the :class:`DeliveryResult` and an extra line would be noise.
         logger: optional component logger; defaults to the ``telegram`` component.
 
     Returns:
-        ``True`` when every piece was accepted by Telegram, ``False`` for a
-        missing chat, an empty or whitespace-only body, a bucket refusal, a
-        refused retry or a transport failure. A failure is a normal outcome
-        (§4.2.8: ports do not raise for it) and the caller logs what it means.
+        A :class:`DeliveryResult`. ``delivered=False`` covers a missing chat, an
+        empty or whitespace-only body, a bucket refusal, a refused retry and a
+        transport failure, with the reason in ``error_code``. A failure is a normal
+        outcome (§4.2.8: ports do not raise for it) and the caller decides what it
+        means.
 
     Failure modes: none surfaced; :class:`asyncio.CancelledError` propagates. No
     wait can exceed :data:`RETRY_AFTER_MAX_WAIT_S`, and a second failure is never
     retried — one handler cannot be parked by a flood window.
     """
     if chat_id is None or not text:
-        return False
+        # No destination is a wiring bug; an empty body is a caller-side payload bug.
+        return DeliveryResult(
+            delivered=False,
+            error_code="internal" if chat_id is None else "telegram_payload_invalid",
+        )
     log = logger if logger is not None else _LOG
     pause: SleepFn = sleep if sleep is not None else asyncio.sleep
     pieces = chunk_text(text, limit)
     if not pieces:
         # Whitespace only: there is no message to deliver, so nothing was delivered.
-        return False
+        return DeliveryResult(delivered=False, error_code="telegram_payload_invalid")
+    message_id: int | None = None
     for piece in pieces:
         if limiter is not None:
             decision = limiter.consume(chat_id)
@@ -270,15 +319,55 @@ async def deliver_text(
                     pieces=len(pieces),
                     outcome="throttled",
                 )
-                await _send_notice(sender, chat_id, THROTTLED_TEXT, log=log)
-                return False
+                if notices:
+                    await _send_notice(sender, chat_id, THROTTLED_TEXT, log=log)
+                return DeliveryResult(
+                    delivered=False,
+                    error_code="telegram_rate_limited",
+                    retry_after_s=_whole_seconds(decision.retry_after_s),
+                )
         outcome = await _send_chunk(sender, chat_id, piece, pause=pause, log=log)
-        if outcome is _SendResult.SENT:
+        if outcome.delivered:
+            message_id = outcome.message_id
             continue
-        if outcome is _SendResult.FLOODED:
+        if notices and outcome.error_code == "telegram_rate_limited":
             await _send_notice(sender, chat_id, FLOODED_TEXT, log=log)
-        return False
-    return True
+        return outcome
+    return DeliveryResult(delivered=True, message_id=message_id)
+
+
+async def deliver_text(
+    sender: MessageSender,
+    chat_id: int | None,
+    text: str,
+    *,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
+    sleep: SleepFn | None = None,
+    logger: ComponentLogger | None = None,
+) -> bool:
+    """Boolean convenience wrapper over :func:`deliver` (the P3-5 API).
+
+    Args:
+        sender: the Bot API surface.
+        chat_id: destination chat.
+        text: already-rendered plain text.
+        limit: characters per message.
+        limiter: the transport's per-chat bucket.
+        sleep: wait function for a flood retry.
+        logger: optional component logger.
+
+    Returns:
+        ``True`` exactly when :func:`deliver` delivered every piece. Callers that
+        need the reason (:class:`~unsloth_remote.telegram.notifier.TelegramNotificationPort`)
+        call :func:`deliver` instead.
+
+    Failure modes: none surfaced; :class:`asyncio.CancelledError` propagates.
+    """
+    result = await deliver(
+        sender, chat_id, text, limit=limit, limiter=limiter, sleep=sleep, logger=logger
+    )
+    return result.delivered
 
 
 # --------------------------------------------------------------------------- #
@@ -352,7 +441,7 @@ async def _send_chunk(
     *,
     pause: SleepFn,
     log: ComponentLogger,
-) -> _SendResult:
+) -> DeliveryResult:
     """Send one piece, honouring a ``RetryAfter`` exactly once.
 
     Args:
@@ -363,14 +452,14 @@ async def _send_chunk(
         log: component logger.
 
     Returns:
-        :attr:`_SendResult.SENT`, :attr:`_SendResult.FLOODED` (Telegram refused
-        and the wait was not worth it) or :attr:`_SendResult.FAILED`.
+        A :class:`DeliveryResult`: delivered with the message id, or failed with the
+        §4.4.2 code and — for ``telegram_rate_limited`` — the whole-second wait.
 
     Failure modes: none surfaced apart from :class:`asyncio.CancelledError`.
     """
     try:
-        await _send_once(sender, chat_id, text)
-        return _SendResult.SENT
+        message = await _send_once(sender, chat_id, text)
+        return DeliveryResult(delivered=True, message_id=_message_id_of(message))
     except asyncio.CancelledError:
         raise
     except RetryAfter as exc:
@@ -383,7 +472,11 @@ async def _send_chunk(
                 waited=False,
                 outcome="failed",
             )
-            return _SendResult.FLOODED
+            return DeliveryResult(
+                delivered=False,
+                error_code="telegram_rate_limited",
+                retry_after_s=None if wait_s is None else _whole_seconds(wait_s),
+            )
         log.warning(
             "telegram.send_flooded",
             error_code="telegram_rate_limited",
@@ -393,14 +486,13 @@ async def _send_chunk(
         )
         await pause(wait_s)
     except Exception as error:  # noqa: BLE001 - a send failure is reported, never raised
-        log.warning("telegram.send_failed", error_code=_error_code(error))
-        return _SendResult.FAILED
+        return DeliveryResult(delivered=False, error_code=_error_code(error))
     return await _retry_once(sender, chat_id, text, log=log)
 
 
 async def _retry_once(
     sender: MessageSender, chat_id: int, text: str, *, log: ComponentLogger
-) -> _SendResult:
+) -> DeliveryResult:
     """Retry one send after a bounded flood wait; never retries twice.
 
     Args:
@@ -410,12 +502,12 @@ async def _retry_once(
         log: component logger.
 
     Returns:
-        :attr:`_SendResult.SENT` on success, otherwise ``FLOODED``/``FAILED``.
+        The :class:`DeliveryResult` of the single retry.
 
     Failure modes: none surfaced apart from :class:`asyncio.CancelledError`.
     """
     try:
-        await _send_once(sender, chat_id, text)
+        message = await _send_once(sender, chat_id, text)
     except asyncio.CancelledError:
         raise
     except RetryAfter:
@@ -426,14 +518,13 @@ async def _retry_once(
             retries=1,
             outcome="failed",
         )
-        return _SendResult.FLOODED
+        return DeliveryResult(delivered=False, error_code="telegram_rate_limited")
     except Exception as error:  # noqa: BLE001 - a send failure is reported, never raised
-        log.warning("telegram.send_failed", error_code=_error_code(error), retries=1)
-        return _SendResult.FAILED
-    return _SendResult.SENT
+        return DeliveryResult(delivered=False, error_code=_error_code(error), retry_after_s=None)
+    return DeliveryResult(delivered=True, message_id=_message_id_of(message))
 
 
-async def _send_once(sender: MessageSender, chat_id: int, text: str) -> None:
+async def _send_once(sender: MessageSender, chat_id: int, text: str) -> object:
     """Perform one Bot API call with the transport's fixed rendering options.
 
     Args:
@@ -442,7 +533,8 @@ async def _send_once(sender: MessageSender, chat_id: int, text: str) -> None:
         text: one body, already under the limit.
 
     Returns:
-        ``None``.
+        Whatever the client returned (a ``Message`` for PTB); the caller only reads
+        its ``message_id``.
 
     Failure modes: whatever the Bot API client raises — the callers above classify
     it and never let it escape a handler.
@@ -450,7 +542,7 @@ async def _send_once(sender: MessageSender, chat_id: int, text: str) -> None:
     ``parse_mode=None`` is passed explicitly so a future bot-level default cannot
     turn plain text into HTML or Markdown, and previews are disabled (§4.8.7 L-4).
     """
-    await sender.send_message(
+    return await sender.send_message(
         chat_id=chat_id,
         text=text,
         parse_mode=None,
@@ -500,3 +592,34 @@ def _error_code(error: object) -> str:
     from .bot import error_code_for  # noqa: PLC0415 - deliberate: avoids the import cycle
 
     return error_code_for(error)
+
+
+def _whole_seconds(seconds: float) -> int:
+    """Round a wait up to whole seconds, never below 1.
+
+    Args:
+        seconds: a non-negative delay.
+
+    Returns:
+        ``max(1, ceil(seconds))``, the shape §4.4.2 uses for ``retry_after_s``.
+
+    Failure modes: none.
+    """
+    return max(1, math.ceil(seconds))
+
+
+def _message_id_of(message: object) -> int | None:
+    """Return ``message_id`` from a sent-message object, when it has one.
+
+    Args:
+        message: whatever the Bot API client returned.
+
+    Returns:
+        The integer id, or ``None`` for a fake, ``None`` or a non-integer value.
+
+    Failure modes: none.
+    """
+    value = getattr(message, "message_id", None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
