@@ -50,9 +50,9 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-2 | Command framework + `/settings` + unknown command | telegram-engineer | done | registry + 4 real commands; 1437 tests; commit `44e214c` |
 | P3-3 | Inline approvals/questions, callbacks, replay protection | telegram-engineer | blocked | P3-1, P2-3, approvals P7 |
 | P3-4a | `/chat` handler + session mapping (ports) | telegram-engineer | done | 1709 tests; commit `28910ac` |
-| P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | in_progress | P3-4a; task in `docs/tasks/P3-4b.md` |
-| P3-4 | Conversation/session mapping and history | telegram-engineer | blocked | P3-4a/P3-4b |
-| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | in_progress | P3-1b; task in `docs/tasks/P3-5.md` |
+| P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | done | 60 lifecycle tests; commit `b66f796` |
+| P3-4 | Conversation/session mapping and history | telegram-engineer | done | P3-4a + P3-4b; `/chat` wired |
+| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | in_progress | P3-1b; task in `docs/tasks/P3-5.md`; its tests still in progress |
 | P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
 
 ## Phase 4 — Studio bridge and upstream gateway
