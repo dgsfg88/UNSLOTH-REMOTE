@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 2 complete (accepted); Phase 3 starting (Telegram).**
+Status: **Phase 2 complete (accepted); Phase 3 in progress (P3-0 dependency).**
 Scope authority: `docs/REQUIREMENTS_REVISED.md` + ADR-002. The original brief is
 the source of intent; Revision 2 (MCP-first) resolves it into a simpler product.
 
@@ -87,7 +87,8 @@ contract frozen; threat model v0 accepted. **PASSED 2026-12-12** —
 
 | ID | Task | Owner | Depends on |
 | --- | --- | --- | --- |
-| P3-1 | Bot bootstrap, polling, shutdown, update dedup, error handler | telegram | P2-5 |
+| P3-0 | Telegram dependency bootstrap (`python-telegram-bot` 22.x) | devops | P2-5 |
+| P3-1 | Bot bootstrap, polling, shutdown, update dedup, error handler | telegram | P3-0, P2-5 |
 | P3-2 | Commands and help/status surfaces | telegram | P3-1 |
 | P3-3 | Inline approvals/questions, callback validation, replay protection | telegram | P3-1, P2-3, security hooks |
 | P3-4 | Conversation/session mapping and history persistence | telegram | P3-1, P2-2, P2-3 |

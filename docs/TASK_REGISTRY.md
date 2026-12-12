@@ -40,7 +40,19 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P2-5 | Composition root, lifecycle, Clock and IdGenerator | architecture-engineer | done | Runtime lifecycle, Clock/Ids; 1259 tests; commits `7da445d`, `94d22dd` |
 | P2-6 | Core integration tests and Phase 2 verification | qa-engineer | done | 69 integration tests, 92% coverage; commit `9603eb2` |
 
-## Phases 3–8
+## Phase 3 — Telegram
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P3-0 | Telegram dependency bootstrap | devops-engineer | in_progress | P2-5; task in `docs/tasks/P3-0.md` |
+| P3-1 | Bot bootstrap, polling, shutdown, dedup, error handler | telegram-engineer | todo | P3-0, P2-5 |
+| P3-2 | Commands and help/status surfaces | telegram-engineer | todo | P3-1 |
+| P3-3 | Inline approvals/questions, callbacks, replay protection | telegram-engineer | todo | P3-1, P2-3, security hooks |
+| P3-4 | Conversation/session mapping and history | telegram-engineer | todo | P3-1, P2-2, P2-3 |
+| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | todo | P3-1 |
+| P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
+
+## Phases 4–8
 
 Task IDs and dependencies are defined in `docs/WORKPLAN.md`. They enter this
 registry when their phase starts; the orchestrator assigns one owner and an
