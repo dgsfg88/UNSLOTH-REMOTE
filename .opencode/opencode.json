@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "project-orchestrator",
+  "instructions": [
+    "AGENTS.md",
+    "docs/TEAM.md",
+    "docs/WORKPLAN.md",
+    "docs/REQUIREMENTS_REVISED.md",
+    "docs/decisions/ADR-001-local-integration-surface.md",
+    "docs/decisions/ADR-002-mcp-first-upstream-gateway.md"
+  ],
+  "experimental": {
+    "todo": true
+  }
+}
