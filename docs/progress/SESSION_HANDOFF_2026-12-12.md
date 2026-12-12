@@ -6,11 +6,10 @@ incomplete work.
 ## Git state
 
 - Branch: `trunk`
-- HEAD: `226fe10` — `docs(registry): mark P4-10 accepted and start P4-8c/P7-1/P7-2`
+- HEAD: `875ed1d` — `docs(registry): mark P7-2 accepted and stop`
 - Tags: `phase-1`, `phase-2`
 - Remote: `origin/trunk` is **not pushed** beyond the initial commit; all work is local.
-- Uncommitted work at handoff time belongs to three in-flight subagents (below).
-  Do **not** `git add -A`; stage explicit paths only.
+- Working tree: clean after the final commits.
 
 ## Completed milestones
 
@@ -24,30 +23,22 @@ incomplete work.
 - Phase 4: Studio HTTP client, model catalog, chat/streaming, upstream MCP gateway
   server + six tools, independent gateway acceptance (`P4-10` PASS).
 
-## In-flight at handoff (do not start more)
+## In-flight at handoff
 
-| Task | Session | Files being written |
+**None.** The three previously in-flight tasks are complete and committed:
+
+| Task | Commit | Result |
 | --- | --- | --- |
-| P4-8c — gateway restart fix (D-1) | `ses_d9465c773ffe40D18Nt1IUdnw5` | `src/unsloth_remote/mcp/{gateway_server,gateway_tools,sessions}.py`, `tests/unit/mcp/test_gateway_restart.py`, `tests/integration/mcp/test_gateway_server.py` |
-| P7-1 — Telegram notification port | `ses_d9479c59affe9e3k0nxMJUznHW` | `src/unsloth_remote/telegram/notifier.py`, `messages.py`, `tests/unit/telegram/test_notifier.py` |
-| P7-2 — storage-backed approval/question services | `ses_d9520bb87ffetH4fp2Y0XiJwly` | `src/unsloth_remote/security/audit.py` and further security files/tests |
+| P4-8c — gateway restart fix (D-1) | `63ca3e3` | restart-safe, 357 MCP tests |
+| P7-1 — Telegram notification port | `44d5f83` | dedupe/chunk/rate/deadline/outbox; 288 Telegram tests |
+| P7-2 — approval/question services | `b90997d` | SQLite-backed, rehydration, CardSender seam; 2225 tests |
 
-As each returns:
-
-1. inspect the report and diff;
-2. run the **task gate** for its area;
-3. `git add` the explicit paths;
-4. commit with the task ID;
-5. update `docs/TASK_REGISTRY.md` and `docs/WORKPLAN.md`.
-
-Do not commit a half-finished task.
-
-## Next planned tasks (after the three above)
+## Next planned tasks
 
 1. **P7-3** — Telegram approval cards, callbacks, `/approve` fallback.
 2. **P7-4** — wire gateway + notification/approval/question/artifact services into
    the Runtime; register `http://127.0.0.1:8790/mcp` in Studio with the `urg_`
-   header; revoke pending on grace=0.
+   header; rehydrate approvals after reconcile; revoke on grace=0.
 3. **P7-5** — end-to-end Studio → gateway → Telegram → decision.
 4. **P4-6** — Studio health/reconnect.
 5. **P3-3/P3-6** — approval callbacks + full Telegram tests.
