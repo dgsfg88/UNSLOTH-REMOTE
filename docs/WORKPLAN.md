@@ -1,6 +1,13 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 2 complete (accepted); Phase 3 in progress (P3-2 commands).**
+Status: **Phase 2 complete (accepted); Phase 3 transport complete; Phase 4 starting (Studio bridge).**
+
+> **Phase 3/4 interleaving (orchestrator-approved 2026-12-12).** Telegram
+> transport and the command framework (P3-1, P3-1b, P3-2) are complete. P3-3
+> (approval callbacks), P3-4 (session/chat routing), P3-5 (chunking/rate limits)
+> and P3-6 (Telegram tests) depend on the Studio bridge and/or approvals, so
+> Phase 4 starts now. This is a dependency interleave, **not** a skipped phase;
+> the Phase 3 exit gate remains open until those tasks resume.
 Scope authority: `docs/REQUIREMENTS_REVISED.md` + ADR-002. The original brief is
 the source of intent; Revision 2 (MCP-first) resolves it into a simpler product.
 
