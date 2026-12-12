@@ -1,6 +1,11 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 2 complete (accepted); Phase 3 transport complete; Phase 4 in progress (P3-4b chat wiring).**
+Status: **Phase 3 transport complete; Phase 4 in progress (P3-4b/P3-5/P8-3a parallel).**
+
+> **Parallel workstreams (2026-12-12).** P3-4b (Runtime wiring), P3-5 (Telegram
+> hardening) and P8-3a (install skeleton) touch disjoint paths and run in
+> parallel. P8-3a does not close Phase 8; it prepares the install path while the
+> bridge is completed.
 
 > **Phase 3/4 interleaving (orchestrator-approved 2026-12-12).** Telegram
 > transport and the command framework (P3-1, P3-1b, P3-2) are complete. P3-3

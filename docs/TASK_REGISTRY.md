@@ -52,7 +52,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-4a | `/chat` handler + session mapping (ports) | telegram-engineer | done | 1709 tests; commit `28910ac` |
 | P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | in_progress | P3-4a; task in `docs/tasks/P3-4b.md` |
 | P3-4 | Conversation/session mapping and history | telegram-engineer | blocked | P3-4a/P3-4b |
-| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | todo | P3-1 |
+| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | in_progress | P3-1b; task in `docs/tasks/P3-5.md` |
 | P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
 
 ## Phase 4 — Studio bridge and upstream gateway
@@ -72,7 +72,16 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer + telegram + security + media | todo | P4-8 |
 | P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | unsloth-integration-engineer + QA | todo | P4-9 |
 
-## Phases 5–8
+## Phase 8 — Release (parallel workstream)
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P8-3a | Packaging/install skeleton: config templates, scripts, docs | devops-engineer | in_progress | P2-5, P3-1b; task in `docs/tasks/P8-3a.md` |
+| P8-3b | Console entry point, dependency audit, final packaging | devops-engineer | todo | P8-3a |
+| P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | todo | P8-3b |
+| P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-4 |
+
+## Phases 5–7
 
 Task IDs and dependencies are defined in `docs/WORKPLAN.md`. They enter this
 registry when their phase starts; the orchestrator assigns one owner and an
