@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 1 complete (accepted); Phase 2 in progress (P2-5 composition root).**
+Status: **Phase 1 complete (accepted); Phase 2 in progress (P2-6 core verification).**
 Scope authority: `docs/REQUIREMENTS_REVISED.md` + ADR-002. The original brief is
 the source of intent; Revision 2 (MCP-first) resolves it into a simpler product.
 
@@ -79,7 +79,7 @@ contract frozen; threat model v0 accepted. **PASSED 2026-12-12** —
 | P2-3 | Async event bus, typed events, subscriber isolation | architecture | P2-1c, P2-2 |
 | P2-4 | Structured logging, redaction, health primitives | architecture | P2-1c, P2-2, P2-3 |
 | P2-5 | Composition root and lifecycle | architecture | P2-1..P2-4 |
-| P2-6 | Core tests (config, DB, events, logging) | architecture + QA | P2-1..P2-5 |
+| P2-6 | Core integration tests and Phase 2 verification | qa-engineer | P2-1..P2-5 |
 
 **Exit gate:** `pytest` green for core; no secrets in logs; DB survives restart.
 

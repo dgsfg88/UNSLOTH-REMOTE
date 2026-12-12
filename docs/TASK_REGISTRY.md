@@ -37,8 +37,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture-engineer | done | 14 tables, 29 indexes, 3 triggers; 143 storage tests; commit `f500688` |
 | P2-3 | Async event bus, typed events, subscriber isolation | architecture-engineer | done | 38 payloads, bus/latch/journal; 233 tests; commit `1501eac` |
 | P2-4 | Structured logging, redaction, health primitives | architecture-engineer | done | JSON logs, redaction, health; 128 monitoring tests; commit `f46c0d9` |
-| P2-5 | Composition root, lifecycle, Clock and IdGenerator | architecture-engineer | in_progress | P2-1..P2-4; task in `docs/tasks/P2-5.md` |
-| P2-6 | Core tests (config, DB, events, logging) | architecture-engineer + QA | todo | P2-1..P2-5 |
+| P2-5 | Composition root, lifecycle, Clock and IdGenerator | architecture-engineer | done | Runtime lifecycle, Clock/Ids; 1029 tests; commit `7da445d` |
+| P2-6 | Core integration tests and Phase 2 verification | qa-engineer | in_progress | P2-1..P2-5; task in `docs/tasks/P2-6.md` |
 
 ## Phases 3–8
 
@@ -65,3 +65,4 @@ explicit path scope at that time.
 | 2026-12-12 | P2-2 accepted | orchestrator | Sync SQLAlchemy over sqlite3, 14 tables, append-only audit, 582 tests; commit `f500688` |
 | 2026-12-12 | P2-3 accepted | orchestrator | 38 payloads, bounded bus/latch/journal; 815 tests; commit `1501eac`; reason_code v1.0d |
 | 2026-12-12 | P2-4 accepted | orchestrator | JSON logs, redaction, health; 943 tests; commit `f46c0d9`; B-2 uses gateway.log_message_bodies, B-3 component+origin_module, B-4 Clock/Ids to P2-5, B-6 cap constant |
+| 2026-12-12 | P2-5 accepted | orchestrator | Runtime lifecycle + Clock/Ids; 1029 tests; commit `7da445d`; app.started later, secret seam P2-1b, health loop P4-6, process-level restart |
