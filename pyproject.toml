@@ -56,6 +56,33 @@ dependencies = [
     # and Studio drive all timing) and WITHOUT webhook extras (no public inbound
     # port, ever).
     "python-telegram-bot>=22.0,<23",
+    # §3.1/§3.3 upstream gateway transport (P4-0b): the *official* MCP Python SDK,
+    # i.e. the server side of the frozen streamable-HTTP contract that Studio's
+    # `fastmcp.Client` calls (P1-3 §3). It supplies the JSON-RPC/MCP wire types, the
+    # protocol version negotiation and the `mcp.server.*` streamable-HTTP transport
+    # (session manager + ASGI app); we write no JSON-RPC parsing ourselves.
+    # 2.3.0 is the version the installed Studio ships (`docs/INTEGRATION.md` §1), so
+    # server and client speak the same protocol revision. Range pins the 2.x line;
+    # Python >=3.10 is satisfied by our >=3.11 floor. Deliberately NOT the
+    # third-party `fastmcp` package (that is Studio's client, not our dependency)
+    # and NOT an extra web framework: 2.x already declares starlette, sse-starlette
+    # and uvicorn for its own streamable-HTTP server.
+    "mcp>=2.3,<3",
+    # §3.2.1/§3.2.2 gateway lifecycle (P4-0b): the ASGI server for the single
+    # 127.0.0.1:8790 listener. `mcp` 2.3 declares `uvicorn>=0.31.1` itself, but we
+    # import it directly, so it must be a declared dependency rather than a
+    # transitively available one (an SDK release may move it to an extra). It is
+    # required because the SDK's bundled runner (`MCPServer.run()` /
+    # `run_streamable_http_async()`) hardcodes `uvicorn.Config(...).serve()` on its
+    # own app: it exposes no `Server` object, so we could not detect a taken port
+    # and raise the frozen typed `GatewayBindError`, publish readiness
+    # (`GET /healthz`, §3.2.3), wrap `/mcp` to answer `GET /mcp` with `405` (§3.3.1)
+    # or drain in-flight calls for 10 s and answer `503 gateway_shutting_down`
+    # (§3.2.2). We build the Starlette app from `streamable_http_app()` and drive
+    # `uvicorn.Server` ourselves. `>=0.30` is the documented API floor and is
+    # satisfied by mcp's own `>=0.31.1`; `<1` keeps the pre-1.0 `Server`/`Config`
+    # API. No public bind: host/port come from `gateway.*` (§3.17), loopback only.
+    "uvicorn>=0.30,<1",
 ]
 
 [project.optional-dependencies]
