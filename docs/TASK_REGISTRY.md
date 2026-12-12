@@ -87,7 +87,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
-| P7-1 | Telegram notification port | telegram-engineer | in_progress | P4-8/9, P3-1b, P3-5; task in `docs/tasks/P7-1.md` |
+| P7-1 | Telegram notification port | telegram-engineer | done | 288 Telegram tests; commit `44d5f83` |
 | P7-2 | Storage-backed approval/question services | security-engineer | in_progress | P2-2, P2-3, P4-8/9, ADR-003; task in `docs/tasks/P7-2.md` |
 | P7-3 | Telegram approval cards, callbacks, `/approve` | telegram-engineer | todo | P7-2, P3-3 |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | todo | P7-1..P7-3, P4-8/9 |
