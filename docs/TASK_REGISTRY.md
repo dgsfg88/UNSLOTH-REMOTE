@@ -52,7 +52,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-4a | `/chat` handler + session mapping (ports) | telegram-engineer | done | 1709 tests; commit `28910ac` |
 | P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | done | 60 lifecycle tests; commit `b66f796` |
 | P3-4 | Conversation/session mapping and history | telegram-engineer | done | P3-4a + P3-4b; `/chat` wired |
-| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | in_progress | P3-1b; task in `docs/tasks/P3-5.md`; its tests still in progress |
+| P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | done | 260 Telegram tests; commit `2b101d1` |
 | P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
 
 ## Phase 4 — Studio bridge and upstream gateway
@@ -60,6 +60,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
 | P4-0 | Promote httpx to runtime dependency | devops-engineer | done | httpx 0.28.1; commit `6e476a5` |
+| P4-0b | MCP SDK + ASGI server dependency | devops-engineer | in_progress | P4-0; task in `docs/tasks/P4-0b.md` |
 | P4-1 | Studio HTTP client foundation | unsloth-integration-engineer | done | 1545 tests; commit `f89ea64` |
 | P4-2 | Models catalog + loaded state (read-only) | unsloth-integration-engineer | done | 1602 tests; commit `04f8cfd` |
 | P4-2b | Controlled load/unload probe and mutation API | unsloth-integration-engineer | todo | P4-2; requires owner-approved mutation test |

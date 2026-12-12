@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 3 transport complete; Phase 4 in progress (P3-4 chat wired; P3-5 running).**
+Status: **Phase 3 transport complete; Phase 4 in progress (P4-0b MCP dependency).**
 
 > **Parallel workstreams (2026-12-12).** P3-4b (Runtime wiring), P3-5 (Telegram
 > hardening) and P8-3a (install skeleton) touch disjoint paths and run in
