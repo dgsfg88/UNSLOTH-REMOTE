@@ -1,10 +1,10 @@
-"""Process lifecycle and composition root (task P2-5 / P3-1b, ``ARCHITECTURE.md`` §1.4).
+"""Process lifecycle and composition root (P2-5, P3-1b, P3-4b, ``ARCHITECTURE.md`` §1.4).
 
 One :class:`Runtime` object owns the start and stop sequence of the core platform.
-It is the only place that knows the concrete storage, events, monitoring, secret and
-Telegram classes (§2.2 rule 5) and it holds **no business logic**: it wires, starts,
-reports health and stops. Studio, the MCP gateway, media and agents are deliberately
-absent — later phases add them at the marked points, not here.
+It is the only place that knows the concrete storage, events, monitoring, secret,
+Telegram and Studio-chat classes (§2.2 rule 5) and it holds **no business logic**: it
+wires, starts, reports health and stops. The MCP gateway, media and agents are
+deliberately absent — later phases add them at the marked points, not here.
 
 Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and readiness)
 ---------------------------------------------------------------------------------------
@@ -31,16 +31,49 @@ Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and re
 #. **health** — register ``config``/``storage``/``events``/``logging`` plus the
    optional ``telegram`` component, take the first observation, and require
    readiness before serving anything.
-#. **telegram** — build and start the long-polling transport (P3-1b). Skipped
-   entirely when ``telegram.enabled`` is false: no step is recorded, no component
-   appears and nothing is reported ``down``.
+#. **telegram** — build the Studio chat ports (:class:`~.SessionStoreAdapter`,
+   ``StudioClient``/``StudioChat`` when the transport is enabled, P3-4b), then build and
+   start the long-polling transport (P3-1b). Skipped entirely when ``telegram.enabled``
+   is false: no step is recorded, no component appears and nothing is reported ``down``.
 #. **ready** — the runtime is running; ``app.ready`` logs the final aggregate.
 
-Shutdown is the reverse order (§1.3): mark not ready, stop the Telegram transport,
-drain and stop the bus, close the database with ``PRAGMA wal_checkpoint(TRUNCATE)``,
-flush the log handlers. Every step is idempotent; a failed start rolls back what it
-created — including a half-started transport — and leaves the runtime ``failed``,
-never half-running.
+Shutdown is the reverse order (§1.3): mark not ready, stop the Telegram transport, close
+the Studio client, drain and stop the bus, close the database with
+``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers. Every step is idempotent; a
+failed start rolls back what it created — including a half-started transport and an
+already-built Studio client — and leaves the runtime ``failed``, never half-running.
+
+Chat ports are wired here, chat behaviour is not (P3-4b)
+-------------------------------------------------------
+
+``/chat`` is a Telegram command whose two dependencies are ports: the Studio chat client
+(§4.2.4) and the session store (§4.2.7). The composition root builds both and hands them
+to the injected :class:`TelegramFactory`, which passes them to
+:class:`~unsloth_remote.telegram.TelegramBot`; the bot registers the command only when
+both exist. Nothing about a turn — context bounds, error sentences, chunking — lives
+here (P3-4a owns it).
+
+* **Construction performs no I/O.** ``StudioClient`` opens an ``httpx.AsyncClient`` but
+  sends nothing until a request is made, so a Studio that is down is *not* a startup
+  failure: it becomes a ``studio_unavailable`` sentence on the first ``/chat`` turn.
+* **A missing Studio credential is a startup failure.** ``StudioClient`` refuses an
+  unset ``studio.api_key`` (``config_secret_missing``) rather than exist as a client that
+  would send unauthenticated requests; :meth:`Runtime._wire_chat_ports` therefore raises
+  before the transport is built, and the existing rollback closes what was already
+  created. A partially wired process never serves.
+* **The session store is a thin adapter.** :class:`SessionStoreAdapter` delegates to
+  ``Database.sessions``; the repository answers ``bool`` for ``bind_persona``/``reset``
+  while the frozen §4.2.7 protocol says ``None``, so the adapter drops that value.
+
+Import boundary
+---------------
+
+This module and :mod:`unsloth_remote.main` are the **only** modules allowed to import
+``unsloth_remote.studio``: the client is a transport the runtime owns and closes, exactly
+like the Telegram transport. ``unsloth_remote.mcp``, ``unsloth_remote.media``,
+``unsloth_remote.agents``, ``httpx`` and ``uvicorn`` stay forbidden here — the Studio
+package is the one place that speaks HTTP, and the composition root never re-implements
+it.
 
 Telegram is optional, never a readiness gate (P3-1b)
 ----------------------------------------------------
@@ -83,13 +116,14 @@ from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Protocol
+from typing import Final, Protocol, cast
 
 from unsloth_remote.config import (
     CONFIG_INVALID,
     CONFIG_LOOPBACK_REFUSED,
     ConfigError,
     Settings,
+    StudioSettings,
     TelegramSettings,
     load_settings,
 )
@@ -109,11 +143,26 @@ from unsloth_remote.monitoring.logging import (
     configure_logging,
     get_logger,
 )
-from unsloth_remote.ports import Clock, IdGenerator, TelegramHealth
+from unsloth_remote.ports import (
+    Clock,
+    IdGenerator,
+    MessageRecord,
+    SessionKey,
+    SessionRecord,
+    SessionStore,
+    StudioChatClient,
+    TelegramHealth,
+)
 from unsloth_remote.security.secrets import SecretFileProvider, verify_effective_secrets
 from unsloth_remote.storage import Database, ReconcileOptions, reconcile
 from unsloth_remote.storage.records import ReconciliationReport
-from unsloth_remote.telegram import TelegramBot
+from unsloth_remote.studio import StudioClient
+from unsloth_remote.studio.chat import StudioChat
+from unsloth_remote.telegram import (
+    DEFAULT_PERSONA_SLUG,
+    ChatLimits,
+    TelegramBot,
+)
 
 __all__ = [
     "CHECK_TIMEOUT_S",
@@ -122,9 +171,16 @@ __all__ = [
     "LifecycleStep",
     "Runtime",
     "RuntimePhase",
+    "SessionRepositoryPort",
+    "SessionStoreAdapter",
+    "StudioChatFactory",
+    "StudioClientFactory",
+    "StudioClientPort",
     "TelegramFactory",
     "TelegramTransport",
     "build_secret_provider",
+    "build_studio_chat",
+    "build_studio_client",
     "build_telegram_transport",
 ]
 
@@ -215,6 +271,217 @@ def _canonical(path: Path) -> Path:
         return Path(os.path.abspath(path))
 
 
+class StudioClientPort(Protocol):
+    """The slice of ``StudioClient`` the composition root owns (P3-4b).
+
+    Declared with flat primitives for the same reason as
+    :class:`TelegramTransport`: the runtime builds and closes one Studio client and
+    needs nothing else from it, so a unit test can substitute a fake without an
+    ``httpx`` transport, a credential or a socket. Everything a *turn* needs
+    (``complete``/``stream``/``loaded_models``) is the frozen
+    :class:`~unsloth_remote.ports.StudioChatClient` port, held by the chat adapter.
+    """
+
+    async def aclose(self) -> None:
+        """Close the client and release its connection pool.
+
+        Inputs: none. Outputs: ``None``; idempotent (a second call is a no-op).
+
+        Failure modes: none surfaced for a normal failure; propagates
+        :class:`asyncio.CancelledError` so a cancelled shutdown stays retryable.
+        """
+        ...
+
+
+class StudioClientFactory(Protocol):
+    """Build the Studio HTTP client from the ``studio`` section (P3-4b).
+
+    The composition root is the only place that constructs it, so the seam is a
+    callable a test replaces instead of patching ``httpx``.
+    """
+
+    def __call__(self, settings: StudioSettings) -> StudioClientPort:
+        """Return an unrequested client.
+
+        Args:
+            settings: the immutable ``studio.*`` section (it carries the API key; it is
+                never logged).
+
+        Returns:
+            A client that has performed no I/O. Building opens a connection pool but
+            sends nothing.
+
+        Failure modes: ``config_secret_missing`` when ``studio.api_key`` is unset — a
+        value-free error (``StudioClient`` refuses to exist without a credential).
+        """
+        ...
+
+
+class StudioChatFactory(Protocol):
+    """Build the chat adapter over a Studio client (P3-4b).
+
+    Separate from :class:`StudioClientFactory` so a test can wire a fake chat without a
+    fake client, and so a future adapter (streaming, P3-5) can replace the default
+    without touching the client seam.
+    """
+
+    def __call__(self, client: StudioClientPort, settings: StudioSettings) -> StudioChatClient:
+        """Return the chat port bound to ``client``.
+
+        Args:
+            client: the client just built by :class:`StudioClientFactory`.
+            settings: the same immutable ``studio.*`` section the client was built from.
+
+        Returns:
+            A :class:`~unsloth_remote.ports.StudioChatClient`: no I/O, no task and no
+            connection of its own.
+
+        Failure modes: :class:`ValueError` for an out-of-range adapter argument (a wiring
+        error, raised before the transport is built).
+        """
+        ...
+
+
+def build_studio_client(settings: StudioSettings) -> StudioClientPort:
+    """Build the default Studio client: the real :class:`StudioClient` (P4-1).
+
+    This is the production :class:`StudioClientFactory`; :class:`Runtime` uses it unless
+    a test injects its own. Construction validates the credential and opens one
+    ``httpx.AsyncClient``; it performs **no** request, so a Studio that is down cannot
+    fail the startup.
+
+    Args:
+        settings: the ``studio.*`` section. ``api_key`` must be set.
+
+    Returns:
+        An unrequested :class:`~unsloth_remote.studio.api_client.StudioClient`.
+
+    Failure modes: :class:`~unsloth_remote.config.ConfigError` (``config_secret_missing``)
+    when ``studio.api_key`` is unset; nothing else, and no error names a value.
+    """
+    return StudioClient(settings)
+
+
+def build_studio_chat(client: StudioClientPort, settings: StudioSettings) -> StudioChatClient:
+    """Build the default chat adapter: :class:`~unsloth_remote.studio.chat.StudioChat`.
+
+    Args:
+        client: the client built by :func:`build_studio_client` (or an injected fake).
+        settings: the ``studio.*`` section.
+
+    Returns:
+        The frozen §4.2.4 chat port over that client.
+
+    Failure modes: :class:`ValueError` from the adapter's own argument validation (a
+    wiring error). The ``cast`` is deliberate: the protocol exists so a *test* can inject
+    a fake client, while :class:`~unsloth_remote.studio.chat.StudioChat` requires the
+    concrete client, which is what the default factory always gets at runtime.
+    """
+    return StudioChat(cast(StudioClient, client), settings)
+
+
+class SessionRepositoryPort(Protocol):
+    """The slice of ``SessionRepository`` :class:`SessionStoreAdapter` delegates to.
+
+    Only the five frozen §4.2.7 operations are declared, so the adapter cannot quietly
+    start using a storage method that is not part of the port. ``bind_persona`` and
+    ``reset`` answer ``bool`` here because the repository reports whether a row changed;
+    the adapter drops that value to satisfy the protocol (``None``).
+    """
+
+    async def get_or_create(self, key: SessionKey) -> SessionRecord:
+        """Return the session for ``key``, creating it on first use."""
+        ...
+
+    async def bind_persona(self, session_id: str, persona_slug: str) -> bool:
+        """Bind a session to a persona slug; ``True`` when a row was updated."""
+        ...
+
+    async def append_message(self, msg: MessageRecord) -> None:
+        """Append one message and advance the session counters."""
+        ...
+
+    async def history(self, session_id: str, limit: int) -> tuple[MessageRecord, ...]:
+        """Return the newest ``limit`` messages, oldest first."""
+        ...
+
+    async def reset(self, session_id: str) -> bool:
+        """Archive a session; ``True`` when it was active and became archived."""
+        ...
+
+
+class SessionStoreAdapter:
+    """Adapt ``Database.sessions`` to the frozen §4.2.7 :class:`SessionStore` port.
+
+    The repository is the owner of the rows, the ids and the transaction; this class only
+    narrows the two ``bool``-returning methods to the protocol's ``None`` and hides the
+    methods that are not part of the port. It holds no state beyond the repository
+    reference, creates no task and is not a cache: every call delegates.
+
+    Args:
+        repository: the open ``Database.sessions`` repository (or a test double).
+
+    Failure modes: none of its own. Every documented ``storage_*`` failure of the
+    repository propagates unchanged, and a cancellation propagates untouched.
+    """
+
+    __slots__ = ("_repository",)
+
+    def __init__(self, repository: SessionRepositoryPort) -> None:
+        """Store the repository delegate. Failure modes: none."""
+        self._repository = repository
+
+    async def get_or_create(self, key: SessionKey) -> SessionRecord:
+        """Delegate :meth:`SessionRepositoryPort.get_or_create`.
+
+        Inputs: a :class:`~unsloth_remote.ports.SessionKey`. Outputs: the existing or new
+        :class:`~unsloth_remote.ports.SessionRecord`.
+        Failure modes: the repository's ``storage_*`` taxonomy.
+        """
+        return await self._repository.get_or_create(key)
+
+    async def bind_persona(self, session_id: str, persona_slug: str) -> None:
+        """Delegate :meth:`SessionRepositoryPort.bind_persona` and drop its ``bool``.
+
+        Inputs: session id and persona slug. Outputs: ``None`` (§4.2.7 shape).
+        Failure modes: the repository's ``storage_*`` taxonomy.
+        """
+        await self._repository.bind_persona(session_id, persona_slug)
+
+    async def append_message(self, msg: MessageRecord) -> None:
+        """Delegate :meth:`SessionRepositoryPort.append_message`.
+
+        Inputs: a :class:`~unsloth_remote.ports.MessageRecord` (already capped by the
+        caller). Outputs: ``None``.
+        Failure modes: the repository's ``storage_*`` taxonomy.
+        """
+        await self._repository.append_message(msg)
+
+    async def history(self, session_id: str, limit: int) -> tuple[MessageRecord, ...]:
+        """Delegate :meth:`SessionRepositoryPort.history`.
+
+        Inputs: session id and a positive limit. Outputs: up to ``limit`` records, oldest
+        first; empty for an unknown session.
+        Failure modes: the repository's ``storage_*`` taxonomy and :class:`ValueError`
+        for a non-positive limit.
+        """
+        return await self._repository.history(session_id, limit)
+
+    async def reset(self, session_id: str) -> None:
+        """Delegate :meth:`SessionRepositoryPort.reset` and drop its ``bool``.
+
+        Inputs: session id. Outputs: ``None`` (§4.2.7 shape); the repository archives,
+        it never deletes.
+        Failure modes: the repository's ``storage_*`` taxonomy.
+        """
+        await self._repository.reset(session_id)
+
+
+def _session_store_conformance(store: SessionStoreAdapter) -> SessionStore:
+    """Assert at type-check time that the adapter is the frozen §4.2.7 session store."""
+    return store
+
+
 class TelegramTransport(Protocol):
     """The slice of the Telegram transport the composition root drives (P3-1b).
 
@@ -262,8 +529,9 @@ class TelegramFactory(Protocol):
     """Build the Telegram transport from the ``telegram`` section plus injectables.
 
     The composition root is the only place that constructs a transport, so the
-    collaborator wiring (health probe, id generator, monotonic clock) is fixed here and
-    a test replaces the whole factory instead of patching internals.
+    collaborator wiring (health probe, id generator, monotonic clock, and the two
+    ``/chat`` ports) is fixed here and a test replaces the whole factory instead of
+    patching internals.
     """
 
     def __call__(
@@ -273,6 +541,10 @@ class TelegramFactory(Protocol):
         health: Callable[[], HealthSnapshot],
         ids: IdGenerator,
         clock: Callable[[], float],
+        chat: StudioChatClient | None = None,
+        sessions: SessionStore | None = None,
+        persona_slug: str = DEFAULT_PERSONA_SLUG,
+        chat_limits: ChatLimits | None = None,
     ) -> TelegramTransport:
         """Return an unstarted transport.
 
@@ -283,11 +555,19 @@ class TelegramFactory(Protocol):
                 no I/O).
             ids: the injected id generator (§4.8.2, Q-4.5).
             clock: monotonic seconds for dedupe and refusal throttling.
+            chat: the Studio chat port (§4.2.4) for ``/chat``, or ``None``. With
+                ``sessions`` it is what makes the command exist at all (P3-4a/P3-4b).
+            sessions: the session/message port (§4.2.7), the other half of ``/chat``.
+            persona_slug: the persona a plain ``/chat`` conversation is bound to
+                (``agents.default_persona``).
+            chat_limits: context/prompt bounds for one turn (``agents.context_*``).
 
         Returns:
             An unstarted transport. Building performs no I/O.
 
-        Failure modes: ``config_*`` when the token is missing — a value-free error.
+        Failure modes: ``config_*`` when the token is missing — a value-free error; and
+        :class:`ValueError` from the ``/chat`` wiring check (invalid persona slug or
+        reply size) before the bot can answer anyone.
         """
         ...
 
@@ -298,6 +578,10 @@ def build_telegram_transport(
     health: Callable[[], HealthSnapshot],
     ids: IdGenerator,
     clock: Callable[[], float],
+    chat: StudioChatClient | None = None,
+    sessions: SessionStore | None = None,
+    persona_slug: str = DEFAULT_PERSONA_SLUG,
+    chat_limits: ChatLimits | None = None,
 ) -> TelegramTransport:
     """Build the default Telegram transport: the real :class:`TelegramBot` (P3-1).
 
@@ -311,8 +595,14 @@ def build_telegram_transport(
             token is read later, inside the transport.
         health: the probe ``/status`` renders; ``Runtime.snapshot`` is the intended
             value (last observed verdicts, never a fresh network probe).
-        ids: the injected id generator, used for the ``corr_id`` of an error record.
+        ids: the injected id generator, used for the ``corr_id`` of an error record and
+            the ids of a stored chat turn.
         clock: monotonic seconds source for dedupe and the refusal throttle.
+        chat: the Studio chat port; ``/chat`` is registered only when this and
+            ``sessions`` are both present (P3-4a).
+        sessions: the session/message port; the other half of ``/chat``.
+        persona_slug: the persona a plain ``/chat`` conversation is bound to.
+        chat_limits: context/prompt bounds for one turn.
 
     Returns:
         A :class:`~unsloth_remote.telegram.TelegramBot` that has not started.
@@ -321,7 +611,16 @@ def build_telegram_transport(
     missing token is refused by :meth:`~unsloth_remote.telegram.TelegramBot.start`,
     which surfaces ``config_secret_missing`` without naming a value.
     """
-    return TelegramBot(settings, health=health, ids=ids, clock=clock)
+    return TelegramBot(
+        settings,
+        health=health,
+        ids=ids,
+        clock=clock,
+        chat=chat,
+        sessions=sessions,
+        persona_slug=persona_slug,
+        chat_limits=chat_limits,
+    )
 
 
 class RuntimePhase(StrEnum):
@@ -350,6 +649,8 @@ class LifecycleStep(StrEnum):
     ``config, logging, secrets, storage, reconcile, events, health, ready``, with
     ``telegram`` between ``health`` and ``ready`` **only** when the transport is
     enabled (a disabled transport records no step at all — §1.4 step 9 is skipped).
+    A shutdown trace is ``stop``, then ``studio_closed`` **only** when a Studio client
+    was built and closed (P3-4b), then ``drain, storage_closed, logs_flushed, stopped``.
     """
 
     CONFIG = "config"
@@ -363,6 +664,7 @@ class LifecycleStep(StrEnum):
     READY = "ready"
     ROLLBACK = "rollback"
     STOP = "stop"
+    STUDIO_CLOSED = "studio_closed"
     DRAIN = "drain"
     STORAGE_CLOSED = "storage_closed"
     LOGS_FLUSHED = "logs_flushed"
@@ -411,7 +713,8 @@ class Runtime:
 
     One instance per process, created by :mod:`unsloth_remote.main` and nowhere else.
     It owns the clock, the id generator, the database, the event journal/bus, the
-    health registry and (when enabled) the Telegram transport; it exposes them as
+    health registry and — when the transport is enabled — the Telegram transport, the
+    Studio chat client/adapter and the session-store adapter. It exposes them as
     read-only attributes for the modules that will be wired in later phases (MCP
     gateway, media, agents).
 
@@ -435,14 +738,20 @@ class Runtime:
             (P3-1b); defaults to :func:`build_telegram_transport`, i.e. the real
             :class:`~unsloth_remote.telegram.TelegramBot`. A test injects a fake so no
             token, socket or ``python-telegram-bot`` application is created.
+        studio_client_factory: builds the Studio HTTP client for the ``telegram`` step
+            (P3-4b); defaults to :func:`build_studio_client`, i.e. the real
+            ``StudioClient`` (no request at construction). A test injects a fake so no
+            ``httpx`` pool and no Studio route are needed.
+        studio_chat_factory: builds the chat adapter over that client (P3-4b); defaults
+            to :func:`build_studio_chat`, i.e. the real ``StudioChat``.
 
     Failure modes of the constructor:
         * :class:`~unsloth_remote.config.ConfigError` (``config_*``) when the snapshot is
           loaded and invalid, including a secret-file ACL failure, a malformed or
           linked secret file and a collision between two effective secrets. No handler
           is installed yet, so ``main`` prints only the fixed §4.4.2 sentence.
-        * Nothing else: no file, engine, thread, task, listener or transport is created
-          before :meth:`start`.
+        * Nothing else: no file, engine, thread, task, listener, transport or HTTP client
+          is created before :meth:`start`.
 
     The class is not thread-safe; it is driven by one asyncio task on one loop.
     """
@@ -462,8 +771,13 @@ class Runtime:
         "_phase",
         "_provider",
         "_reconcile_report",
+        "_sessions",
         "_settings",
         "_steps",
+        "_studio_chat",
+        "_studio_chat_factory",
+        "_studio_client",
+        "_studio_client_factory",
         "_telegram",
         "_telegram_factory",
     )
@@ -477,12 +791,21 @@ class Runtime:
         cwd: Path | None = None,
         env: Mapping[str, str] | None = None,
         telegram_factory: TelegramFactory | None = None,
+        studio_client_factory: StudioClientFactory | None = None,
+        studio_chat_factory: StudioChatFactory | None = None,
     ) -> None:
         """Build an unstarted runtime (see the class docstring)."""
         snapshot: Mapping[str, str] = dict(os.environ) if env is None else dict(env)
         self._env: Mapping[str, str] = snapshot
         self._telegram_factory: TelegramFactory = telegram_factory or build_telegram_transport
         self._telegram: TelegramTransport | None = None
+        self._studio_client_factory: StudioClientFactory = (
+            studio_client_factory or build_studio_client
+        )
+        self._studio_chat_factory: StudioChatFactory = studio_chat_factory or build_studio_chat
+        self._studio_client: StudioClientPort | None = None
+        self._studio_chat: StudioChatClient | None = None
+        self._sessions: SessionStore | None = None
         provider: SecretFileProvider | None
         if settings is None:
             provider = build_secret_provider(snapshot)
@@ -618,6 +941,45 @@ class Runtime:
         """``True`` between a completed :meth:`start` and the beginning of :meth:`stop`."""
         return self._phase is RuntimePhase.RUNNING
 
+    @property
+    def studio_client(self) -> StudioClientPort | None:
+        """The Studio HTTP client built for ``/chat``, or ``None``.
+
+        Returns:
+            ``None`` before the telegram step, when the transport is disabled, and
+            after shutdown (or a rollback) closed it. Otherwise the object the injected
+            :class:`StudioClientFactory` returned — the real ``StudioClient`` in
+            production.
+
+        Failure modes: none; it reads state only and cannot be used to make a request.
+        """
+        return self._studio_client
+
+    @property
+    def studio_chat(self) -> StudioChatClient | None:
+        """The §4.2.4 chat port handed to the bot, or ``None``.
+
+        Returns:
+            ``None`` whenever :attr:`studio_client` is ``None``; otherwise the adapter
+            built over it. Present only while the transport is running: it is what makes
+            ``/chat`` exist, and it is dropped together with the client on shutdown.
+
+        Failure modes: none.
+        """
+        return self._studio_chat
+
+    @property
+    def sessions(self) -> SessionStore | None:
+        """The §4.2.7 session store handed to the bot, or ``None``.
+
+        Returns:
+            ``None`` when no chat ports were wired; otherwise the
+            :class:`SessionStoreAdapter` over ``Database.sessions``.
+
+        Failure modes: none; the port exists only while the transport is running.
+        """
+        return self._sessions
+
     def telegram_health(self) -> TelegramHealth | None:
         """Return the frozen ``TelegramHealth`` carrier for the running transport.
 
@@ -658,8 +1020,12 @@ class Runtime:
             * Propagates the underlying :class:`~unsloth_remote.errors.UnslothRemoteError`
               (``config_*``, ``storage_*``, ``telegram_*``) or the wiring defect it hit.
               Everything already created is rolled back first — including a
-              half-started Telegram transport — so a failed start leaves no open
-              database, no bus task, no poller and no log handler.
+              half-started Telegram transport and an already-built Studio client — so a
+              failed start leaves no open database, no bus task, no poller, no connection
+              pool and no log handler. A missing ``studio.api_key`` while the transport
+              is enabled is the ``config_secret_missing`` case: the bot cannot answer
+              ``/chat`` without a credential, so it fails closed instead of starting
+              without that command.
             * :class:`~unsloth_remote.errors.UnslothRemoteError` (``internal``) when the
               runtime is not in ``created`` — a second start after stop, or a re-entrant
               start, is refused rather than half-applied.
@@ -1010,37 +1376,48 @@ class Runtime:
             telegram=self.telegram_state,
         )
 
-    # -- Telegram (P3-1b) --------------------------------------------------- #
+    # -- Telegram and chat ports (P3-1b, P3-4b) ---------------------------- #
 
     async def _start_telegram(self) -> bool:
-        """Build and start the long-polling transport when it is enabled (§1.4 step 9).
+        """Build the chat ports and start the long-polling transport (§1.4 step 9).
 
         Returns:
             ``True`` when a transport was started (the caller records the
             ``telegram`` step), ``False`` when the transport is disabled — the step is
-            skipped entirely, no component is registered and nothing is reported
-            ``down``.
+            skipped entirely, no chat port is built, no component is registered and
+            nothing is reported ``down``.
+
+        The chat ports are built before the transport and only when it is enabled: the
+        bot registers ``/chat`` only when it receives both, so building them for a
+        disabled transport would create a client nobody owns.
 
         Failure modes:
-            * Any exception from the factory or from ``TelegramTransport.start``. The
-              transport stays referenced so the caller's rollback runs its ``stop``
-              too — one extra, idempotent close that guarantees no listener and no task
-              survives a failed start even if an implementation did not clean up after
-              itself. The exception is re-raised unchanged and never formatted with a
-              value.
+            * Any exception from :meth:`_wire_chat_ports` (a missing ``studio.api_key``,
+              an invalid chat bound) or from the transport factory or
+              ``TelegramTransport.start``. The client and the transport stay referenced
+              so the caller's rollback closes them too — one extra, idempotent close that
+              guarantees no listener, no connection pool and no task survives a failed
+              start even if an implementation did not clean up after itself. The
+              exception is re-raised unchanged and never formatted with a value.
 
-        The token is never read, logged or formatted here: the transport owns it and the
-        logging pipeline masks its exact value (§4.8.5).
+        Neither token nor key is read, logged or formatted here: the transport owns the
+        bot token and the Studio client owns the API key, and the logging pipeline masks
+        both exact values (§4.8.5).
         """
         settings = self._settings.telegram
         if not settings.enabled:
             _LOG.info("app.telegram_skipped", reason="disabled", required=False)
             return False
+        self._wire_chat_ports()
         transport = self._telegram_factory(
             settings,
             health=self.snapshot,
             ids=self._ids,
             clock=self._clock.monotonic,
+            chat=self._studio_chat,
+            sessions=self._sessions,
+            persona_slug=self._settings.agents.default_persona,
+            chat_limits=self._chat_limits(),
         )
         self._telegram = transport
         await transport.start()
@@ -1048,8 +1425,86 @@ class Runtime:
         _LOG.info(
             "app.telegram_started",
             poller=self.telegram_state,
+            chat=self._studio_chat is not None,
             required=False,
         )
+        return True
+
+    def _wire_chat_ports(self) -> None:
+        """Build the Studio client, the chat adapter and the session-store adapter.
+
+        Called once per start, only when ``telegram.enabled`` is true. The order matters
+        for the rollback: the client is stored as soon as it exists, so a failing chat
+        factory still leaves a client the shutdown path can close.
+
+        Failure modes:
+            * ``config_secret_missing`` from the client factory when ``studio.api_key``
+              is unset — a value-free error; startup fails closed before any transport
+              exists.
+            * :class:`ValueError` from the chat factory (a wiring defect).
+            * ``internal`` when the storage step did not produce a database (it always
+              has by this point; the guard keeps the order honest).
+        """
+        if self._studio_client is not None:
+            return
+        client = self._studio_client_factory(self._settings.studio)
+        self._studio_client = client
+        self._studio_chat = self._studio_chat_factory(client, self._settings.studio)
+        self._sessions = SessionStoreAdapter(self._require_db().sessions)
+        _LOG.info("app.studio_wired", chat=True, session_store=True)
+
+    def _chat_limits(self) -> ChatLimits:
+        """Build the one ``/chat`` bound set from the ``agents`` section.
+
+        ``prompt_chars`` uses ``agents.context_max_chars``: the prompt is one turn and the
+        assembly budget is the same number, so a single message can be as long as the
+        context it dominates but never longer. No separate ``agents.*`` key exists for it,
+        and inventing one would be a §4.5.3 change.
+
+        Returns:
+            The validated :class:`~unsloth_remote.telegram.ChatLimits`.
+
+        Failure modes: :class:`ValueError` for a bound below 1 or a prompt budget above
+        the context budget — a wiring error raised before the bot can answer anyone.
+        """
+        context_chars = int(self._settings.agents.context_max_chars)
+        return ChatLimits(
+            history_messages=int(self._settings.agents.context_max_messages),
+            history_chars=context_chars,
+            prompt_chars=context_chars,
+        )
+
+    async def _close_studio(self) -> bool:
+        """Close the Studio client and drop the chat ports; log, never raise.
+
+        Order inside shutdown and rollback is deliberate: the transport is already
+        stopped, so no ``/chat`` handler can be mid-request when the connection pool
+        closes, and the bus and the database are still open for whatever the close
+        itself needs to record.
+
+        Returns:
+            ``True`` when a client existed and its ``aclose`` completed (the caller
+            records the ``studio_closed`` step), ``False`` when there was nothing to
+            close or the close failed.
+
+        Failure modes: none surfaced — a failing close is logged at ERROR and the
+        remaining shutdown steps still run. Propagates :class:`asyncio.CancelledError`
+        after putting the client back, so a cancelled shutdown stays retryable.
+        """
+        client, self._studio_client = self._studio_client, None
+        self._studio_chat = None
+        self._sessions = None
+        if client is None:
+            return False
+        try:
+            await client.aclose()
+        except asyncio.CancelledError:
+            self._studio_client = client
+            raise
+        except Exception:  # noqa: BLE001 - a stuck pool cannot block the database close
+            _LOG.error("app.studio_close_failed", step="studio_closed")
+            return False
+        _LOG.info("app.studio_stopped")
         return True
 
     async def _close_telegram(self) -> None:
@@ -1198,19 +1653,22 @@ class Runtime:
         """Stop in the reverse §1.3 order. Idempotent and never raises.
 
         Order: mark not ready (readiness false immediately) → stop the Telegram
-        transport (no new handler can enqueue work) → drain and stop the bus (which also
+        transport (no new handler can enqueue work) → close the Studio client (no
+        ``/chat`` request can outlive the transport) → drain and stop the bus (which also
         stops the journal) → close the database with a WAL checkpoint → flush and close
         the log handlers.
 
-        Inputs: none. Outputs: ``None``; :attr:`phase` is ``stopped``, :attr:`telegram`
-        is ``None`` and no task outlives the call.
+        Inputs: none. Outputs: ``None``; :attr:`phase` is ``stopped``, :attr:`telegram`,
+        :attr:`studio_client`, :attr:`studio_chat` and :attr:`sessions` are ``None`` and
+        no task outlives the call.
 
         Failure modes:
-            None surfaced: a failing transport stop, drain, checkpoint or handler close
-            is logged at ERROR and the remaining steps still run, because a shutdown
-            must not be able to lose the database close. Propagates
+            None surfaced: a failing transport stop, client close, drain, checkpoint or
+            handler close is logged at ERROR and the remaining steps still run, because a
+            shutdown must not be able to lose the database close. Propagates
             :class:`asyncio.CancelledError` (a cancelled shutdown is retried by the
-            caller; the transport is put back so its own stop can run again).
+            caller; the transport and the client are put back so their own close can run
+            again).
         """
         async with self._lock:
             if self._phase is RuntimePhase.CREATED:
@@ -1225,6 +1683,8 @@ class Runtime:
             _LOG.info("app.stopping", steps=len(self._steps))
 
             await self._close_telegram()
+            if await self._close_studio():
+                self._record(LifecycleStep.STUDIO_CLOSED)
             await self._close_bus()
             self._record(LifecycleStep.DRAIN)
             await self._close_storage()
@@ -1298,7 +1758,7 @@ class Runtime:
             return
 
     async def _rollback(self, error: BaseException) -> None:
-        """Undo a partial start: Telegram, bus, database, then the log handlers.
+        """Undo a partial start: Telegram, Studio client, bus, database, logs.
 
         Args:
             error: the exception that aborted startup. It is logged (redacted) before
@@ -1309,11 +1769,14 @@ class Runtime:
         a final ``rollback`` step is appended. Every closer swallows its own error so
         the original exception is the one the caller sees. The transport goes first: a
         failed start must never leave a listener that could still deliver an update into
-        a bus or a database that is closing.
+        a bus or a database that is closing. The Studio client is closed next — it may
+        exist without a transport when the chat factory or the transport factory fails,
+        and an open connection pool must not outlive the failed start.
 
         Failure modes: none surfaced; propagates :class:`asyncio.CancelledError`.
         """
         await self._close_telegram()
+        await self._close_studio()
         await self._close_bus()
         await self._close_storage()
         _LOG.error(

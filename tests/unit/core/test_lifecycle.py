@@ -1,4 +1,4 @@
-"""Composition-root and lifecycle tests (tasks P2-5 and P3-1b, ``ARCHITECTURE.md`` §1.4).
+"""Composition-root and lifecycle tests (P2-5, P3-1b, P3-4b, ``ARCHITECTURE.md`` §1.4).
 
 Everything runs offline against a temporary data directory: no network, no
 Telegram, no Studio and no real Clock — the runtime receives a
@@ -9,7 +9,11 @@ Telegram, no Studio and no real Clock — the runtime receives a
 The Telegram transport is replaced through the injected ``telegram_factory`` (the seam
 P3-1b adds): no bot token is validated, no Bot API call is made and no
 ``python-telegram-bot`` application is created except in the one test that drives the
-real :class:`~unsloth_remote.telegram.TelegramBot` over a fake application.
+real :class:`~unsloth_remote.telegram.TelegramBot` over a fake application. Since P3-4b
+the same holds for the Studio chat ports: ``studio_client_factory`` and
+``studio_chat_factory`` return fakes, so no ``httpx`` pool, no Studio route and no API
+key are needed for the wiring tests; one test drives the real ``StudioClient`` to prove
+construction performs no request.
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ import ast
 import asyncio
 import json
 import os
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +38,7 @@ from unsloth_remote.config import (
     CONFIG_SECRET_COLLISION,
     CONFIG_SECRET_FILE_PERMISSIONS,
     CONFIG_SECRET_MISSING,
+    SECRET_STUDIO_API_KEY,
     AppSettings,
     ConfigError,
     DatabaseSettings,
@@ -40,6 +46,7 @@ from unsloth_remote.config import (
     LoggingSettings,
     SecuritySettings,
     Settings,
+    StudioSettings,
     TelegramSettings,
 )
 from unsloth_remote.errors import UnslothRemoteError
@@ -53,15 +60,26 @@ from unsloth_remote.lifecycle import (
     LifecycleStep,
     Runtime,
     RuntimePhase,
+    SessionStoreAdapter,
     build_secret_provider,
     build_telegram_transport,
 )
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.health import ComponentStatus, HealthSnapshot
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
-from unsloth_remote.ports import TelegramHealth
+from unsloth_remote.ports import (
+    ChatRequest,
+    ChatResult,
+    LoadedModel,
+    MessageRecord,
+    SessionKey,
+    SessionRecord,
+    TelegramHealth,
+)
 from unsloth_remote.storage import Database, ReconcileOptions, faults
-from unsloth_remote.telegram import BotState, TelegramBot
+from unsloth_remote.studio import StudioClient
+from unsloth_remote.studio.chat import StudioChat
+from unsloth_remote.telegram import BotState, ChatLimits, TelegramBot
 
 #: Fixed instant every lifecycle test starts from (2026-12-12 12:00:00 UTC).
 START = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
@@ -120,6 +138,7 @@ def build_settings(
     telegram_enabled: bool = False,
     telegram_token: str | None = TELEGRAM_TOKEN,
     telegram_owner: bool = True,
+    studio_api_key: str | None = STUDIO_KEY,
 ) -> Settings:
     """Build one valid, immutable settings snapshot rooted at ``tmp_path``.
 
@@ -131,6 +150,11 @@ def build_settings(
     ``telegram`` is disabled by default (the P2-5 contract). A test that exercises
     P3-1b passes ``telegram_enabled=True`` and gets a synthetic token plus the owner
     identity; ``telegram_owner=False`` builds settings the transport must refuse.
+
+    ``studio`` carries a synthetic API key by default because P3-4b builds the real
+    ``StudioClient`` whenever the transport is enabled (it refuses to exist without a
+    credential). ``studio_api_key=None`` is the "no Studio credential" case a test
+    asserts fails closed.
     """
     data_dir = tmp_path / "data"
     return Settings(
@@ -155,6 +179,9 @@ def build_settings(
             file=log_file or (tmp_path / "logs" / "app.jsonl"),
         ),
         security=SecuritySettings(secret_file=tmp_path / "secrets" / "secrets.env"),
+        studio=StudioSettings(
+            api_key=None if studio_api_key is None else SecretStr(studio_api_key)
+        ),
         telegram=TelegramSettings(
             enabled=telegram_enabled,
             bot_token=SecretStr(telegram_token) if telegram_token is not None else None,
@@ -292,7 +319,8 @@ class FakeTransport:
         fail_start: exception raised by :meth:`start` (a failed-start rollback test).
         fail_stop: exception raised by :meth:`stop` (a shutdown-resilience test).
         runtime: the runtime whose state is sampled inside :meth:`stop`, so a test can
-            prove the transport is stopped **before** the bus and the database close.
+            prove the transport is stopped **before** the Studio client, the bus and the
+            database close.
 
     Inputs: ``start``/``stop`` calls. Outputs: ``started``/``stopped`` counters,
     ``poller`` and the ``observed_at_stop`` sample.
@@ -330,6 +358,12 @@ class FakeTransport:
                 "bus": self.runtime.bus,
                 "db": self.runtime.db,
                 "telegram": self.runtime.telegram,
+                # P3-4b: the Studio client must still be open here, because the
+                # transport is stopped before it is closed.
+                "studio_client": self.runtime.studio_client,
+                "studio_client_closed": getattr(self.runtime.studio_client, "closed", None),
+                "studio_chat": self.runtime.studio_chat,
+                "sessions": self.runtime.sessions,
             }
         self.poller = POLL_STOPPED
         if self.fail_stop is not None:
@@ -344,8 +378,9 @@ class RecordingFactory:
             inspected afterwards).
         fail: exception raised instead of returning (a construction-failure test).
 
-    Inputs: the factory call. Outputs: ``calls``, ``settings``, ``health``, ``ids`` and
-    ``clock``. Failure modes: only the injected failure.
+    Inputs: the factory call. Outputs: ``calls``, ``settings``, ``health``, ``ids``,
+    ``clock`` and (P3-4b) ``chat``, ``sessions``, ``persona_slug``, ``chat_limits``.
+    Failure modes: only the injected failure.
     """
 
     def __init__(
@@ -359,6 +394,10 @@ class RecordingFactory:
         self.health: Any = None
         self.ids: Any = None
         self.clock: Any = None
+        self.chat: Any = None
+        self.sessions: Any = None
+        self.persona_slug: str | None = None
+        self.chat_limits: ChatLimits | None = None
 
     def __call__(
         self,
@@ -367,6 +406,10 @@ class RecordingFactory:
         health: Any,
         ids: Any,
         clock: Any,
+        chat: Any = None,
+        sessions: Any = None,
+        persona_slug: str = "assistant",
+        chat_limits: ChatLimits | None = None,
     ) -> Any:
         """Record the wiring and return the transport (or raise the injected error)."""
         self.calls += 1
@@ -374,6 +417,10 @@ class RecordingFactory:
         self.health = health
         self.ids = ids
         self.clock = clock
+        self.chat = chat
+        self.sessions = sessions
+        self.persona_slug = persona_slug
+        self.chat_limits = chat_limits
         if self.fail is not None:
             raise self.fail
         return self.transport
@@ -473,6 +520,10 @@ def real_bot_factory(
         health: Any,
         ids: Any,
         clock: Any,
+        chat: Any = None,
+        sessions: Any = None,
+        persona_slug: str = "assistant",
+        chat_limits: ChatLimits | None = None,
     ) -> TelegramBot:
         def _application_factory(_settings: TelegramSettings) -> FakeApplication:
             return FakeApplication(fail_initialize=fail_initialize)
@@ -483,6 +534,10 @@ def real_bot_factory(
             application_factory=_application_factory,
             ids=ids,
             clock=clock,
+            chat=chat,
+            sessions=sessions,
+            persona_slug=persona_slug,
+            chat_limits=chat_limits,
         )
         captured.append(bot)
         return bot
@@ -496,6 +551,273 @@ def log_records(tmp_path: Path) -> list[dict[str, Any]]:
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+# --------------------------------------------------------------------------- #
+# Studio chat fakes (P3-4b): no httpx pool, no Studio route, no API key
+# --------------------------------------------------------------------------- #
+
+
+class FakeStudioClient:
+    """A ``StudioClientPort`` stand-in that records the close instead of opening a pool.
+
+    Args:
+        fail_aclose: exception raised by :meth:`aclose` (a shutdown-resilience test).
+        runtime: the runtime whose state is sampled inside :meth:`aclose`, so a test can
+            prove the client is closed **after** the transport stopped and **before**
+            the bus and the database close.
+
+    Inputs: ``aclose`` calls. Outputs: ``closed``, ``close_calls`` and the
+    ``observed_at_close`` sample. Failure modes: only the injected failure.
+    """
+
+    def __init__(
+        self,
+        *,
+        fail_aclose: BaseException | None = None,
+        runtime: Runtime | None = None,
+    ) -> None:
+        """Create the fake client. Failure modes: none."""
+        self.closed = False
+        self.close_calls = 0
+        self.fail_aclose = fail_aclose
+        self.runtime = runtime
+        self.observed_at_close: dict[str, Any] | None = None
+
+    async def aclose(self) -> None:
+        """Record one close, sampling the runtime's state, or raise the injected failure."""
+        self.close_calls += 1
+        if self.runtime is not None:
+            self.observed_at_close = {
+                "telegram": self.runtime.telegram,
+                "bus": self.runtime.bus,
+                "db": self.runtime.db,
+                "studio_client": self.runtime.studio_client,
+                "studio_chat": self.runtime.studio_chat,
+                "sessions": self.runtime.sessions,
+            }
+        self.closed = True
+        if self.fail_aclose is not None:
+            raise self.fail_aclose
+
+
+class FakeChat:
+    """A ``StudioChatClient`` stand-in: answers one canned completion (P3-4b).
+
+    Inputs: ``complete``/``stream``/``cancel``/``loaded_models`` calls.
+    Outputs: ``requests`` and ``origins`` recorded by :meth:`complete`; a canned
+    :class:`~unsloth_remote.ports.ChatResult`.
+    Failure modes: :meth:`stream` raises, because streaming is P3-5 and must not be
+    silently faked here.
+    """
+
+    def __init__(self) -> None:
+        """Create the fake chat. Failure modes: none."""
+        self.requests: list[ChatRequest] = []
+        self.origins: list[Any] = []
+
+    async def complete(self, req: ChatRequest, *, origin: Any) -> ChatResult:
+        """Record the request and return a canned answer."""
+        self.requests.append(req)
+        self.origins.append(origin)
+        return ChatResult(
+            content="canned answer",
+            finish_reason="stop",
+            usage=None,
+            model_id=req.model_id,
+            monitor_id=None,
+            created_id=None,
+        )
+
+    def stream(self, req: ChatRequest, *, origin: Any) -> Any:
+        """Refuse: streaming is P3-5, so this wiring must not pretend to support it."""
+        raise AssertionError("streaming is P3-5, not P3-4b")
+
+    async def cancel(self, thread_id: str) -> None:
+        """Accept a cancel request for a thread; nothing is in flight here."""
+        return None
+
+    async def loaded_models(self) -> tuple[LoadedModel, ...]:
+        """Report no resident model (the fake never touches Studio)."""
+        return ()
+
+
+class RecordingStudioClientFactory:
+    """A ``StudioClientFactory`` that records its argument and returns one fake client.
+
+    Args:
+        client: the instance to hand back; a fresh :class:`FakeStudioClient` when
+            omitted.
+        fail: exception raised instead of returning (a construction-failure test).
+
+    Inputs: the factory call. Outputs: ``calls``, ``settings`` and ``client``.
+    Failure modes: only the injected failure.
+    """
+
+    def __init__(
+        self, client: FakeStudioClient | None = None, *, fail: BaseException | None = None
+    ) -> None:
+        """Create the factory. Failure modes: none."""
+        self.client = client if client is not None else FakeStudioClient()
+        self.fail = fail
+        self.calls = 0
+        self.settings: StudioSettings | None = None
+
+    def __call__(self, settings: StudioSettings) -> FakeStudioClient:
+        """Record the settings and return the client (or raise the injected error)."""
+        self.calls += 1
+        self.settings = settings
+        if self.fail is not None:
+            raise self.fail
+        return self.client
+
+
+class RecordingStudioChatFactory:
+    """A ``StudioChatFactory`` that records its arguments and returns one fake chat.
+
+    Args:
+        chat: the instance to hand back; a fresh :class:`FakeChat` when omitted.
+        fail: exception raised instead of returning (a construction-failure test).
+
+    Inputs: the factory call. Outputs: ``calls``, ``client``, ``settings`` and ``chat``.
+    Failure modes: only the injected failure.
+    """
+
+    def __init__(self, chat: FakeChat | None = None, *, fail: BaseException | None = None) -> None:
+        """Create the factory. Failure modes: none."""
+        self.chat = chat if chat is not None else FakeChat()
+        self.fail = fail
+        self.calls = 0
+        self.client: Any = None
+        self.settings: StudioSettings | None = None
+
+    def __call__(self, client: Any, settings: StudioSettings) -> FakeChat:
+        """Record the client and settings, then return the chat (or raise)."""
+        self.calls += 1
+        self.client = client
+        self.settings = settings
+        if self.fail is not None:
+            raise self.fail
+        return self.chat
+
+
+class FakeSessionRepository:
+    """A ``SessionRepositoryPort`` stand-in: records every delegated call.
+
+    The two ``bool``-returning methods answer ``False`` on purpose: that is the
+    repository's real shape, so a test can prove :class:`SessionStoreAdapter` drops the
+    value instead of forwarding it to a caller that expects ``None``.
+    """
+
+    def __init__(self) -> None:
+        """Create the fake repository with one session and one message row."""
+        self.calls: list[str] = []
+        self.record = SessionRecord(
+            session_id="ses_test",
+            chat_id=TELEGRAM_OWNER_CHAT_ID,
+            thread_id=0,
+            persona_id=None,
+            studio_thread_id=None,
+            state="active",
+            message_count=0,
+            created_at=START,
+            last_used_at=START,
+        )
+        self.message = MessageRecord(
+            message_id="msg_test",
+            session_id="ses_test",
+            role="user",
+            content="hello",
+            content_chars=5,
+            artifact_ids=(),
+            model_id=None,
+            studio_monitor_id=None,
+            tokens_in=None,
+            tokens_out=None,
+            telegram_message_id=None,
+            created_at=START,
+        )
+
+    async def get_or_create(self, key: SessionKey) -> SessionRecord:
+        """Record the call and return the canned session."""
+        self.calls.append("get_or_create")
+        return self.record
+
+    async def bind_persona(self, session_id: str, persona_slug: str) -> bool:
+        """Record the call and answer ``False`` (the repository's ``bool`` shape)."""
+        self.calls.append("bind_persona")
+        return False
+
+    async def append_message(self, msg: MessageRecord) -> None:
+        """Record the call."""
+        self.calls.append("append_message")
+
+    async def history(self, session_id: str, limit: int) -> tuple[MessageRecord, ...]:
+        """Record the call and return the canned message."""
+        self.calls.append("history")
+        return (self.message,)
+
+    async def reset(self, session_id: str) -> bool:
+        """Record the call and answer ``False`` (the repository's ``bool`` shape)."""
+        self.calls.append("reset")
+        return False
+
+
+@dataclass
+class ChatWiring:
+    """The collaborators a P3-4b wiring test needs to inspect afterwards."""
+
+    runtime: Runtime
+    client_factory: RecordingStudioClientFactory
+    chat_factory: RecordingStudioChatFactory
+    telegram_factory: RecordingFactory
+    transport: FakeTransport
+
+
+def make_chat_runtime(
+    tmp_path: Path,
+    *,
+    settings: Settings | None = None,
+    client_factory: RecordingStudioClientFactory | None = None,
+    chat_factory: RecordingStudioChatFactory | None = None,
+    transport: FakeTransport | None = None,
+) -> ChatWiring:
+    """Build an enabled-Telegram runtime whose Studio and Telegram factories are fakes.
+
+    Returns:
+        The :class:`ChatWiring` bundle. The fake client and transport sample the runtime
+        inside their own ``aclose``/``stop``, so the shutdown order is proven without
+        patching.
+
+    Failure modes: none — nothing here opens a socket, reads a credential or makes a
+    request; the factories are the only seams.
+    """
+    snapshot = settings if settings is not None else build_settings(tmp_path, telegram_enabled=True)
+    fake_client = client_factory.client if client_factory is not None else FakeStudioClient()
+    if client_factory is None:
+        client_factory = RecordingStudioClientFactory(fake_client)
+    if chat_factory is None:
+        chat_factory = RecordingStudioChatFactory()
+    fake_transport = transport if transport is not None else FakeTransport()
+    telegram_factory = RecordingFactory(fake_transport)
+    runtime = Runtime(
+        snapshot,
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=telegram_factory,
+        studio_client_factory=client_factory,
+        studio_chat_factory=chat_factory,
+    )
+    fake_client.runtime = runtime
+    fake_transport.runtime = runtime
+    return ChatWiring(
+        runtime=runtime,
+        client_factory=client_factory,
+        chat_factory=chat_factory,
+        telegram_factory=telegram_factory,
+        transport=fake_transport,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -868,7 +1190,7 @@ async def test_telegram_is_started_between_health_and_ready(tmp_path: Path) -> N
 
 
 async def test_telegram_factory_receives_the_injected_collaborators(tmp_path: Path) -> None:
-    """The composition root wires settings, health probe, ids and the monotonic clock."""
+    """The composition root wires settings, health, ids, clock and the chat ports."""
     runtime, _transport, factory = make_telegram_runtime(tmp_path)
     await runtime.start()
     try:
@@ -877,6 +1199,19 @@ async def test_telegram_factory_receives_the_injected_collaborators(tmp_path: Pa
         assert factory.clock() == runtime.clock.monotonic()
         assert isinstance(factory.health(), HealthSnapshot)
         assert factory.health().ready is True
+        # P3-4b: `/chat` exists only when both ports arrive, so the default factory
+        # must receive them from the composition root.
+        assert factory.chat is not None
+        assert factory.chat is runtime.studio_chat
+        assert factory.sessions is not None
+        assert factory.sessions is runtime.sessions
+        assert isinstance(factory.sessions, SessionStoreAdapter)
+        assert factory.persona_slug == runtime.settings.agents.default_persona
+        assert factory.chat_limits == ChatLimits(
+            history_messages=runtime.settings.agents.context_max_messages,
+            history_chars=runtime.settings.agents.context_max_chars,
+            prompt_chars=runtime.settings.agents.context_max_chars,
+        )
     finally:
         await runtime.stop()
 
@@ -1118,6 +1453,8 @@ async def test_a_real_telegram_bot_runs_and_stops_without_a_bot_api_call(tmp_pat
         assert bot.state is BotState.RUNNING
         assert bot.application is not None
         assert runtime.telegram_state == POLL_RUNNING
+        # P3-4b end to end: the runtime's two ports make the real bot expose `/chat`.
+        assert [spec.name for spec in bot.commands.available].count("chat") == 1
         snapshot = await runtime.health()
         component = snapshot.component(TELEGRAM_COMPONENT)
         assert component is not None
@@ -1172,6 +1509,318 @@ def test_build_telegram_transport_builds_the_real_bot(tmp_path: Path) -> None:
     assert isinstance(transport, TelegramBot)
     assert transport.application is None
     assert transport.poller == POLL_STOPPED
+
+
+# --------------------------------------------------------------------------- #
+# Studio chat ports wired into `/chat` (P3-4b)
+# --------------------------------------------------------------------------- #
+
+
+async def test_chat_ports_are_wired_and_passed_to_the_bot(tmp_path: Path) -> None:
+    """The composition root builds the client/chat and hands both ports to the bot.
+
+    This is the P3-4b acceptance test: with ``chat`` **and** ``sessions`` supplied, the
+    bot registers ``/chat``; without them the command does not exist (P3-4a). The
+    wiring is asserted through the recording factory, i.e. exactly what the real
+    ``TelegramBot`` receives.
+    """
+    wiring = make_chat_runtime(tmp_path)
+    runtime = wiring.runtime
+    fake_client = wiring.client_factory.client
+    fake_chat = wiring.chat_factory.chat
+
+    await runtime.start()
+    try:
+        assert runtime.phase is RuntimePhase.RUNNING
+        assert runtime.steps == STARTUP_ORDER_WITH_TELEGRAM
+        assert wiring.client_factory.calls == 1
+        assert wiring.client_factory.settings is runtime.settings.studio
+        assert wiring.chat_factory.calls == 1
+        assert wiring.chat_factory.client is fake_client
+        assert wiring.chat_factory.settings is runtime.settings.studio
+
+        assert runtime.studio_client is fake_client
+        assert runtime.studio_chat is fake_chat
+        assert isinstance(runtime.sessions, SessionStoreAdapter)
+        assert wiring.telegram_factory.chat is fake_chat
+        assert wiring.telegram_factory.sessions is runtime.sessions
+        assert wiring.telegram_factory.persona_slug == runtime.settings.agents.default_persona
+        assert wiring.telegram_factory.chat_limits == ChatLimits(
+            history_messages=runtime.settings.agents.context_max_messages,
+            history_chars=runtime.settings.agents.context_max_chars,
+            prompt_chars=runtime.settings.agents.context_max_chars,
+        )
+    finally:
+        await runtime.stop()
+
+    # After shutdown the ports are dropped together with the client.
+    assert runtime.studio_client is None
+    assert runtime.studio_chat is None
+    assert runtime.sessions is None
+
+
+async def test_chat_ports_are_not_wired_when_telegram_is_disabled(tmp_path: Path) -> None:
+    """A disabled transport builds neither the Studio client nor the session adapter."""
+    client_factory = RecordingStudioClientFactory()
+    chat_factory = RecordingStudioChatFactory()
+    runtime = Runtime(
+        build_settings(tmp_path, telegram_enabled=False, studio_api_key=None),
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=RecordingFactory(FakeTransport()),
+        studio_client_factory=client_factory,
+        studio_chat_factory=chat_factory,
+    )
+    await runtime.start()
+    try:
+        assert runtime.steps == STARTUP_ORDER
+        assert client_factory.calls == 0
+        assert chat_factory.calls == 0
+        assert runtime.studio_client is None
+        assert runtime.studio_chat is None
+        assert runtime.sessions is None
+    finally:
+        await runtime.stop()
+
+
+async def test_the_real_studio_client_is_built_without_a_request_and_closed_on_stop(
+    tmp_path: Path,
+) -> None:
+    """The default factories build the real client and chat; no Studio request is sent.
+
+    Construction opens an ``httpx`` pool and nothing else, which is why a Studio that is
+    down is a ``/chat`` error (``studio_unavailable``) and not a startup failure (P3-4b
+    requirement 2). Only the Telegram factory is faked here, so the production Studio
+    seam is the code under test.
+    """
+    runtime = Runtime(
+        build_settings(tmp_path, telegram_enabled=True),
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=RecordingFactory(FakeTransport()),
+    )
+    await runtime.start()
+    client = runtime.studio_client
+    chat = runtime.studio_chat
+    try:
+        assert runtime.is_running is True
+        assert isinstance(client, StudioClient)
+        assert client.closed is False  # built, never used: no request was sent
+        assert isinstance(chat, StudioChat)
+        assert isinstance(runtime.sessions, SessionStoreAdapter)
+    finally:
+        await runtime.stop()
+
+    assert client.closed is True
+    assert runtime.studio_client is None
+    assert runtime.studio_chat is None
+
+
+async def test_shutdown_stops_telegram_then_closes_studio_then_the_bus(tmp_path: Path) -> None:
+    """Order: stop the poller → close the Studio client → drain the bus → close the DB."""
+    wiring = make_chat_runtime(tmp_path)
+    runtime = wiring.runtime
+    client = wiring.client_factory.client
+    await runtime.start()
+    await runtime.stop()
+
+    assert wiring.transport.stopped == 1
+    assert client.close_calls == 1
+    assert client.closed is True
+
+    # At transport stop time the Studio client was still open: the poller goes first.
+    assert wiring.transport.observed_at_stop is not None
+    assert wiring.transport.observed_at_stop["studio_client"] is client
+    assert wiring.transport.observed_at_stop["studio_client_closed"] is False
+    assert wiring.transport.observed_at_stop["studio_chat"] is wiring.chat_factory.chat
+    assert wiring.transport.observed_at_stop["sessions"] is not None
+
+    # At client close time the transport was gone and the bus/database were still open.
+    assert client.observed_at_close is not None
+    assert client.observed_at_close["telegram"] is None
+    assert client.observed_at_close["bus"] is not None
+    assert client.observed_at_close["db"] is not None
+    # The runtime drops the references before awaiting the close, so a re-entrant stop
+    # cannot reach them a second time.
+    assert client.observed_at_close["studio_client"] is None
+    assert client.observed_at_close["studio_chat"] is None
+    assert client.observed_at_close["sessions"] is None
+
+    assert runtime.steps == STARTUP_ORDER_WITH_TELEGRAM + (
+        LifecycleStep.STOP,
+        LifecycleStep.STUDIO_CLOSED,
+        LifecycleStep.DRAIN,
+        LifecycleStep.STORAGE_CLOSED,
+        LifecycleStep.LOGS_FLUSHED,
+        LifecycleStep.STOPPED,
+    )
+    assert runtime.db is None
+    assert runtime.bus is None
+    assert runtime.phase is RuntimePhase.STOPPED
+
+
+async def test_a_failing_studio_close_does_not_block_shutdown(tmp_path: Path) -> None:
+    """A stuck pool is logged and the bus/database still close."""
+    client = FakeStudioClient(fail_aclose=RuntimeError("forced close failure"))
+    wiring = make_chat_runtime(tmp_path, client_factory=RecordingStudioClientFactory(client))
+    runtime = wiring.runtime
+    await runtime.start()
+    await runtime.stop()
+
+    assert client.close_calls == 1
+    assert runtime.studio_client is None
+    assert runtime.db is None
+    assert runtime.bus is None
+    assert runtime.phase is RuntimePhase.STOPPED
+    assert LifecycleStep.STUDIO_CLOSED not in runtime.steps
+    assert [record.get("event") for record in log_records(tmp_path)].count(
+        "app.studio_close_failed"
+    ) == 1
+
+
+async def test_a_studio_client_construction_failure_rolls_back_before_the_bot_exists(
+    tmp_path: Path,
+) -> None:
+    """A missing Studio credential fails the start closed, with no half-built bot."""
+    failure = ConfigError(
+        CONFIG_SECRET_MISSING,
+        field=SECRET_STUDIO_API_KEY,
+        message="required secret is not set; provide it before building the client",
+    )
+    wiring = make_chat_runtime(
+        tmp_path,
+        settings=build_settings(tmp_path, telegram_enabled=True, studio_api_key=None),
+        client_factory=RecordingStudioClientFactory(fail=failure),
+    )
+    runtime = wiring.runtime
+
+    with pytest.raises(ConfigError) as info:
+        await runtime.start()
+
+    assert info.value.code == CONFIG_SECRET_MISSING
+    assert info.value.field == SECRET_STUDIO_API_KEY
+    assert STUDIO_KEY not in str(info.value)
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.steps == (
+        LifecycleStep.CONFIG,
+        LifecycleStep.LOGGING,
+        LifecycleStep.SECRETS,
+        LifecycleStep.STORAGE,
+        LifecycleStep.RECONCILE,
+        LifecycleStep.EVENTS,
+        LifecycleStep.HEALTH,
+        LifecycleStep.ROLLBACK,
+    )
+    assert LifecycleStep.TELEGRAM not in runtime.steps
+    assert LifecycleStep.READY not in runtime.steps
+    assert wiring.telegram_factory.calls == 0  # the bot was never built
+    assert wiring.transport.started == 0
+    assert runtime.studio_client is None
+    assert runtime.db is None
+    assert runtime.bus is None
+    assert runtime.log_setup is None
+    await asyncio.sleep(0)
+    assert "events-journal" not in {task.get_name() for task in asyncio.all_tasks()}
+
+
+async def test_a_chat_factory_failure_closes_the_client_and_rolls_back(tmp_path: Path) -> None:
+    """A client that exists without a chat adapter is still closed by the rollback."""
+    wiring = make_chat_runtime(
+        tmp_path,
+        chat_factory=RecordingStudioChatFactory(fail=RuntimeError("forced chat failure")),
+    )
+    runtime = wiring.runtime
+    client = wiring.client_factory.client
+
+    with pytest.raises(RuntimeError, match="forced chat failure"):
+        await runtime.start()
+
+    assert client.close_calls == 1
+    assert client.closed is True
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.steps[-1] is LifecycleStep.ROLLBACK
+    assert LifecycleStep.TELEGRAM not in runtime.steps
+    assert wiring.telegram_factory.calls == 0
+    assert runtime.studio_client is None
+    assert runtime.db is None
+    assert runtime.bus is None
+
+
+async def test_a_disabled_bot_without_a_studio_key_still_starts(tmp_path: Path) -> None:
+    """Without Telegram there is no ``/chat``, so no Studio credential is required."""
+    runtime = make_runtime(
+        tmp_path,
+        settings=build_settings(tmp_path, telegram_enabled=False, studio_api_key=None),
+    )
+    await runtime.start()
+    try:
+        assert runtime.steps == STARTUP_ORDER
+        assert runtime.studio_client is None
+    finally:
+        await runtime.stop()
+
+
+async def test_an_enabled_bot_refuses_a_missing_studio_key(tmp_path: Path) -> None:
+    """The default client factory refuses no credential, value-free, before the bot."""
+    runtime = Runtime(
+        build_settings(tmp_path, telegram_enabled=True, studio_api_key=None),
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=RecordingFactory(FakeTransport()),
+    )
+    with pytest.raises(ConfigError) as info:
+        await runtime.start()
+
+    assert info.value.code == CONFIG_SECRET_MISSING
+    assert info.value.field == SECRET_STUDIO_API_KEY
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.studio_client is None
+    assert runtime.db is None
+    assert runtime.bus is None
+
+
+async def test_session_store_adapter_conforms_to_the_frozen_protocol() -> None:
+    """The adapter delegates every operation and returns ``None`` for the two booleans."""
+    repository = FakeSessionRepository()
+    store = SessionStoreAdapter(repository)
+    key = SessionKey(chat_id=TELEGRAM_OWNER_CHAT_ID, thread_id=0, persona_slug="assistant")
+
+    # §4.2.7 says ``None``; the repository answers ``bool``, and the adapter drops it.
+    assert await store.bind_persona("ses_test", "assistant") is None
+    assert await store.reset("ses_test") is None
+    assert await store.get_or_create(key) is repository.record
+    assert await store.append_message(repository.message) is None
+    assert await store.history("ses_test", 5) == (repository.message,)
+    assert repository.calls == [
+        "bind_persona",
+        "reset",
+        "get_or_create",
+        "append_message",
+        "history",
+    ]
+
+
+async def test_no_studio_key_or_path_reaches_the_json_log(tmp_path: Path) -> None:
+    """The Studio API key and the filesystem layout stay out of every log record."""
+    runtime = Runtime(
+        build_settings(tmp_path, telegram_enabled=True),
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=RecordingFactory(FakeTransport()),
+    )
+    await runtime.start()
+    await runtime.stop()
+
+    text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+    assert "app.studio_wired" in text
+    assert "app.studio_stopped" in text
+    assert STUDIO_KEY not in text
+    assert TELEGRAM_TOKEN not in text
+    assert str(tmp_path) not in text
 
 
 async def test_no_token_or_path_reaches_the_json_log(tmp_path: Path) -> None:
@@ -1609,21 +2258,21 @@ def _imported_modules(path: Path) -> set[str]:
     ids=["lifecycle", "main"],
 )
 def test_core_root_wires_no_forbidden_transport(module_path: Path, wires_telegram: bool) -> None:
-    """Only the Telegram transport may enter the composition root (P3-1b).
+    """Only the Telegram and Studio transports may enter the composition root.
 
     ``unsloth_remote.security`` has been **allowed** since P2-1b: loading the secret file
     is step 3 of the frozen startup order (``ARCHITECTURE.md`` §1.4), and the security
     package is a trust-boundary *source*, not a transport. Since **P3-1b** the
     composition root may also import ``unsloth_remote.telegram`` — it is the one feature
-    transport the runtime starts and stops itself (``lifecycle.py``). Everything else
-    that can send, receive, listen or execute stays out until its own phase wires it, and
-    ``main.py`` in particular never drives a transport directly: it owns the entry point,
-    not the wiring. A direct ``python-telegram-bot`` import (``telegram``) stays
-    forbidden in both files, because PTB is driven only inside
-    ``unsloth_remote.telegram``.
+    transport the runtime starts and stops itself (``lifecycle.py``). Since **P3-4b** it
+    may import ``unsloth_remote.studio`` as well: the runtime builds and closes the one
+    chat client ``/chat`` needs. Everything else that can send, receive, listen or
+    execute stays out until its own phase wires it, and ``main.py`` in particular never
+    drives a transport directly: it owns the entry point, not the wiring. A direct
+    ``python-telegram-bot`` import (``telegram``) stays forbidden in both files, because
+    PTB is driven only inside ``unsloth_remote.telegram``.
     """
     forbidden = (
-        "unsloth_remote.studio",
         "unsloth_remote.mcp",
         "unsloth_remote.media",
         "unsloth_remote.agents",
@@ -1639,3 +2288,29 @@ def test_core_root_wires_no_forbidden_transport(module_path: Path, wires_telegra
     assert violations == []
     uses_telegram = any(name.startswith("unsloth_remote.telegram") for name in imported)
     assert uses_telegram is wires_telegram
+
+
+def test_studio_is_imported_only_by_the_composition_root() -> None:
+    """``unsloth_remote.studio`` may be imported by ``lifecycle``/``main`` and nothing else.
+
+    P3-4b moves the Studio client from "a later phase" to "a transport the runtime owns",
+    so the allow-list is exactly the two composition-root modules. Everything under
+    ``unsloth_remote/studio/`` is skipped (its modules import each other relatively and
+    are the package itself); every other module must reach Studio through an injected
+    port instead of importing the client.
+    """
+    package = Path(lifecycle_module.__file__).resolve().parent
+    allowed = {"lifecycle.py", "main.py"}
+    offenders: list[str] = []
+    for path in sorted(package.rglob("*.py")):
+        relative = path.relative_to(package)
+        if relative.parts[0] == "studio":
+            continue
+        imported = _imported_modules(path)
+        if any(name.startswith("unsloth_remote.studio") for name in imported):
+            if str(relative) not in allowed:
+                offenders.append(str(relative))
+    assert offenders == []
+    lifecycle_imports = _imported_modules(Path(lifecycle_module.__file__))
+    assert "unsloth_remote.studio" in lifecycle_imports
+    assert "unsloth_remote.studio.chat" in lifecycle_imports
