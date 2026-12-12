@@ -34,8 +34,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P2-1 | Pydantic config: YAML + env, secret separation, safe defaults | architecture-engineer | done | `config.py`, 102 tests; commit `bfc7b35` |
 | P2-1b | Secret file loader, ACL and pairwise distinctness | security-engineer | todo | P2-1; implements the SecretProvider seam |
 | P2-1c | Shared `errors.py` and `ports.py` from INTERFACES §4.2/§4.4 | architecture-engineer | done | 51 codes, 20 protocols, 35 carriers; 439 core tests; commit `ffa5b48` |
-| P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture-engineer | in_progress | P2-1c, P1-5; task in `docs/tasks/P2-2.md` |
-| P2-3 | Async event bus, typed events, subscriber isolation | architecture-engineer | todo | P2-0, P1-5 |
+| P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture-engineer | done | 14 tables, 29 indexes, 3 triggers; 143 storage tests; commit `f500688` |
+| P2-3 | Async event bus, typed events, subscriber isolation | architecture-engineer | in_progress | P2-1c, P2-2; task in `docs/tasks/P2-3.md` |
 | P2-4 | Structured logging, redaction, health primitives | architecture-engineer | todo | P2-0, P1-5 |
 | P2-5 | Composition root and lifecycle | architecture-engineer | todo | P2-1..P2-4 |
 | P2-6 | Core tests (config, DB, events, logging) | architecture-engineer + QA | todo | P2-1..P2-5 |
@@ -62,3 +62,4 @@ explicit path scope at that time.
 | 2026-12-12 | Atomic commit workflow | orchestrator | `docs/GIT_WORKFLOW.md`; 10 commits, tag `phase-1` at `1bd0b6b` |
 | 2026-12-12 | P2-1 accepted | orchestrator | `config.py` + 102 tests; commit `bfc7b35`; decisions: `gateway.host`, single config module, MC-16 equality, pydantic-settings reserved for P2-1b |
 | 2026-12-12 | P2-1c accepted | orchestrator | `errors.py`/`ports.py`; 439 core tests; commit `ffa5b48`; Event envelope in ports.py |
+| 2026-12-12 | P2-2 accepted | orchestrator | Sync SQLAlchemy over sqlite3, 14 tables, append-only audit, 582 tests; commit `f500688` |
