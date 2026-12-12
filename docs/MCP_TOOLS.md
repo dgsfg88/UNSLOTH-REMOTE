@@ -183,7 +183,9 @@ Also API-key-allowed: `GET /` list (stdio rows hidden, `:552-556`), `PUT` (non-s
 `mcp_client.py:1024-1041`:
 
 ```python
-transport_cls = SSETransport if infer_transport_type_from_url(url) == "sse" else StreamableHttpTransport
+transport_cls = (
+    SSETransport if infer_transport_type_from_url(url) == "sse" else StreamableHttpTransport
+)
 ```
 
 `fastmcp/mcp_config.py:56-71` runs `re.search(r"/sse(/|\?|&|$)", path)`: only a URL whose path contains a

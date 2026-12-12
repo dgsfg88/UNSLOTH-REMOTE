@@ -1233,31 +1233,42 @@ layout.
 ```python
 # Documentation-level protocol sketch (no implementation here).
 class NotificationPort(Protocol):
-    async def submit(self, req: NotifyRequest, deadline_s: float) -> NotifyReceipt: ...
+    async def submit(self, req: NotifyRequest, deadline_s: float) -> NotifyReceipt:
+        ...
         # Never raises for a delivery failure; returns receipt.ok=False + error_code.
 
+
 class ApprovalPort(Protocol):
-    async def present(self, req: ApprovalRequest) -> CardReceipt: ...
+    async def present(self, req: ApprovalRequest) -> CardReceipt:
+        ...
         # Sends req.card_text verbatim with its inline keyboard. The port may not re-format,
         # truncate or localise the text: display must equal the fingerprinted text (§3.6.3).
         # CardReceipt.ok=False ⇒ gateway closes the record (fail closed).
-    async def wait(self, approval_id: str, deadline: float) -> Decision | None: ...
+
+    async def wait(self, approval_id: str, deadline: float) -> Decision | None:
+        ...
         # None = deadline reached while still pending.
-    async def cancel(self, record_id: str, reason: str) -> None: ...
+
+    async def cancel(self, record_id: str, reason: str) -> None:
+        ...
         # Best-effort: edit the card to "cancelled" and drop its buttons. Used by emergency
         # revocation (H-3). Never raises; a failed edit is audited, the record already expired.
+
 
 class QuestionPort(Protocol):
     async def present(self, req: QuestionRequest) -> CardReceipt: ...
     async def wait(self, question_id: str, deadline: float) -> Answer | None: ...
     async def cancel(self, record_id: str, reason: str) -> None: ...
 
+
 class ArtifactEgressPort(Protocol):
-    async def send(self, artifact_id: str, owner_chat_id: int,
-                   caption: str | None, deadline_s: float) -> SendReceipt: ...
+    async def send(
+        self, artifact_id: str, owner_chat_id: int, caption: str | None, deadline_s: float
+    ) -> SendReceipt: ...
+
 
 class StatusPort(Protocol):
-    def snapshot(self) -> GatewayStatus: ...   # cached, non-blocking, no I/O
+    def snapshot(self) -> GatewayStatus: ...  # cached, non-blocking, no I/O
 ```
 
 Request dataclasses carry the sanitised values plus `origin = {mcp_session_id, task_id,
@@ -1555,29 +1566,62 @@ that needs a singleton receives it; it never reaches for a global.
 #### 4.2.2 Shared value types
 
 ```python
-class NotifyLevel(StrEnum): info, progress, warning, error
-class RiskLevel(StrEnum): low, medium, high
-class ApprovalState(StrEnum): pending, approved, denied, expired, closed
-class QuestionState(StrEnum): pending, answered, expired, closed
-class DeliveryStatus(StrEnum): first, repeat
-class ArtifactState(StrEnum): ingesting, ready, quarantined, deleted
-class MediaKind(StrEnum): image, document, audio, video, other
-class Outcome(StrEnum): ok, rejected, failed, dropped
+class NotifyLevel(StrEnum):
+    info, progress, warning, error
+
+
+class RiskLevel(StrEnum):
+    low, medium, high
+
+
+class ApprovalState(StrEnum):
+    pending, approved, denied, expired, closed
+
+
+class QuestionState(StrEnum):
+    pending, answered, expired, closed
+
+
+class DeliveryStatus(StrEnum):
+    first, repeat
+
+
+class ArtifactState(StrEnum):
+    ingesting, ready, quarantined, deleted
+
+
+class MediaKind(StrEnum):
+    image, document, audio, video, other
+
+
+class Outcome(StrEnum):
+    ok, rejected, failed, dropped
+
+
 class IdKind(StrEnum):
-    TOKEN, APPROVAL, QUESTION, NOTIFICATION, SEND, ARTIFACT,
+    (
+        TOKEN,
+        APPROVAL,
+        QUESTION,
+        NOTIFICATION,
+        SEND,
+        ARTIFACT,
+    )
     MCP_SESSION, CORRELATION, EVENT, AUDIT, SESSION, MESSAGE, PERSONA
+
 
 @dataclass(frozen=True, slots=True)
 class Origin:
     """Who triggered this work. Never identity, never authorisation (§3.12)."""
-    module: str                  # "mcp" | "telegram" | "media" | "main"
-    corr_id: str                 # corr_ + 16 hex
+
+    module: str  # "mcp" | "telegram" | "media" | "main"
+    corr_id: str  # corr_ + 16 hex
     received_at: datetime
-    mcp_session_id: str | None = None   # audit correlation only
-    token_id: str | None = None         # tok_ + 12 hex, MCP calls only
-    task_id: str | None = None          # display/dedupe hint only
-    chat_id: int | None = None          # Telegram-triggered work only
-    update_id: int | None = None        # Telegram update dedupe
+    mcp_session_id: str | None = None  # audit correlation only
+    token_id: str | None = None  # tok_ + 12 hex, MCP calls only
+    task_id: str | None = None  # display/dedupe hint only
+    chat_id: int | None = None  # Telegram-triggered work only
+    update_id: int | None = None  # Telegram update dedupe
 ```
 
 `Origin` is what every request dataclass carries so that no handler has to invent an audit
@@ -1681,6 +1725,7 @@ upstream documentation.
 class StudioHealth(Protocol):
     def snapshot(self) -> StudioSnapshot:
         """Cached view, no I/O, <= monitoring.health_ttl_s stale. Never raises."""
+
     async def probe(self, *, force: bool = False) -> StudioSnapshot:
         """GET /api/health (public, 2 s), GET /api/inference/loaded-models (Bearer, 2 s),
         and GET /v1/status (Bearer, 2 s) when detail is needed (STUDIO_API §5.4).
@@ -1692,24 +1737,26 @@ class StudioHealth(Protocol):
                `data: []` => model_loaded=False (a normal state, not an error).
         """
 
+
 class StudioChatClient(Protocol):
     async def complete(self, req: ChatRequest, *, origin: Origin) -> ChatResult: ...
     def stream(self, req: ChatRequest, *, origin: Origin) -> AsyncIterator[ChatChunk]: ...
     async def cancel(self, thread_id: str) -> None: ...
     async def loaded_models(self) -> tuple[LoadedModel, ...]: ...
 
+
 @dataclass(frozen=True, slots=True)
 class ChatRequest:
     messages: tuple[ChatMessage, ...]
-    model_id: str                     # informational to Studio (STUDIO_API §4.1)
-    thread_id: str | None = None      # reuse Studio's cached MCP session (P1-3 §7.3)
+    model_id: str  # informational to Studio (STUDIO_API §4.1)
+    thread_id: str | None = None  # reuse Studio's cached MCP session (P1-3 §7.3)
     max_tokens: int | None = None
     temperature: float | None = None
     top_p: float | None = None
     stop: tuple[str, ...] = ()
     stream: bool = False
-    include_usage: bool = False       # stream_options.include_usage (E14)
-    mcp_enabled: bool = False         # frozen default, = studio.mcp_enabled_in_chat (Q-4.8)
+    include_usage: bool = False  # stream_options.include_usage (E14)
+    mcp_enabled: bool = False  # frozen default, = studio.mcp_enabled_in_chat (Q-4.8)
     permission_mode: str | None = None  # never "full" (SR-39); None unless a test overrides
 ```
 
@@ -1737,6 +1784,7 @@ must not be reachable from a gateway tool except through `StudioHealth.snapshot(
 class StudioCatalog(Protocol):
     def snapshot(self) -> CatalogSnapshot:
         """Last good /v1/models + /api/models/local join. Never raises, may be stale."""
+
     async def refresh(self, *, force: bool = False) -> CatalogSnapshot:
         """Background only. GET /v1/models with studio.catalog_read_timeout_s (600 s)
         and never on a request path; cold scans were observed at 7 s and 156 s.
@@ -1769,20 +1817,24 @@ class MediaStore(Protocol):
         Fails: MediaTooLarge, MediaTypeRejected, MediaQuarantined, MediaQuotaExceeded,
                MediaDiskFull — each terminal for that upload and each audited once.
         """
+
     async def get(self, artifact_id: str, owner_chat_id: int) -> MediaRecord | None:
         """Owner-scoped lookup. None for unknown or foreign ids (never a distinct error)."""
+
     def open_for_egress(self, artifact_id: str, owner_chat_id: int) -> EgressHandle:
         """Context manager returning a validated, single-descriptor handle:
         identity (st_dev/st_ino, no symlink/reparse), size, re-hash on that descriptor.
         Fails before opening anything when the id fails the schema regex (M-3, TM-56).
         """
+
     async def quarantine(self, artifact_id: str, reason: str) -> None: ...
     async def sweep(self, now: datetime) -> CleanupReport:
         """TTL + quota LRU. Never evicts an artifact referenced by a pending send_file."""
 
+
 @dataclass(frozen=True, slots=True)
 class MediaRecord:
-    artifact_id: str          # art_ + >=22 base64url chars (>=128-bit CSPRNG, M-3)
+    artifact_id: str  # art_ + >=22 base64url chars (>=128-bit CSPRNG, M-3)
     sha256: str
     size_bytes: int
     detected_mime: str
@@ -1800,8 +1852,16 @@ artifact into a path.
 
 ```python
 class TelegramFileUploader(Protocol):
-    async def upload(self, chat_id: int, handle: EgressHandle, *, caption: str | None,
-                     filename: str, mime: str, deadline_s: float) -> UploadReceipt:
+    async def upload(
+        self,
+        chat_id: int,
+        handle: EgressHandle,
+        *,
+        caption: str | None,
+        filename: str,
+        mime: str,
+        deadline_s: float,
+    ) -> UploadReceipt:
         """Upload the open descriptor (never a path) with a plain-text caption.
         Outputs: UploadReceipt(ok, telegram_message_id, error_code, retry_after_s).
         Fails: TelegramRejected (terminal, e.g. chat not found), TelegramUnavailable
@@ -1820,18 +1880,29 @@ the cross-module import test (§4.8.9) asserts `media` does not import `telegram
 
 ```python
 class TelegramSender(Protocol):
-    async def send_text(self, chat_id: int, text: str, *,
-                        reply_markup: InlineKeyboard | None = None) -> int:
+    async def send_text(
+        self, chat_id: int, text: str, *, reply_markup: InlineKeyboard | None = None
+    ) -> int:
         """Send plain text (no parse_mode, previews disabled, L-4). Returns message_id.
         Fails: TelegramUnavailable (retryable, bounded), TelegramRejected (terminal),
                TelegramPayloadInvalid (our bug, terminal, audited)."""
-    async def edit_text(self, chat_id: int, message_id: int, text: str, *,
-                        reply_markup: InlineKeyboard | None = None) -> None:
+
+    async def edit_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: InlineKeyboard | None = None,
+    ) -> None:
         """Edit in place. A 400 'message is not modified' is success, not an error."""
+
     async def answer_callback(self, callback_id: str, text: str | None = None) -> None:
         """Answer exactly once and idempotently (SR-11)."""
+
     async def delete_message(self, chat_id: int, message_id: int) -> None:
         """Best-effort; failure is audited, never raised."""
+
     def reachability(self) -> TelegramHealth:
         """Last successful getUpdates / send time. Never performs I/O."""
 ```
@@ -1844,16 +1915,20 @@ class TelegramSender(Protocol):
 
 ```python
 class EventBus(Protocol):
-    def subscribe(self, names: Sequence[str] | str, handler: EventHandler, *,
-                  queue_size: int | None = None) -> Subscription:
+    def subscribe(
+        self, names: Sequence[str] | str, handler: EventHandler, *, queue_size: int | None = None
+    ) -> Subscription:
         """Register a subscriber. Each subscription gets its OWN bounded queue, so one slow
         consumer cannot delay another (§4.3.2)."""
+
     def publish(self, event: Event) -> None:
         """Non-blocking, never raises. A full queue drops the event, increments
         events_dropped_total{name,subscriber} and emits a WARNING past
         events.drop_warn_threshold. The bus is never the source of truth."""
+
     async def drain(self, timeout_s: float) -> None:
         """Best-effort flush on shutdown; a timeout is logged, never fatal."""
+
 
 class AuditSink(Protocol):
     async def append(self, record: AuditRecord) -> None:
@@ -1861,34 +1936,44 @@ class AuditSink(Protocol):
         Raises AuditAppendError, which MUST fail the operation it belongs to (an unaudited
         decision is not allowed, SR-32/M-9). A tier-2 JSONL export failure never raises to
         this caller: it spills and degrades health (§4.8.4, Q-4.4)."""
+
     def health(self) -> AuditHealth:
         """Rows written, export backlog, last rotation. Never performs I/O."""
 
+
 class Clock(Protocol):
     """Declared here, implemented in `monitoring/clock.py` (Q-4.5). Frozen placement."""
-    def now(self) -> datetime: ...            # UTC, aware
-    def monotonic(self) -> float: ...         # seconds, for deadlines
+
+    def now(self) -> datetime: ...  # UTC, aware
+    def monotonic(self) -> float: ...  # seconds, for deadlines
     def sleep_until(self, deadline: float) -> Awaitable[None]: ...
+
 
 class IdGenerator(Protocol):
     """Declared here, implemented in `monitoring/clock.py` (Q-4.5). Frozen placement."""
+
     def new(self, kind: IdKind) -> str:
         """Return a fresh id of the requested kind using the §4.8.2 format."""
+
 
 class SessionStore(Protocol):
     async def get_or_create(self, key: SessionKey) -> SessionRecord:
         """SessionKey(chat_id, thread_id, persona_slug). Idempotent; creates on first use."""
+
     async def bind_persona(self, session_id: str, persona_slug: str) -> None: ...
     async def append_message(self, msg: MessageRecord) -> None: ...
     async def history(self, session_id: str, limit: int) -> tuple[MessageRecord, ...]: ...
     async def reset(self, session_id: str) -> None:
         """Archive the session and start a new one on the next message (never deletes)."""
 
+
 class PersonaRegistry(Protocol):
     def list(self) -> tuple[Persona, ...]: ...
     def get(self, key: str) -> Persona | None:
         """`key` is a slug or a `per_…` id; None when unknown (never a raise)."""
+
     def default(self) -> Persona: ...
+
 
 class ResolutionLatch(Protocol):
     def wait(self, key: str, deadline: float) -> Awaitable[Decision | Answer | None]:
@@ -1896,8 +1981,10 @@ class ResolutionLatch(Protocol):
         Storage-first: the caller checks the record before awaiting, so a decision made
         while nobody was waiting is still returned. None = deadline reached.
         Keys are record ids (`apr_…` / `qst_…`) — never a fingerprint, never a session id."""
+
     def resolve(self, key: str, value: Decision | Answer) -> None:
         """Deliver a value to every waiter (and remember it briefly for a late waiter)."""
+
     def forget(self, key: str) -> None:
         """Drop the retained value after the record's resolvability window."""
 ```
@@ -1959,14 +2046,14 @@ Every event shares one envelope; payloads are frozen dataclasses in `events/type
 ```python
 @dataclass(frozen=True, slots=True)
 class Event:
-    event_id: str            # evt_ + 16 hex
-    name: str                # namespace.entity.action, ASCII, ^[a-z][a-z0-9_]*$
-    occurred_at: datetime    # UTC
-    seq: int                 # per-process monotonic tie-breaker for equal timestamps
-    corr_id: str             # corr_ + 16 hex, from the triggering Origin
-    causation_id: str | None # the event or request that caused this one
+    event_id: str  # evt_ + 16 hex
+    name: str  # namespace.entity.action, ASCII, ^[a-z][a-z0-9_]*$
+    occurred_at: datetime  # UTC
+    seq: int  # per-process monotonic tie-breaker for equal timestamps
+    corr_id: str  # corr_ + 16 hex, from the triggering Origin
+    causation_id: str | None  # the event or request that caused this one
     origin_module: str
-    payload: object          # frozen dataclass below
+    payload: object  # frozen dataclass below
     schema_version: int = 1
 ```
 
@@ -2045,12 +2132,12 @@ the consumer reads it from the record it is allowed to read (§4.6), not from th
 
 ```python
 class UnslothRemoteError(Exception):
-    code: str                  # ^[a-z][a-z0-9_]*$, stable, part of the contract
+    code: str  # ^[a-z][a-z0-9_]*$, stable, part of the contract
     retryable: bool
-    user_message: str          # <= 300 chars, fixed vocabulary, no secret/path/stack
+    user_message: str  # <= 300 chars, fixed vocabulary, no secret/path/stack
     retry_after_s: int | None
     corr_id: str | None
-    context: dict[str, str]    # redacted; ids and enums only, never a body
+    context: dict[str, str]  # redacted; ids and enums only, never a body
 ```
 
 Rules inherited from `SECURITY.md` §7 and §3.14.2: three layers only (transport /
