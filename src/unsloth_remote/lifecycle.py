@@ -1,21 +1,28 @@
 """Process lifecycle and composition root (task P2-5, ``ARCHITECTURE.md`` §1.4).
 
 One :class:`Runtime` object owns the start and stop sequence of the core platform.
-It is the only place that knows the concrete storage, events and monitoring classes
-(§2.2 rule 5) and it holds **no business logic**: it wires, starts, reports health and
-stops. Telegram, Studio, the MCP gateway and media are deliberately absent — later
-phases add them at the marked points, not here.
+It is the only place that knows the concrete storage, events, monitoring and secret
+classes (§2.2 rule 5) and it holds **no business logic**: it wires, starts, reports
+health and stops. Telegram, Studio, the MCP gateway and media are deliberately absent —
+later phases add them at the marked points, not here.
 
 Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus readiness)
 ------------------------------------------------------------------
 
 #. **config** — the immutable :class:`~unsloth_remote.config.Settings` snapshot;
    refuse a non-loopback ``gateway.host`` (§4.5.4, ``SECURITY.md`` §2 rule 1).
+   When the runtime loads the configuration itself it first builds a
+   :class:`~unsloth_remote.security.secrets.SecretFileProvider` from the environment
+   and passes it to ``load_settings``, so ``secrets/secrets.env`` is a real source
+   (P2-1b) and never silently ignored.
 #. **logging** — :func:`~unsloth_remote.monitoring.logging.configure_logging`, kept
    as one :class:`~unsloth_remote.monitoring.logging.LoggingSetup`; logging is second
    so every later failure is recorded.
-#. **secrets** — the secret-file/ACL seam. P2-1b (``security/secrets.py``) plugs in
-   here; until then this step verifies nothing and reads no secret value.
+#. **secrets** — the real §1.4 step 3 check (SR-06, SR-09): the provider's loaded
+   path is compared with the validated ``security.secret_file`` (a mismatch or an
+   unread file fails closed before storage), then
+   :func:`~unsloth_remote.security.secrets.verify_effective_secrets` re-checks
+   distinctness over the merged tree.
 #. **storage** — ``Database.open``: create, integrity-check, back up and migrate.
 #. **reconcile** — the frozen §4.6.3 repair pass, **before** the bus and before any
    listener. With ``gateway.rotation_grace_s = 0`` every pending approval and
@@ -30,23 +37,37 @@ the database with ``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers.
 Every step is idempotent; a failed start rolls back what it created and leaves the
 runtime ``failed``, never half-running.
 
+Secrets never hot-reload (§4.5.5)
+---------------------------------
+
+The provider is built from one environment snapshot when the runtime is constructed,
+and that snapshot stays authoritative for the process lifetime. A rotation takes
+effect through a **new runtime** (a process restart), which builds a fresh provider:
+:func:`build_secret_provider` is the single seam a reload path must call, and the
+tests assert a second runtime sees the rotated file while the first one does not.
+The frozen §4.5.5 reload entry point is not wired yet — it also owes a
+``config.reloaded`` audit row, which the audit sink (P7-2) does not provide.
+
 No module-level state
 ---------------------
 
-There is no global runtime, database, bus or settings cache in this module: a test
-can create two runtimes and they do not see each other. The only module-level
+There is no global runtime, database, bus, provider or settings cache in this module:
+a test can create two runtimes and they do not see each other. The only module-level
 objects are an immutable enum and a logger handle.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
 from typing import Final
 
 from unsloth_remote.config import (
+    CONFIG_INVALID,
     CONFIG_LOOPBACK_REFUSED,
     ConfigError,
     Settings,
@@ -69,6 +90,7 @@ from unsloth_remote.monitoring.logging import (
     get_logger,
 )
 from unsloth_remote.ports import Clock, IdGenerator
+from unsloth_remote.security.secrets import SecretFileProvider, verify_effective_secrets
 from unsloth_remote.storage import Database, ReconcileOptions, reconcile
 from unsloth_remote.storage.records import ReconciliationReport
 
@@ -78,6 +100,7 @@ __all__ = [
     "LifecycleStep",
     "Runtime",
     "RuntimePhase",
+    "build_secret_provider",
 ]
 
 _LOG: Final[ComponentLogger] = get_logger("main")
@@ -93,6 +116,57 @@ HEALTH_COMPONENTS: Final[tuple[str, ...]] = ("config", "storage", "events", "log
 
 #: The only loopback literal the gateway may bind (§2 rule 1, §4.5.4).
 _LOOPBACK_HOST: Final[str] = "127.0.0.1"
+
+
+def build_secret_provider(env: Mapping[str, str] | None = None) -> SecretFileProvider:
+    """Build a fresh secret-file provider from one environment snapshot (P2-1b).
+
+    This is the one seam through which the composition root reaches ``secrets/``: it
+    performs the file read, the owner-only ACL check, the grammar check and the
+    effective-distinctness check, and it never re-reads afterwards. A reload must call
+    it again rather than reuse a snapshot, because secrets never hot-reload (§4.5.5).
+
+    Args:
+        env: the environment snapshot (already copied by the caller); ``None`` means
+            ``os.environ``.
+
+    Returns:
+        A ready :class:`~unsloth_remote.security.secrets.SecretFileProvider`. A missing
+        secret file yields a provider that defines nothing — whether a secret is
+        *required* stays ``config``'s decision.
+
+    Failure modes:
+        :class:`~unsloth_remote.config.ConfigError`: ``config_secret_file_permissions``
+        (ACL), ``config_secret_collision`` (two effective secrets equal) or
+        ``config_invalid`` (link, traversal, oversized or malformed file). No error
+        carries a secret value or a filesystem path.
+    """
+    return SecretFileProvider.from_environment(env)
+
+
+def _canonical(path: Path) -> Path:
+    """Return the resolved absolute form of a configured path.
+
+    The provider exposes the canonical identity of the file it loaded
+    (``SecretFileProvider.path``), so the configured side must be canonicalised the
+    same way before the two are compared: otherwise ``./secrets/../secrets/x.env`` and
+    ``secrets/x.env`` would look different when they are the same file.
+
+    Args:
+        path: an absolute or relative path; a relative one is resolved by the caller
+            against the process working directory, as ``security.secrets`` does.
+
+    Returns:
+        ``path.resolve()``, or ``os.path.abspath(path)`` when the platform cannot
+        canonicalise it — the same fallback ``security.secrets._resolve_identity`` uses,
+        so the two values stay comparable.
+
+    Failure modes: none; the fallback never raises for a path under test.
+    """
+    try:
+        return path.resolve()
+    except OSError:  # pragma: no cover - resolve() succeeds for these paths in practice
+        return Path(os.path.abspath(path))
 
 
 class RuntimePhase(StrEnum):
@@ -161,19 +235,27 @@ class Runtime:
 
     Args:
         settings: the immutable snapshot. ``None`` loads it once through
-            :func:`~unsloth_remote.config.load_settings` (environment, secret file,
-            ``config.yaml``). A runtime never re-reads the environment (§4.8.8).
+            :func:`~unsloth_remote.config.load_settings` **with a fresh secret-file
+            provider** (see :func:`build_secret_provider`). A runtime never re-reads
+            the environment or the secret file (§4.8.8).
         clock: injected :class:`~unsloth_remote.ports.Clock`; defaults to
             :class:`~unsloth_remote.monitoring.clock.SystemClock`.
         ids: injected :class:`~unsloth_remote.ports.IdGenerator`; defaults to
             :class:`~unsloth_remote.monitoring.ids.SystemIdGenerator`.
         cwd: base directory for relative configured paths (``database.path``,
             ``logging.file``); defaults to :func:`pathlib.Path.cwd`.
+        env: the environment snapshot used for the settings load and the secret-file
+            provider. It is copied once here, so the provider and ``load_settings``
+            always see the same mapping (that is what lets the provider detect an
+            environment/file collision). ``None`` means ``os.environ``; tests and
+            embedding pass a mapping and never touch the process environment.
 
     Failure modes of the constructor:
-        * :class:`~unsloth_remote.config.ConfigError` when ``settings`` is loaded and
-          invalid — no handler is installed yet, so ``main`` prints its safe sentence.
-        * Nothing else: no file, engine, thread or task is created before
+        * :class:`~unsloth_remote.config.ConfigError` (``config_*``) when the snapshot is
+          loaded and invalid, including a secret-file ACL failure, a malformed or
+          linked secret file and a collision between two effective secrets. No handler
+          is installed yet, so ``main`` prints only the fixed §4.4.2 sentence.
+        * Nothing else: no file, engine, thread, task or listener is created before
           :meth:`start`.
 
     The class is not thread-safe; it is driven by one asyncio task on one loop.
@@ -185,12 +267,14 @@ class Runtime:
         "_clock",
         "_cwd",
         "_db",
+        "_env",
         "_health",
         "_ids",
         "_journal",
         "_lock",
         "_log_setup",
         "_phase",
+        "_provider",
         "_reconcile_report",
         "_settings",
         "_steps",
@@ -203,9 +287,23 @@ class Runtime:
         clock: Clock | None = None,
         ids: IdGenerator | None = None,
         cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> None:
         """Build an unstarted runtime (see the class docstring)."""
-        self._settings: Settings = settings if settings is not None else load_settings()
+        snapshot: Mapping[str, str] = dict(os.environ) if env is None else dict(env)
+        self._env: Mapping[str, str] = snapshot
+        provider: SecretFileProvider | None
+        if settings is None:
+            provider = build_secret_provider(snapshot)
+            resolved = load_settings(env=snapshot, secret_provider=provider)
+        else:
+            # An injected snapshot is authoritative: the calling process owns secret
+            # loading, so this runtime holds no provider (step 3 still re-checks the
+            # merged tree and refuses an unread secret file).
+            provider = None
+            resolved = settings
+        self._provider: SecretFileProvider | None = provider
+        self._settings: Settings = resolved
         self._clock: Clock = clock if clock is not None else SystemClock()
         self._ids: IdGenerator = ids if ids is not None else SystemIdGenerator()
         self._cwd: Path = Path.cwd() if cwd is None else Path(cwd)
@@ -239,6 +337,16 @@ class Runtime:
     def ids(self) -> IdGenerator:
         """The injected id generator (§4.8.2, Q-4.5)."""
         return self._ids
+
+    @property
+    def secret_provider(self) -> SecretFileProvider | None:
+        """The secret-file snapshot built at construction, or ``None`` when injected.
+
+        It is the provider that supplied the secrets of :attr:`settings`; it never
+        re-reads the file and it is shared by nothing else. A rotation is visible only
+        through a new runtime (§4.5.5, "secrets never hot-reload").
+        """
+        return self._provider
 
     @property
     def phase(self) -> RuntimePhase:
@@ -325,7 +433,7 @@ class Runtime:
                 self._record(LifecycleStep.CONFIG)
                 self._install_logging()
                 self._record(LifecycleStep.LOGGING)
-                self._verify_secret_seam()
+                self._verify_secrets()
                 self._record(LifecycleStep.SECRETS)
                 await self._open_storage()
                 self._record(LifecycleStep.STORAGE)
@@ -377,14 +485,134 @@ class Runtime:
             gateway_enabled=self._settings.gateway.enabled,
         )
 
-    def _verify_secret_seam(self) -> None:
-        """Verify the secret-file seam (§1.4 step 3) — P2-1b owns the implementation.
+    def _verify_secrets(self) -> None:
+        """Run the real §1.4 step 3 secret check (SR-06, SR-09).
 
-        Until ``security/secrets.py`` exists this is a no-op by design: ``config`` has
-        already refused a missing required secret and a non-loopback target, and this
-        module must not read a secret value. P2-1b replaces the body with the ACL
-        check and the pairwise-distinctness check (SR-06, SR-09).
+        Two independent questions, both fail-closed and both before storage:
+
+        1. **Is the file the provider read the file the settings name?**
+           :meth:`~unsloth_remote.security.secrets.SecretFileProvider.from_environment`
+           locates the file from the environment (``UNSLOTH_REMOTE_SECURITY__SECRET_FILE``
+           or the ``secrets/`` default), while ``security.secret_file`` may also come
+           from ``config.yaml``. The provider exposes the resolved identity of what it
+           actually loaded, so :meth:`_verify_secret_identity` compares the two: both
+           present must be equal, no file loaded must mean nothing exists to be read,
+           and an injected snapshot with no provider keeps the unread-file refusal.
+        2. **Are the effective secrets pairwise distinct?**
+           :func:`~unsloth_remote.security.secrets.verify_effective_secrets` re-checks
+           the merged tree, so an environment value colliding with a file value is
+           caught even if the provider saw another snapshot.
+
+        The provider has already enforced the file rules itself: one read, no link or
+        traversal, size bound, owner-only ACL and pairwise distinctness of the values it
+        saw. Only booleans and counts are logged — never a path and never a value.
+
+        Failure modes:
+            * ``config_secret_collision`` when two effective secrets are equal.
+            * ``config_invalid`` naming ``security.secret_file`` for a path mismatch or
+              for an existing file this process did not read.
+            Both are value-free and path-free; startup fails closed before storage.
         """
+        provider = self._provider
+        matched = self._verify_secret_identity()
+        verify_effective_secrets(self._settings)
+        _LOG.info(
+            "app.secrets_verified",
+            source="secret_provider" if provider is not None else "settings",
+            acl_enforced=None if provider is None else provider.acl_required,
+            defined=0 if provider is None else provider.defined,
+            file_keys=0 if provider is None else len(provider.names),
+            file_matched=matched,
+        )
+
+    def _verify_secret_identity(self) -> bool:
+        """Compare the loaded secret file with the validated settings path.
+
+        Returns:
+            ``True`` when the provider loaded exactly the file
+            ``settings.security.secret_file`` names; ``False`` when no file was loaded
+            (environment-only secrets) or when the snapshot was supplied by the caller
+            (no provider).
+
+        Failure modes:
+            * ``config_invalid`` naming ``security.secret_file`` when the settings name
+              a file the provider did not load — the case a ``config.yaml``-only path
+              creates, because the bootstrap provider reads the environment.
+            * ``config_invalid`` naming ``security.secret_file`` when a file exists that
+              no provider read (either branch below).
+            The messages carry neither the path nor a value.
+        """
+        provider = self._provider
+        if provider is None:
+            self._reject_unloaded_secret_file()
+            return False
+
+        loaded = provider.path
+        configured = _canonical(self._configured_secret_file())
+        if loaded is None:
+            if configured.exists():
+                # The provider looked and found nothing, yet the settings name an
+                # existing file: it would be silently ignored, so refuse it.
+                raise ConfigError(
+                    CONFIG_INVALID,
+                    field="security.secret_file",
+                    message=(
+                        "exists but was not loaded: the secret provider read a different "
+                        "location; set security.secret_file in the environment or remove "
+                        "it from config.yaml"
+                    ),
+                )
+            # No file anywhere: every secret came from the environment, and ``config``
+            # has already refused a missing required one.
+            return False
+        if loaded != configured:
+            raise ConfigError(
+                CONFIG_INVALID,
+                field="security.secret_file",
+                message=(
+                    "is not the file the secret provider loaded; set "
+                    "security.secret_file in the environment or remove it from "
+                    "config.yaml"
+                ),
+            )
+        return True
+
+    def _configured_secret_file(self) -> Path:
+        """Return the validated secret-file path, resolved like the provider does.
+
+        Relative configured paths are resolved against the process working directory,
+        which is what :mod:`unsloth_remote.security.secrets` uses for the file it reads;
+        returning anything else would compare two different files.
+        """
+        configured = self._settings.security.secret_file
+        return configured if configured.is_absolute() else Path.cwd() / configured
+
+    def _reject_unloaded_secret_file(self) -> None:
+        """Refuse injected settings whose configured secret file was never read.
+
+        ``config.load_settings`` raises this guard only when *no* provider is passed;
+        this runtime always passes one when it loads the configuration, so the guard
+        would never fire for the production path. The remaining case is a snapshot
+        supplied by an embedding caller: if it names an existing secret file, that
+        file was silently ignored, which the P2-1 brief forbids.
+
+        Paths are resolved exactly as the provider would, so the check answers "would a
+        provider have read something here?".
+
+        Failure modes:
+            :class:`~unsloth_remote.config.ConfigError` ``config_invalid`` naming
+            ``security.secret_file``; the message carries neither the path nor a value.
+        """
+        if not _canonical(self._configured_secret_file()).exists():
+            return
+        raise ConfigError(
+            CONFIG_INVALID,
+            field="security.secret_file",
+            message=(
+                "exists but the supplied settings were not loaded with a secret provider; "
+                "let the runtime load the configuration or remove the file"
+            ),
+        )
 
     async def _open_storage(self) -> None:
         """Open, verify and migrate SQLite (§1.4 step 4).

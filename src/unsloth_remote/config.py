@@ -1080,7 +1080,15 @@ def _configured_secret_file(merged: Mapping[str, Any]) -> Path:
 def _reject_unloaded_secret_file(
     merged: Mapping[str, Any], provider: SecretProvider | None
 ) -> None:
-    """Fail loudly while secret-file loading is not implemented (P2-1b).
+    """Fail loudly when a configured secret file exists but cannot be read.
+
+    Secret-file loading is provided by :mod:`unsloth_remote.security.secrets`
+    (P2-1b): ``SecretFileProvider`` is the ``SecretProvider`` implementation that
+    reads, ACL-checks and parses ``secrets/secrets.env``. Passing a provider is
+    therefore the supported way to use a secret file, and the composition root always
+    does — it also compares the provider's loaded path with the validated
+    ``security.secret_file`` (P2-5), so a file named only by ``config.yaml`` cannot be
+    ignored either.
 
     Args:
         merged: merged configuration mapping (YAML + secrets + environment).
@@ -1088,8 +1096,8 @@ def _reject_unloaded_secret_file(
 
     Raises:
         ConfigError: ``config_invalid`` naming ``security.secret_file`` when the file
-            exists and no provider is able to read it. Silently ignoring a configured
-            secret file is forbidden by the P2-1 brief.
+            exists and no provider was supplied to read it. Silently ignoring a
+            configured secret file is forbidden by the P2-1 brief.
     """
     if provider is not None:
         return
@@ -1098,9 +1106,8 @@ def _reject_unloaded_secret_file(
         return
     raise _invalid(
         "security.secret_file",
-        "the configured secret file exists but secret-file loading is not implemented "
-        "in this build (P2-1b, security/secrets.py); set secrets in the environment "
-        "or pass a SecretProvider",
+        "the configured secret file exists but no secret provider was supplied; "
+        "read it with SecretFileProvider (security/secrets.py) or remove the file",
     )
 
 
