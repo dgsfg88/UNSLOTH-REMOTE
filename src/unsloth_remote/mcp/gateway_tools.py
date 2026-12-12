@@ -415,24 +415,6 @@ class _Args:
             raise GatewayArgumentError(field_name, "must be a boolean")
         return value
 
-    def integer(self, field_name: str, *, default: int, minimum: int, maximum: int) -> int:
-        """Read a JSON integer with bounds.
-
-        Inputs: the field name, the default and the bounds.
-        Outputs: the value. Failure modes: :class:`GatewayArgumentError` for a
-        non-integer (``"60"`` and ``true`` are both refused) or an out-of-range value.
-        """
-        if field_name not in self.raw:
-            return default
-        value = self.raw[field_name]
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise GatewayArgumentError(field_name, "must be an integer")
-        if value < minimum:
-            raise GatewayArgumentError(field_name, f"must be at least {minimum}")
-        if value > maximum:
-            raise GatewayArgumentError(field_name, f"must be at most {maximum}")
-        return value
-
     def timeout(self, field_name: str, *, default: int, maximum: int) -> tuple[int, bool]:
         """Read ``timeout_s``, clamping values above the maximum (§3.7.2).
 

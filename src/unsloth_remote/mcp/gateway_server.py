@@ -563,6 +563,11 @@ class GatewayServer:
     when the port is taken or the host is not the loopback literal. There is **no**
     fallback port: a different port would silently break Studio's stored URL and cost a
     60 s discovery cool-off on every chat send (§3.1.1).
+
+    Restart (D-1): ``start``→``stop``→``start`` is supported on one object. Each run gets
+    a fresh MCP server, session manager and ASGI wrapper (the SDK forbids running one
+    session manager twice), the runtime's shutdown signal is reset and the session table
+    is cleared, so a restarted listener serves again instead of escaping ``SystemExit``.
     """
 
     def __init__(
@@ -586,7 +591,11 @@ class GatewayServer:
         self._ids: IdGenerator = ids if ids is not None else SystemIdGenerator()
         self._version = version if version is not None else unsloth_remote.__version__
         self._host = host if host is not None else settings.host
+        #: The configured bind port. ``0`` means "pick an ephemeral port"; it is never
+        #: rewritten with the port that was actually bound, so a restart re-asks the OS.
         self._port = int(port if port is not None else settings.port)
+        #: The last port bound; ``None`` before the first successful bind.
+        self._bound: int | None = None
         self._runtime = (
             runtime
             if runtime is not None
@@ -630,20 +639,34 @@ class GatewayServer:
 
     @property
     def app(self) -> GatewayApp:
-        """The ASGI application (built lazily, so a test can use it without a socket)."""
+        """The ASGI application, rebuilt for every run.
+
+        Inputs: none. Outputs: the application bound to the current serving port (the
+        configured port while stopped).
+        Failure modes: :class:`~unsloth_remote.errors.UnslothRemoteError`
+        ``config_secret_missing`` when no token is configured.
+
+        A new application is built after every :meth:`stop`, because the SDK's
+        streamable-HTTP session manager may only be run once per instance (D-1). A
+        test that only wants the ASGI surface (no socket) can hold this object;
+        :meth:`start` always discards it and builds its own.
+        """
         if self._app is None:
-            self._app = self._build_app()
+            self._app = self._build_app(port=self.bound_port)
         return self._app
 
     @property
     def bound_port(self) -> int:
-        """The port actually bound (useful with ``port=0``). Never raises."""
-        sock = self._socket
-        if sock is not None:
-            try:
-                return int(sock.getsockname()[1])
-            except OSError:  # pragma: no cover - socket already closed
-                return self._port
+        """The port currently bound; after a stop, the last port that was bound.
+
+        Inputs: none. Outputs: an ``int``. Before the first :meth:`start` it is the
+        configured port (``0`` when an ephemeral port was requested). The value is kept
+        after :meth:`stop` so a caller can log or reuse it; the next :meth:`start` always
+        binds the *configured* port, never this one, so a stale value is never inherited.
+        Failure modes: none.
+        """
+        if self._bound is not None:
+            return self._bound
         return self._port
 
     @property
@@ -658,19 +681,32 @@ class GatewayServer:
 
     @property
     def started_mono(self) -> float:
-        """The monotonic reading taken when the server object was built.
+        """The monotonic reading taken at the last successful :meth:`start`.
 
         Inputs: none. Outputs: the float a
         :class:`~unsloth_remote.mcp.status.GatewayStatusProvider` needs for
         ``gateway.uptime_s``, so the composition root can build that provider without
-        reaching into a private attribute.
+        reaching into a private attribute. It is re-read on every start, so a restart
+        reports a fresh uptime rather than a stale one.
         """
         return self._started_mono
 
     # -- build -------------------------------------------------------------- #
 
-    def _build_app(self) -> GatewayApp:
-        """Assemble the MCP server, the token authority and the ASGI wrapper."""
+    def _build_app(self, *, port: int) -> GatewayApp:
+        """Assemble a **fresh** MCP server and ASGI wrapper (and the authority on first use).
+
+        Inputs: the port this application will be served on, used for the ``Host``
+            allowlist fallback when the ASGI server does not report one.
+        Outputs: a :class:`GatewayApp` whose SDK session manager has never been run.
+        Failure modes: ``config_secret_missing`` when no token is configured.
+
+        A fresh instance per run is what makes ``start``→``stop``→``start`` work:
+        ``StreamableHTTPSessionManager.run()`` may only be called once per instance and
+        raises otherwise, which uvicorn turns into ``SystemExit(3)`` (D-1). The token
+        authority is kept across restarts on purpose — a rotation is not a restart — but
+        everything that belongs to one run is rebuilt.
+        """
         authority = self._authority
         if authority is None:
             token = self._settings.token
@@ -714,7 +750,7 @@ class GatewayServer:
             clock=self._clock,
             version=self._version,
             started_mono=self._started_mono,
-            port=self._port,
+            port=port,
             path=self._settings.path,
             readiness=self._readiness,
         )
@@ -738,19 +774,33 @@ class GatewayServer:
     # -- lifecycle ---------------------------------------------------------- #
 
     async def start(self) -> int:
-        """Bind the loopback port and start serving discovery.
+        """Bind the loopback port and start serving.
 
         Inputs: none. Outputs: the bound port.
         Failure modes: :class:`~unsloth_remote.errors.GatewayBindError` when
         ``gateway.host`` is not ``127.0.0.1`` or the port cannot be bound — the process
-        must refuse to start rather than pick another port. Idempotent: a second call
-        returns the existing port.
+        must refuse to start rather than pick another port (§3.1.1).
+
+        Restart support (D-1): after :meth:`stop`, a second call builds a **new** MCP
+        server, session manager and ASGI wrapper, resets the runtime's shutdown signal
+        and clears the session table, so ``start``→``stop``→``start`` serves again. It
+        never lets ``SystemExit`` escape: uvicorn calls ``sys.exit(3)`` when an
+        application's lifespan fails, and a library call must not kill the process — that
+        path is converted into a typed ``internal`` error. Idempotent while running: the
+        second call returns the existing port.
         """
         if self._started and not self._stopped:
             return self.bound_port
         if self._host != LOOPBACK_HOST:
             raise GatewayBindError(self._port)
-        app = self.app
+
+        # Per-run state is reset *before* anything can fail, so a failed start leaves the
+        # object ready for another attempt rather than half-shut-down.
+        self._runtime.reset_shutdown()
+        self._registry.reset()
+        self._app = None
+        self._mcp = None
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.bind((self._host, self._port))
@@ -758,10 +808,19 @@ class GatewayServer:
             sock.close()
             raise GatewayBindError(self._port) from exc
 
+        serving_port = int(sock.getsockname()[1])
+        self._started_mono = self._clock.monotonic()
+        try:
+            app = self._build_app(port=serving_port)
+        except BaseException:
+            sock.close()
+            raise
+        self._app = app
+
         config = uvicorn.Config(
             app,
             host=self._host,
-            port=self._port,
+            port=serving_port,
             lifespan="on",
             log_config=None,
             log_level="warning",
@@ -776,27 +835,40 @@ class GatewayServer:
         server.lifespan = config.lifespan_class(config)
         try:
             await server.startup(sockets=[sock])
+        except SystemExit as exc:  # pragma: no cover - the D-1 guard, never expected
+            # uvicorn's own failure path for a broken lifespan; convert it so a caller
+            # sees a typed error instead of the interpreter trying to exit.
+            sock.close()
+            self._app = None
+            self._mcp = None
+            raise error_for(
+                "internal",
+                message=f"uvicorn startup exited with code {exc.code}",
+            ) from None
         except BaseException:
             sock.close()
+            self._app = None
+            self._mcp = None
             raise
 
         self._uvicorn = server
         self._socket = sock
-        self._port = self.bound_port
+        self._bound = serving_port
         self._serve_task = asyncio.create_task(server.main_loop(), name="gateway-serve")
         self._started = True
         self._stopped = False
         self._log_started()
-        return self._port
+        return serving_port
 
     async def stop(self) -> None:
         """Drain in-flight requests and stop the listener (§3.2.2).
 
         Inputs: none. Outputs: ``None``.
-        Failure modes: none; shutdown is idempotent and never raises. Blocked tool calls
-        return ``pending`` within ~2 s because the runtime's shutdown signal is raised
-        before the drain starts, and no orphan task is left behind: the serve task is
-        awaited and the socket is closed once.
+        Failure modes: none; shutdown is idempotent and never raises, including after a
+        failed :meth:`start`. Blocked tool calls return ``pending`` within ~2 s because
+        the runtime's shutdown signal is raised before the drain starts. No orphan task or
+        socket is left behind — the serve task is awaited, the socket is closed once, and
+        the run-scoped ASGI objects are dropped so the next :meth:`start` rebuilds them.
         """
         if self._stopped:
             return
@@ -818,9 +890,14 @@ class GatewayServer:
         if self._socket is not None:
             with suppress(OSError):
                 self._socket.close()
+        # Drop everything that belongs to this run: the next start() must build a new
+        # session manager (D-1) and must not inherit a draining flag. `_bound` is kept
+        # for reporting only; `start()` always binds the configured port.
         self._serve_task = None
         self._uvicorn = None
         self._socket = None
+        self._app = None
+        self._mcp = None
         self._started = False
         self._log.info("gateway.stopped", msg="the gateway listener is closed")
 
@@ -832,7 +909,7 @@ class GatewayServer:
             "gateway.started",
             msg="the loopback MCP gateway is listening",
             host=self._host,
-            port=self._port,
+            port=self.bound_port,
             tools=len(catalog.TOOL_NAMES),
             sessions_max=self._settings.max_sessions,
             gateway_version=self._version,

@@ -137,27 +137,38 @@ async def test_no_gateway_task_survives_stop() -> None:
     assert {task.get_name() for task in asyncio.all_tasks()} - before == set()
 
 
-@pytest.mark.xfail(
-    reason="D-1 (P4-10): a second start() on the same GatewayServer raises SystemExit(3) "
-    "because the SDK session manager may run once per instance",
-    strict=False,
-)
-async def test_a_second_start_on_the_same_object_leaks_no_system_exit() -> None:
-    """D-1: ``start()`` after ``stop()`` must serve again or raise a typed error."""
+async def test_a_second_start_on_the_same_object_serves_again() -> None:
+    """D-1: ``start()`` after ``stop()`` rebuilds the run and serves; no ``SystemExit``."""
     server = build_server()
-    await server.start()
+    first = await server.start()
+    assert first != 0
     await server.stop()
+    assert server.running is False
     second = 0
     try:
         try:
             second = await server.start()
-        except SystemExit as exc:
+        except SystemExit as exc:  # pragma: no cover - the D-1 regression guard
             pytest.fail(f"SystemExit({exc.code}) escaped GatewayServer.start()")
+        assert server.running is True
+        assert server.app.draining is False
+        assert server.runtime.shutting_down is False
+        assert server.registry.count() == 0
+        async with httpx2.AsyncClient(
+            base_url=f"http://127.0.0.1:{second}", timeout=10.0
+        ) as client:
+            health = await client.get("/healthz")
+            initialized = await client.post(
+                "/mcp",
+                content=json.dumps(initialize_body()),
+                headers=json_headers(),
+            )
     finally:
         await server.stop()
-    async with httpx2.AsyncClient(base_url=f"http://127.0.0.1:{second}", timeout=10.0) as client:
-        health = await client.get("/healthz")
     assert health.status_code == 200
+    assert initialized.status_code == 200
+    assert initialized.headers["mcp-session-id"].startswith("urms_")
+    assert server.bound_port == second
 
 
 async def test_a_released_port_can_be_reused_by_a_new_listener() -> None:

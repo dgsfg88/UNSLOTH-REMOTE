@@ -166,6 +166,17 @@ class SessionRegistry:
         """Return the number of live sessions (``get_status.gateway.sessions``)."""
         return len(self._sessions)
 
+    def reset(self) -> None:
+        """Forget every session, for a restart of the same server object (D-1).
+
+        Inputs: none. Outputs: ``None``.
+        Failure modes: none. Sessions are not persisted and nothing depends on one
+        surviving a restart (§3.2.4), and an id we no longer know is tolerated by
+        :meth:`acquire` (H-2) — so clearing the table on a re-start can never turn a
+        request into a ``404``. Call it only when the listener is not serving.
+        """
+        self._sessions.clear()
+
     def _evict_one(self, *, allow_busy: bool) -> bool:
         """Evict the least-recently-used session.
 

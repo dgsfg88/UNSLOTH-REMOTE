@@ -58,13 +58,14 @@ def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
 
 
 def _build_server(**overrides: Any) -> GatewayServer:
-    settings = make_settings()
+    """Build a server on an ephemeral loopback port, overridable per test."""
+    settings = overrides.pop("settings", None) or make_settings()
     return GatewayServer(
         settings=settings,
-        services=make_services(),
-        clock=make_clock(),
-        host="127.0.0.1",
-        port=0,
+        services=overrides.pop("services", None) or make_services(),
+        clock=overrides.pop("clock", None) or make_clock(),
+        host=overrides.pop("host", "127.0.0.1"),
+        port=overrides.pop("port", 0),
         **overrides,
     )
 
@@ -247,6 +248,122 @@ async def test_a_decided_approval_survives_the_shutdown_path() -> None:
         await asyncio.wait_for(approval.presented_event.wait(), timeout=5.0)
         approval.decide(approval.last_approval_id(), ApprovalState.approved)
         response = await asyncio.wait_for(blocked, timeout=5.0)
+        await server.stop()
+
+    payload = response.json()["result"]
+    assert payload["isError"] is False
+    assert payload["structuredContent"]["status"] == "approved"
+
+
+# --------------------------------------------------------------------------- #
+# Restart (D-1): start -> stop -> start must serve again, never SystemExit.
+# --------------------------------------------------------------------------- #
+
+
+async def _assert_serving(port: int) -> None:
+    """Assert the listener on ``port`` answers health, discovery and a tool call."""
+    async with httpx2.AsyncClient(timeout=10.0) as client:
+        health = await client.get(f"http://127.0.0.1:{port}/healthz")
+        init = await client.post(
+            f"http://127.0.0.1:{port}/mcp",
+            content=json.dumps(_initialize()),
+            headers={**_auth(), "Content-Type": "application/json"},
+        )
+        status = await client.post(
+            f"http://127.0.0.1:{port}/mcp",
+            content=json.dumps(_call("get_status", {})),
+            headers={**_auth(), "Content-Type": "application/json"},
+        )
+    assert health.status_code == 200
+    assert health.json()["tools"] == 6
+    assert init.status_code == 200
+    assert init.headers["mcp-session-id"].startswith("urms_")
+    assert status.status_code == 200
+    assert status.json()["result"]["isError"] is False
+
+
+async def test_start_stop_start_serves_again_with_no_system_exit() -> None:
+    """D-1: the SDK session manager may run once per instance; a re-start must rebuild it."""
+    server = _build_server()
+    first = await server.start()
+    await _assert_serving(first)
+    await server.stop()
+    assert server.running is False
+    assert server.bound_port == first  # kept for reporting only
+
+    second = await server.start()
+    try:
+        assert isinstance(second, int) and second > 0
+        assert server.running is True
+        # Per-run state is fresh: nothing is draining and no session survived.
+        assert server.app.draining is False
+        assert server.runtime.shutting_down is False
+        assert server.registry.count() == 0
+        await _assert_serving(second)
+    finally:
+        await server.stop()
+
+    assert server.running is False
+    named = [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_name() == "gateway-serve" and not task.done()
+    ]
+    assert named == []
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("127.0.0.1", second))
+    finally:
+        probe.close()
+
+
+async def test_a_restart_rebinds_the_same_configured_port() -> None:
+    """Port reuse across a restart, for the fixed 8790 deployment."""
+    scout = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    scout.bind(("127.0.0.1", 0))
+    port = int(scout.getsockname()[1])
+    scout.close()
+
+    server = _build_server(port=port)
+    assert await server.start() == port
+    await _assert_serving(port)
+    await server.stop()
+    assert await server.start() == port
+    try:
+        await _assert_serving(port)
+    finally:
+        await server.stop()
+
+
+async def test_a_restarted_gateway_blocks_again_on_a_new_approval() -> None:
+    """The shutdown signal is reset, so a blocked call after a restart really blocks."""
+    approval = FakeApprovalPort()
+    runtime = make_runtime(services=make_services(approval=approval))
+    server = _build_server(runtime=runtime)
+    port = await server.start()
+    await server.stop()
+
+    port = await server.start()
+    try:
+        async with httpx2.AsyncClient(timeout=30.0) as client:
+            blocked = asyncio.create_task(
+                client.post(
+                    f"http://127.0.0.1:{port}/mcp",
+                    content=json.dumps(
+                        _call(
+                            "request_approval",
+                            {"action": "Do the thing", "summary": "Because.", "timeout_s": 60},
+                        )
+                    ),
+                    headers={**_auth(), "Content-Type": "application/json"},
+                )
+            )
+            await asyncio.wait_for(approval.presented_event.wait(), timeout=5.0)
+            # It blocked (a call after a *failed* reset would have returned pending at
+            # once), so the decision is what resolves it.
+            approval.decide(approval.last_approval_id(), ApprovalState.approved)
+            response = await asyncio.wait_for(blocked, timeout=5.0)
+    finally:
         await server.stop()
 
     payload = response.json()["result"]

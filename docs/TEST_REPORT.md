@@ -211,12 +211,10 @@ the H-4 exemptions and the 8 s probe budget), the approval/question pending/repl
 joiner/expiry matrix, and log hygiene all match `docs/INTERFACES.md` §3. The `429`
 session-limit path is the one transport row left unproven end-to-end (gap 2).
 
-One **non-blocking lifecycle defect** (D-1: a second `start()` on the *same*
-`GatewayServer` object escapes a `SystemExit(3)`) and three contract observations (O-1
-… O-3) are recorded below. D-1 is currently unreachable — nothing outside
-`unsloth_remote.mcp` constructs a `GatewayServer` yet — so it does not gate Phase 4; it is
-tracked with a reproduction and an `xfail` regression test to close before the P7-4/P7-5
-wiring lands.
+D-1 (a second `start()` on the same `GatewayServer` escaping `SystemExit(3)`) was
+fixed by **P4-8c**: the server rebuilds its run state, resets the drain/registry
+flags, and the former xfail is now a passing restart regression test. The P4-10
+gateway verdict remains PASS; no open D-1 remains.
 
 ## How this suite is independent
 
@@ -232,7 +230,7 @@ wiring lands.
 - The clock is `ManualClock` (a TTL is advanced, never slept through); ids are a
   deterministic sequence.
 
-## Tests added (105 collected: 104 pass, 1 xfail)
+## Tests added (105 collected: 105 pass)
 
 | File | Tests | What it proves |
 | --- | --- | --- |
@@ -241,7 +239,7 @@ wiring lands.
 | `test_gateway_discovery.py` | 10 | real client `initialize` + `tools/list`; exactly six names in catalogue order; frozen descriptions, schemas and `_meta.ui.visibility`; wire `_meta` (not `meta`); `{"tools":{"listChanged":false}}` only, no resources/prompts/logging; prompts/resources → `-32601`; discovery touches **no port and no record** (control call proves the fakes observe traffic); cold discovery < 8 s and warm < 1 s; **H-4** 130 × `tools/list` + 10 × `initialize` all 200; discovery answers in < 1 s while an approval call is blocked; **O-1** measured: `405` on the `GET` stream is tolerated (≤ 2 attempts) and does not fail the session |
 | `test_gateway_tools.py` | 31 | `notify_user` delivered/queued/dedupe/rate-limit (30/min, `retry_after_s`)/secret-shaped (gateway token and Telegram-token shape refused, nothing sent, no echo)/transport failures mapped; `get_status` snapshot shape, read-only, degrades to `internal`; `send_file` delivered (send_id only, no path, no `file_id`), path/malformed id rejected with **zero** egress calls, missing/oversized mapped, dedupe, raising egress → `internal`; 17 invalid-argument cases each naming the offending field with no port call; unknown tool → JSON-RPC `-32602` (client raises, raw body confirms); a single test calls all six tools through the real client |
 | `test_gateway_approvals.py` | 27 | approve/deny; card layout, complete bytes and **display-equals-fingerprint** with an independently computed SHA-256; no forbidden wording/link; pending at the budget then resume; expiry then `unknown_approval` past the 300 s one-window rule (new card afterwards); replay returns the same record with no second card; material change → new approval; whitespace the sanitiser removes → same fingerprint; double-click — first decision wins, `delivery: repeat`; undeliverable/raising card fails closed (`expired`/`undeliverable`, never answerable); joiner cap (2 joiners admitted, 3rd `rate_limited`, one card, `join_count == 2`); blocking-wait cap; pending approval cap; pending question cap; hourly card budget (3rd card `rate_limited`, `retry_after_s: 3600`); card overflow names `details`/`options` and sends nothing; `wait_for_approval` unknown; `ask_user` choice/free text (sentinels stripped, reply quoted as data)/pending-resume/expiry→unknown/first-answer-wins |
-| `test_gateway_lifecycle.py` | 15 | taken port → typed `GatewayBindError`, no fallback, idempotent `stop()`; non-loopback host refused before bind; missing token refuses to serve (`config_secret_missing`); idempotent start/stop; port released and reusable; no `gateway-serve` orphan task; drain → `503` + `Retry-After: 10` while `/healthz` stays 200 and `DELETE` stays 204; shutdown drains a blocked call into `pending` and keeps the record; a decision before the drain wins; **no token, no body and no filesystem path in any log line**; startup record carries host/port, never the secret; unauthenticated `DELETE` → 401; `/healthz` untokened while everything else is tokened; `xfail` regression for **D-1** |
+| `test_gateway_lifecycle.py` | 15 | taken port → typed `GatewayBindError`, no fallback, idempotent `stop()`; non-loopback host refused before bind; missing token refuses to serve (`config_secret_missing`); idempotent start/stop; port released and reusable; no `gateway-serve` orphan task; drain → `503` + `Retry-After: 10` while `/healthz` stays 200 and `DELETE` stays 204; shutdown drains a blocked call into `pending` and keeps the record; a decision before the drain wins; **no token, no body and no filesystem path in any log line**; startup record carries host/port, never the secret; unauthenticated `DELETE` → 401; `/healthz` untokened while everything else is tokened; restart regression (D-1 fixed by P4-8c) |
 | `tests/e2e/mcp/conftest.py` | wiring | puts the suite directory on `sys.path` so `gateway_support` imports cleanly |
 
 `tests/conftest.py` was **not** changed: no cross-area fixture was needed.
@@ -268,7 +266,7 @@ wiring lands.
 
 ```text
 .\.venv\Scripts\python.exe -m pytest tests/e2e/mcp -q
-104 passed, 1 xfailed in 27.43s
+105 passed in 27.43s
 
 .\.venv\Scripts\python.exe -m ruff check tests/e2e/mcp
 All checks passed!
@@ -280,8 +278,8 @@ All checks passed!
 Success: no issues found in 74 source files
 
 .\.venv\Scripts\python.exe -m pytest -q
-2123 passed, 3 skipped, 1 xfailed in 68.59s
-# skips are the three pre-existing POSIX-only ACL tests; the xfail is D-1 (P4-10)
+2155 passed, 3 skipped in 68.59s
+# skips are the three pre-existing POSIX-only ACL tests; no xfail remains
 
 .\.venv\Scripts\python.exe -m pytest --ignore=tests/e2e -q
 2019 passed, 3 skipped in 42.66s        # baseline without this task's suite
