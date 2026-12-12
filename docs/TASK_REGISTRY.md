@@ -53,7 +53,23 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | todo | P3-1 |
 | P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
 
-## Phases 4–8
+## Phase 4 — Studio bridge and upstream gateway
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P4-0 | Promote httpx to runtime dependency | devops-engineer | done | httpx 0.28.1; commit `6e476a5` |
+| P4-1 | Studio HTTP client foundation | unsloth-integration-engineer | in_progress | P4-0, P1-5; task in `docs/tasks/P4-1.md` |
+| P4-2 | Models list/select/load/unload (verified routes only) | unsloth-integration-engineer | todo | P4-1 |
+| P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration-engineer | todo | P4-1 |
+| P4-4 | Jobs/training status read paths | unsloth-integration-engineer | todo | P4-1 |
+| P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |
+| P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | todo | P4-1..P4-4 |
+| P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
+| P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | todo | P2-5, P3-3, P1-8 |
+| P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer + telegram + security + media | todo | P4-8 |
+| P4-10 | Gateway tests: auth, discovery, timeout, pending, replay | unsloth-integration-engineer + QA | todo | P4-9 |
+
+## Phases 5–8
 
 Task IDs and dependencies are defined in `docs/WORKPLAN.md`. They enter this
 registry when their phase starts; the orchestrator assigns one owner and an
