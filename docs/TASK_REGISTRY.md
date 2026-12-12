@@ -88,7 +88,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
 | P7-1 | Telegram notification port | telegram-engineer | done | 288 Telegram tests; commit `44d5f83` |
-| P7-2 | Storage-backed approval/question services | security-engineer | in_progress | P2-2, P2-3, P4-8/9, ADR-003; task in `docs/tasks/P7-2.md` |
+| P7-2 | Storage-backed approval/question services | security-engineer | done | 2225 tests; commit `b90997d`; CardSender seam, rehydration, audit |
 | P7-3 | Telegram approval cards, callbacks, `/approve` | telegram-engineer | todo | P7-2, P3-3 |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | todo | P7-1..P7-3, P4-8/9 |
 | P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
@@ -121,4 +121,5 @@ explicit path scope at that time.
 | 2026-12-12 | P2-4 accepted | orchestrator | JSON logs, redaction, health; 943 tests; commit `f46c0d9`; B-2 uses gateway.log_message_bodies, B-3 component+origin_module, B-4 Clock/Ids to P2-5, B-6 cap constant |
 | 2026-12-12 | P2-5 accepted | orchestrator | Runtime lifecycle + Clock/Ids; 1029 tests; commit `7da445d`; app.started later, secret seam P2-1b, health loop P4-6, process-level restart |
 | 2026-12-12 | P8-3a accepted | orchestrator | Config templates + Windows/Linux installers + docs; commit `e63ba30`; no service/autostart yet |
+| 2026-12-12 | P7-2 accepted | orchestrator | Storage-backed approvals/questions; 2225 tests; `present(text=)` extension; `join_count`/`expired_reason` audit fields deferred as contract gaps |
 | 2026-12-12 | Phase 2 complete | orchestrator | 1259 passed, 3 skipped; 92% coverage; tag `phase-2`; Phase 3 Telegram starts |
