@@ -52,6 +52,9 @@ dev = [
     "httpx>=0.27,<1",           # the Studio REST transport itself (P4-1); also respx's base
     "ruff>=0.5,<1",             # lint + format gate (AGENTS.md workflow step 4)
     "mypy>=1.10,<2",            # full type hints are mandatory (AGENTS.md rule 10)
+    # PEP 561 stubs for PyYAML: without them config.py needs `# type: ignore[import-untyped]`
+    # (P2-1 dependency fix). Stubs only; no runtime code.
+    "types-PyYAML>=6.0,<7",
 ]
 
 [tool.setuptools.packages.find]
