@@ -61,6 +61,12 @@ permissions:
     resource: "tests/unit/events/**"
     effect: allow
   - action: edit
+    resource: "tests/unit/monitoring/**"
+    effect: allow
+  - action: edit
+    resource: "tests/integration/monitoring/**"
+    effect: allow
+  - action: edit
     resource: "tests/integration/core/**"
     effect: allow
   - action: shell
