@@ -1588,6 +1588,14 @@ the gateway, `config_invalid` in config), never a silent fallback. `IdKind` is t
 of mintable identifier kinds — the formats are §4.8.2, the implementations are §4.2.7.
 Migration versions are zero-padded integers and are not minted through `IdGenerator`.
 
+> **Clarification v1.0b (P2-1c, documentation only).** `IdKind` **member names** are frozen as
+> written above. The **serialized value** of each member is its lower-case snake-case token —
+> `"token"`, `"approval"`, `"question"`, `"notification"`, `"send"`, `"artifact"`,
+> `"mcp_session"`, `"correlation"`, `"event"`, `"audit"`, `"session"`, `"message"`,
+> `"persona"`. The value is the plain-text/JSON token only; the id *format* for a kind (prefix
+> plus entropy) remains §4.8.2, so no value above is an id prefix and no module may derive an id
+> from it.
+
 #### 4.2.3 Gateway ports (§3.18 shapes — referenced, not restated)
 
 These five are the **only** way a tool call reaches a human. Their shapes (method names,
@@ -1650,6 +1658,19 @@ filesystem path.
 > **never written to SQLite, the audit, the event bus or a log line**. A dataclass field that holds
 > this text is named `text` or `caption` so a reviewer can grep for it; no other field in §4.2
 > carries user text.
+
+> **Clarification v1.0b (P2-1c, documentation only).** Five details below the field lists were
+> fixed when the carriers were typed; none changes a field, a default or a behaviour.
+> (1) `GatewayStatus`'s three groups are carried by the frozen nested dataclasses
+> `GatewayStatusGateway`, `GatewayStatusTelegram` and `GatewayStatusStudio`; the group **fields**
+> are exactly the `gateway`/`telegram`/`studio` blocks of the table above and the §3.7.6 return
+> fields. (2) `NotifyReceipt.status` and `SendReceipt.status` are plain strings carrying the
+> §3.7.1/§3.7.5 values `delivered` | `queued`; that pair has no closed enum, so it is **not** one
+> (adding one would be a §4 change). (3) `NotifyRequest.task_id` and `NotifyRequest.dedupe_key`
+> are optional in the §3.7.1 schema and are therefore `str | None`. (4) `SendReceipt`'s metadata
+> fields (`size_bytes`, `sha256`, `kind`) are nullable so a failure before artifact resolution can
+> still report `error_code`. (5) `AuditRecord.decided_by` is `int | None` because the
+> `audit_logs` column is `INTEGER NULL` (§4.6.2) and only a decision must fill it (M-9).
 
 #### 4.2.4 Studio ports
 
@@ -1953,6 +1974,14 @@ class Event:
 text, token, chat id in a model-facing field, or file bytes.** Where a human needs the text,
 the consumer reads it from the record it is allowed to read (§4.6), not from the bus.
 
+> **Clarification v1.0b (P2-1c, documentation only).** The envelope `Event` above is declared
+> once, in `ports.py` (L0: standard library only), because `EventBus.publish` is a cross-module
+> port and Q-4.1 forbids that file importing the package. `events/types.py` (P2-3) owns the
+> frozen **payload** dataclasses of §4.3.2 and **must not re-declare `Event`**; importing the
+> envelope from `ports` is the only supported path, so no module can end up with a second,
+> structurally different envelope. This records where the type lives; the field list above and
+> the delivery semantics of §4.3.3 are unchanged.
+
 #### 4.3.2 Names, publishers, consumers
 
 `R` = reserved by §3.18 (name may not change). `A` = added by P1-4 (DRAFT).
@@ -2040,6 +2069,19 @@ subclasses of `UnslothRemoteError` with `retryable` set per §3.14.1. Adding a t
 change to §3.14.1 first; adding an application code is a change to §4.4.2. There is **no**
 `config_unknown_key` code: an unknown configuration key is `config_invalid` naming the field
 (§4.5.1).
+
+> **Clarification v1.0b (P2-1c, documentation only).** Two implementation details that the
+> taxonomy left open, now fixed so every module handles these errors identically.
+> (1) **JSON-RPC has no frozen application code**, and `UnslothRemoteError.code` must match
+> `^[a-z][a-z0-9_]*$`, so `GatewayProtocolError` derives one from §3.14.1: `-32700`, `-32600`,
+> `-32601` and `-32602` → `invalid_argument`, `-32603` → `internal`; it also keeps
+> `jsonrpc_code` so the protocol layer stays diagnosable. The mapping adds **no new code** and
+> changes no §3.14.1 behaviour.
+> (2) `to_tool_error(error)` — the helper that produces the §3.14.1 tool-level
+> `structuredContent.error = {code, message, retryable, retry_after_s?}` — takes `code` from the
+> §4.4.2 "Model code" column (falling back to `internal` when that column is "—") but keeps the
+> **application error's own `retryable`**. `internal` is only the catch-all bucket, so a terminal
+> error mapped to it (for example `storage_constraint`) must never tell the model to retry.
 
 #### 4.4.2 Codes
 
@@ -3115,3 +3157,4 @@ Each has an exact test; none blocks writing the gateway, all block *closing* P4-
 | v0.4 | 2026-12-12 | **§4 expanded under P1-4** (still DRAFT; P1-5 freezes). Added: module map with an exhaustive allowed-import matrix (§4.1); the cross-module protocols and dataclasses — the five §3.18 ports **referenced, not restated**, plus eighteen new declarations: `StudioChatClient`, `StudioHealth`, `StudioCatalog`, `MediaStore`, `TelegramFileUploader`, `TelegramSender`, `EventBus`, `AuditSink`, `Clock`, `IdGenerator`, `SessionStore`, `PersonaRegistry`, `ResolutionLatch` (§4.2); event taxonomy with envelope, 38 names across 37 rows and at-most-once/bounded-queue semantics (§4.3); error taxonomy with retryable/terminal and correlation ids (§4.4); configuration keys outside §3.17 with precedence, secret separation, loopback rules and reload policy (§4.5); database schema draft — 13 tables, indexes, append-only audit, migration and retention policy (§4.6); ownership and change path (§4.7); cross-cutting contracts (§4.8); twelve open questions `Q-4.1…Q-4.12` for P1-5 (§4.9). **§3 is unchanged.** Companion system view: `docs/ARCHITECTURE.md`. | `architecture-engineer` |
 | **v1.0** | 2026-12-12 | **§4 FROZEN-2.0 (P1-5) — ACCEPTED by project-orchestrator 2026-12-12.** (1) All twelve questions resolved with the orchestrator-approved decisions, with a binding resolution table and a retained closed-question record (§4.9.1, §4.9.3). (2) Freeze checklist F-1…F-14 at the top of §4 (§4.0). (3) Nine internal defects found and corrected: audit append-only triggers vs `exported_at` (D-1), undefined `config_unknown_key` (D-2), undefined `IdKind` (D-3), twenty carrier types without field lists → new §4.2.9 (D-4), `object`-typed latch + ambiguous `AuditSink` tiers (D-5), §3.18's dangling DRAFT port names (D-6), unenforced single default persona + undefined `failed`-row dedupe (D-7), missing restart reconciliation → new §4.6.3 (D-8), and `send_id`/`send_file` dedupe with no table → new `media_sends` table, 14th (D-9). (4) New §4.10 diagram inventory: all 11 Mermaid blocks structurally validated, rendering deferred to P8-5 with a named command. (5) New §4.11 SR traceability: 40/40 mapped to a §4 anchor, a module and a test owner, with the 9 Phase-2-owned tests called out. (6) New §4.12: frozen/delegated split, two deliberate recorded divergences (V-1 `mcp_enabled_in_chat`, V-2 `token_id` width), three escalated defects (`O-12`…`O-14`), nine open items for P1-6/Phase 2, and the readiness statement. New §4.11.1 lists the five Phase-2 test obligations derived from the traceability table. (7) §4.6.4 (was §4.6.3) extended with Q-4.6/Q-4.7; §4.5.3 gained the Q-4.9 streaming rule, the Q-4.6 outbox rule, Q-4.7 text rule and Q-4.10 persona rule; §4.8.4/§4.8.6/§4.8.2/§4.3.3/§4.2.3/§4.2.4/§4.2.5/§4.2.7 annotated with the resolution they implement. (8) `§5` gained `O-12`/`O-13` (stale `token_id` width and artifact-id regex in security docs) and `O-14` (§3.10 escape defect, escalated). **§3 is byte-for-byte unchanged.** | `architecture-engineer` |
 | **v1.0a** | 2026-12-12 | **§3 FROZEN-1.2 → 1.2a: documentation-only table escape fix in §3.10 (O-14).** The "Answer shape" row's code span contained three unescaped `\|` separators (`str\|null`, `int\|null`, `str\|null`), which split the Markdown table row into extra columns. Escaped them so the table renders as written. **No semantic change**: the JSON answer shape, its keys, its nullability, the 4000-char cap (M-10) and every other clause of §3.10 are unchanged, and no code, schema, tool definition or test is affected (TM-46/TM-50 already assert this shape). Approved by `project-orchestrator` under P1-5 `O-14` as a one-line escape fix under a §3 change note; **§3.1–§3.9 and §3.11–§3.19 are untouched**, and the §3 acceptance status is unchanged. `O-14` is closed (§5, §4.12). This entry also records that `O-12` and `O-13` were closed in parallel by `security-engineer` (`SECURITY.md` §1.3 now `[:12]`; `THREAT_MODEL.md` T-29/T-30 now `{22,40}`), observed 2026-12-12 and not edited here. | `architecture-engineer` |
+| **v1.0b** | 2026-12-12 | **Documentation-only clarification of the P2-1c interpretations; §4 stays FROZEN-2.0 and ACCEPTED.** Four note blocks record what the frozen text left open, with no field, default, schema, endpoint, tool definition or test changed: (1) §4.3.1 — the bus envelope `Event` is declared once in `ports.py` (L0, standard library only), `events/types.py` (P2-3) owns the payload dataclasses and must not re-declare `Event`. (2) §4.2.2 — `IdKind` member names are frozen; serialized values are the lower-case snake tokens (`"token"`, `"mcp_session"`, …), and no value is an id prefix (formats stay §4.8.2). (3) §4.4.1 — `GatewayProtocolError` maps JSON-RPC `-32700/-32600/-32601/-32602` → `invalid_argument` and `-32603` → `internal` (JSON-RPC has no frozen application code; `jsonrpc_code` is preserved), and `to_tool_error` takes the §4.4.2 "Model code" but keeps the application error's own `retryable`, so a terminal error mapped to the `internal` catch-all never invites a retry. (4) §4.2.3 — `GatewayStatus`'s groups are carried by `GatewayStatusGateway`/`GatewayStatusTelegram`/`GatewayStatusStudio`; `NotifyReceipt.status`/`SendReceipt.status` stay plain strings (`delivered`\|`queued`, no closed enum); `NotifyRequest.task_id`/`dedupe_key` are `str \| None` (optional in §3.7.1); `SendReceipt` metadata (`size_bytes`/`sha256`/`kind`) is nullable; `AuditRecord.decided_by` is `int \| None` per `audit_logs` (§4.6.2). **§3 is untouched** (byte-for-byte), no frozen §4 schema or field list is altered, and the §4 acceptance status is unchanged. | `architecture-engineer` |

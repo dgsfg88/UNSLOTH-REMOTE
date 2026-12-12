@@ -1,8 +1,9 @@
 """Typed configuration for Unsloth Remote (task P2-1, contract ``docs/INTERFACES.md``).
 
 This module is the single owner of the settings tree, the precedence rules and the
-non-secret validation. It is a *foundation* module: it imports nothing from this
-package (``docs/ARCHITECTURE.md`` section 2.2) and performs no I/O at import time.
+non-secret validation. It is a *foundation* module: its only package import is
+:mod:`unsloth_remote.errors` (the §4.1.2 import matrix allows ``config -> errors``) and
+it performs no I/O at import time.
 
 Precedence (``docs/INTERFACES.md`` section 4.5.1)::
 
@@ -58,6 +59,8 @@ from pydantic import (
     field_validator,
 )
 from pydantic.fields import FieldInfo
+
+from unsloth_remote.errors import UnslothRemoteError
 
 __all__ = [
     "CONFIG_INVALID",
@@ -166,7 +169,7 @@ _USER_MESSAGES: Final[dict[str, str]] = {
 }
 
 
-class ConfigError(Exception):
+class ConfigError(UnslothRemoteError):
     """A typed configuration failure with a stable code from ``docs/INTERFACES.md`` §4.4.2.
 
     Only names are carried: a field path, an environment-variable name or a section
@@ -177,24 +180,19 @@ class ConfigError(Exception):
     settings path or the environment-variable name it came from) and ``message``
     (one plain sentence, no values).
 
-    Outputs: an exception carrying ``code``, ``field``, ``message``, ``retryable``
-    (always ``False``) and ``user_message`` (the fixed vocabulary of §4.4.2).
+    Outputs: an :class:`~unsloth_remote.errors.UnslothRemoteError` subclass carrying
+    ``code``, ``field``, ``message``, ``retryable`` (always ``False``),
+    ``retry_after_s``/``corr_id``/``context`` from the shared base and ``user_message``
+    (the fixed vocabulary of §4.4.2, rendered by this module).
 
     Failure modes: none. Constructing or formatting the error never raises, never
     performs I/O and never reads a secret.
-
-    The class is intentionally local to this module until ``errors.py``
-    (``UnslothRemoteError``, §4.4.1) lands; ``code``/``retryable``/``user_message``
-    already match that contract so re-basing it is a one-line change.
     """
 
     retryable: bool = False
 
     def __init__(self, code: str, *, field: str, message: str) -> None:
-        self.code = code
-        self.field = field
-        self.message = message
-        super().__init__(f"{code}: {message} (field: {field})")
+        super().__init__(code, field=field, message=message)
 
     @property
     def user_message(self) -> str:
