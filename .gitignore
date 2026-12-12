@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Runtime data (never commit)
+data/
+*.db
+*.db-wal
+*.db-shm
+logs/
+*.log
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+config.yaml
+secrets/
+*.secret
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
