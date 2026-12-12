@@ -58,8 +58,9 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
 | P4-0 | Promote httpx to runtime dependency | devops-engineer | done | httpx 0.28.1; commit `6e476a5` |
-| P4-1 | Studio HTTP client foundation | unsloth-integration-engineer | in_progress | P4-0, P1-5; task in `docs/tasks/P4-1.md` |
-| P4-2 | Models list/select/load/unload (verified routes only) | unsloth-integration-engineer | todo | P4-1 |
+| P4-1 | Studio HTTP client foundation | unsloth-integration-engineer | done | 1545 tests; commit `f89ea64` |
+| P4-2 | Models catalog + loaded state (read-only) | unsloth-integration-engineer | in_progress | P4-1; task in `docs/tasks/P4-2.md` |
+| P4-2b | Controlled load/unload probe and mutation API | unsloth-integration-engineer | todo | P4-2; requires owner-approved mutation test |
 | P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration-engineer | todo | P4-1 |
 | P4-4 | Jobs/training status read paths | unsloth-integration-engineer | todo | P4-1 |
 | P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |

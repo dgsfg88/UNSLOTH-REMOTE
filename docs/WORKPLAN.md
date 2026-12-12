@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 2 complete (accepted); Phase 3 transport complete; Phase 4 in progress (P4-1 Studio client).**
+Status: **Phase 2 complete (accepted); Phase 3 transport complete; Phase 4 in progress (P4-2 models).**
 
 > **Phase 3/4 interleaving (orchestrator-approved 2026-12-12).** Telegram
 > transport and the command framework (P3-1, P3-1b, P3-2) are complete. P3-3
@@ -111,6 +111,7 @@ approval prompts, survives restart/disconnect, all commands reachable.
 | --- | --- | --- | --- |
 | P4-1 | HTTP client: auth, timeouts, retries, typed errors, redaction | unsloth-integration | P1-5, P2-5 |
 | P4-2 | Models list/select/load/unload (verified routes only) | unsloth-integration | P4-1 |
+| P4-2b | Controlled load/unload probe and mutation API | unsloth-integration | P4-2 |
 | P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration | P4-1 |
 | P4-4 | Jobs/training status read paths | unsloth-integration | P4-1 |
 | P4-5 | **Optional** downstream MCP client (Studio tools from phone) | unsloth-integration | P4-1, P1-3 |
