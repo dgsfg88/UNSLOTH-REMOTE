@@ -91,8 +91,8 @@ data/                 runtime media/database (git-ignored)
 
 ## Current phase
 
-Phase 1 (analysis and interfaces) is **complete and accepted**
-(`docs/progress/PHASE1_ACCEPTANCE.md`). Phase 2 (core platform) is in progress.
-Implement against the frozen `docs/INTERFACES.md` §3 (FROZEN-1.2a) and §4
-(FROZEN-2.0); do not change a frozen contract without a change note and
-orchestrator approval.
+Phase 1 (analysis and interfaces) and Phase 2 (core platform) are **complete and
+accepted** (`docs/progress/PHASE1_ACCEPTANCE.md`,
+`docs/progress/PHASE2_ACCEPTANCE.md`). Phase 3 (Telegram) is starting. Implement
+against the frozen `docs/INTERFACES.md` §3 (FROZEN-1.2a) and §4 (FROZEN-2.0); do
+not change a frozen contract without a change note and orchestrator approval.

@@ -32,13 +32,13 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | --- | --- | --- | --- | --- |
 | P2-0 | Package/test bootstrap: `pyproject.toml`, minimal package, tool config | devops-engineer | done | editable install, ruff/mypy green, pytest 0 tests expected, pydantic mypy plugin enabled |
 | P2-1 | Pydantic config: YAML + env, secret separation, safe defaults | architecture-engineer | done | `config.py`, 102 tests; commit `bfc7b35` |
-| P2-1b | Secret file loader, ACL and pairwise distinctness | security-engineer | in_progress | P2-1; task in `docs/tasks/P2-1b.md` |
+| P2-1b | Secret file loader, ACL and pairwise distinctness | security-engineer | done | `security/secrets.py`; 148 security tests; commits `8b52d8f`, `f97a840` |
 | P2-1c | Shared `errors.py` and `ports.py` from INTERFACES §4.2/§4.4 | architecture-engineer | done | 51 codes, 20 protocols, 35 carriers; 439 core tests; commit `ffa5b48` |
 | P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture-engineer | done | 14 tables, 29 indexes, 3 triggers; 143 storage tests; commit `f500688` |
 | P2-3 | Async event bus, typed events, subscriber isolation | architecture-engineer | done | 38 payloads, bus/latch/journal; 233 tests; commit `1501eac` |
 | P2-4 | Structured logging, redaction, health primitives | architecture-engineer | done | JSON logs, redaction, health; 128 monitoring tests; commit `f46c0d9` |
-| P2-5 | Composition root, lifecycle, Clock and IdGenerator | architecture-engineer | done | Runtime lifecycle, Clock/Ids; 1029 tests; commit `7da445d` |
-| P2-6 | Core integration tests and Phase 2 verification | qa-engineer | in_progress | P2-1..P2-5; task in `docs/tasks/P2-6.md` |
+| P2-5 | Composition root, lifecycle, Clock and IdGenerator | architecture-engineer | done | Runtime lifecycle, Clock/Ids; 1259 tests; commits `7da445d`, `94d22dd` |
+| P2-6 | Core integration tests and Phase 2 verification | qa-engineer | done | 69 integration tests, 92% coverage; commit `9603eb2` |
 
 ## Phases 3–8
 
@@ -66,3 +66,4 @@ explicit path scope at that time.
 | 2026-12-12 | P2-3 accepted | orchestrator | 38 payloads, bounded bus/latch/journal; 815 tests; commit `1501eac`; reason_code v1.0d |
 | 2026-12-12 | P2-4 accepted | orchestrator | JSON logs, redaction, health; 943 tests; commit `f46c0d9`; B-2 uses gateway.log_message_bodies, B-3 component+origin_module, B-4 Clock/Ids to P2-5, B-6 cap constant |
 | 2026-12-12 | P2-5 accepted | orchestrator | Runtime lifecycle + Clock/Ids; 1029 tests; commit `7da445d`; app.started later, secret seam P2-1b, health loop P4-6, process-level restart |
+| 2026-12-12 | Phase 2 complete | orchestrator | 1259 passed, 3 skipped; 92% coverage; tag `phase-2`; Phase 3 Telegram starts |

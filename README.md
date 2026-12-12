@@ -8,13 +8,14 @@ MCP). It runs on a personal Windows or Linux PC and uses Telegram long polling, 
 no inbound public port is required. In the MCP-first design, Studio agents call our
 loopback MCP gateway to notify, ask and request approval on Telegram.
 
-> **Status: Phase 1 complete — Phase 2 (core platform) in progress.** The OpenCode
-> team is configured and verified; the architecture, security model and interface
-> contracts are frozen (`docs/INTERFACES.md` §3 FROZEN-1.2a, §4 FROZEN-2.0).
-> Application code is now being implemented. Product direction: Studio agents
-> notify, ask and request approval on Telegram through a loopback MCP gateway.
-> See `docs/REQUIREMENTS_REVISED.md`, ADR-002 and
-> `docs/progress/PHASE1_ACCEPTANCE.md`.
+> **Status: Phase 2 complete — Phase 3 (Telegram) in progress.** The OpenCode team
+> is configured and verified; the architecture, security model and interface
+> contracts are frozen (`docs/INTERFACES.md` §3 FROZEN-1.2a, §4 FROZEN-2.0), and
+> the core platform (config, storage, events, monitoring, lifecycle, secret
+> provider) is implemented and tested. Product direction: Studio agents notify,
+> ask and request approval on Telegram through a loopback MCP gateway. See
+> `docs/REQUIREMENTS_REVISED.md`, ADR-002 and
+> `docs/progress/PHASE2_ACCEPTANCE.md`.
 
 ## Capabilities (target)
 
