@@ -8,14 +8,81 @@ MCP). It runs on a personal Windows or Linux PC and uses Telegram long polling, 
 no inbound public port is required. In the MCP-first design, Studio agents call our
 loopback MCP gateway to notify, ask and request approval on Telegram.
 
-> **Status: Phase 2 complete — Phase 3 (Telegram) in progress.** The OpenCode team
-> is configured and verified; the architecture, security model and interface
-> contracts are frozen (`docs/INTERFACES.md` §3 FROZEN-1.2a, §4 FROZEN-2.0), and
-> the core platform (config, storage, events, monitoring, lifecycle, secret
-> provider) is implemented and tested. Product direction: Studio agents notify,
-> ask and request approval on Telegram through a loopback MCP gateway. See
-> `docs/REQUIREMENTS_REVISED.md`, ADR-002 and
-> `docs/progress/PHASE2_ACCEPTANCE.md`.
+> **Status.** Phase 1 (analysis/contracts) and Phase 2 (core platform) are complete
+> and accepted. Phase 3 has the Telegram transport, command registry and bot
+> lifecycle wired; Phase 4 (Studio bridge + upstream MCP gateway) is in progress.
+> The install path documented here is a **skeleton**: configuration, virtual
+> environment, secrets and first start work today; the Studio-facing gateway,
+> approvals, media, update/backup/autostart scripts land in later tasks. No release
+> claim is made.
+
+## How it works
+
+```
+Telegram  <-- outbound long polling --  unsloth-remote
+                                            |  loopback REST/OpenAI  ->  Unsloth Studio :8888
+                                            |  loopback MCP gateway  <-  Studio agents
+```
+
+- **Studio drives, we transport.** No duplicate agent runtime, model loader or
+  scheduler.
+- **Loopback only.** Gateway `127.0.0.1:8790/mcp`; Studio `127.0.0.1:8888`. No
+  public bind exists, and configuration validation refuses one.
+- **Two separate paths.** Phone-initiated chat uses Studio's REST/OpenAI-compatible
+  API; the MCP gateway is for notifications, questions and approvals, never chat.
+
+## Quick start
+
+Prerequisites: **Python 3.11+**, **Unsloth Studio running locally** (default
+`127.0.0.1:8888`), a **Studio API key** (Settings → API), a **Telegram bot token**
+(@BotFather) and your **numeric Telegram user id**.
+
+```powershell
+# Windows (PowerShell, from the repository root)
+.\scripts\install.ps1
+Copy-Item .env.example secrets\secrets.env
+notepad secrets\secrets.env      # fill the three secrets, then:
+icacls secrets\secrets.env /inheritance:r /grant:r "$env:USERNAME:(R,W)"
+notepad config.yaml              # fill telegram.owner_user_id / owner_chat_id
+.\.venv\Scripts\python.exe -m unsloth_remote.main
+```
+
+```bash
+# Linux / macOS (from the repository root)
+chmod +x scripts/install.sh
+./scripts/install.sh
+cp .env.example secrets/secrets.env
+chmod 600 secrets/secrets.env
+$EDITOR secrets/secrets.env      # fill the three secrets
+$EDITOR config.yaml              # fill telegram.owner_user_id / owner_chat_id
+./.venv/bin/python -m unsloth_remote.main
+```
+
+Then message the bot from your account: `/start`, `/help`, `/status`, `/settings`.
+Everyone else is rejected by the allowlist.
+
+For automation, both installers accept a non-interactive mode and a dry run:
+
+```powershell
+.\scripts\install.ps1 -NonInteractive -RuntimeOnly -DryRun
+```
+
+```bash
+./scripts/install.sh --non-interactive --runtime-only --dry-run
+```
+
+Details: [`docs/INSTALLATION.md`](docs/INSTALLATION.md) (prerequisites, guided
+install, secrets, Studio MCP registration, first start, troubleshooting) and
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (every key, precedence, loopback
+rules, reload policy).
+
+## Security in one paragraph
+
+Secrets live in the environment or in `secrets/secrets.env` (owner-only ACL,
+git-ignored) — never in `config.yaml`, logs, git or a chat, and a secret-like key
+in the YAML is a startup error. The Telegram allowlist is checked before routing,
+the gateway token is dedicated and rotatable, every service binds `127.0.0.1`, and
+there is no shell execution surface. See [`docs/SECURITY.md`](docs/SECURITY.md).
 
 ## Capabilities (target)
 
@@ -26,36 +93,37 @@ loopback MCP gateway to notify, ask and request approval on Telegram.
 - Named Studio personas (Assistant, Developer, Researcher, Monitor, Media) with
   independent sessions.
 - Bidirectional media transport with validation, size limits and cleanup.
-- Telegram user allowlist, isolated gateway token, audit log, no public ports.
 - Clear degradation when Studio or MCP is unavailable.
-
-## Development team
-
-The project uses nine project-local OpenCode agents. See `docs/TEAM.md` for roles,
-file ownership and the delegation protocol, and `docs/WORKPLAN.md` for the phased
-plan. The orchestrator is the default agent.
 
 ## Documentation
 
 | Document | Content |
 | --- | --- |
 | `AGENTS.md` | Binding project rules |
+| `docs/INSTALLATION.md` | Windows/Linux install, secrets, first start, troubleshooting |
+| `docs/CONFIGURATION.md` | Key reference, precedence, loopback rules, reload |
 | `docs/REQUIREMENTS_REVISED.md` | MCP-first scope and acceptance criteria |
-| `docs/TEAM.md` | Agent team, ownership, orchestration mechanics |
+| `docs/ARCHITECTURE.md` | Component boundaries and lifecycle |
+| `docs/INTERFACES.md` | Frozen contracts (config §4.5, gateway §3) |
+| `docs/SECURITY.md` | Secrets, approvals, allowlist, incident runbook |
+| `docs/STUDIO_API.md` | Verified Studio REST/OpenAPI surface |
+| `docs/MCP_TOOLS.md` | Studio MCP client and gateway tool contract |
+| `docs/TEAM.md` | Agent team, ownership, delegation protocol |
 | `docs/WORKPLAN.md` | Phases, tasks, dependencies, gates |
 | `docs/TASK_REGISTRY.md` | Live task state |
 | `docs/decisions/` | Accepted ADRs (HTTP integration, MCP-first gateway) |
 | `docs/progress/` | Verification and milestone evidence |
 
-## Quick start (development)
+## Development
 
 ```powershell
 # Open this folder with OpenCode; the project team loads automatically.
-# Check the current state, then continue Phase 1:
-/team-status
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe -m ruff check src tests
+.\.venv\Scripts\python.exe -m mypy src
 ```
 
-Application installation, configuration and operation are documented in later
-phases (`docs/INSTALLATION.md`, `docs/CONFIGURATION.md`, `docs/OPERATIONS.md`).
-Never commit secrets: tokens and API keys belong in environment variables or a
-local, git-ignored secret file.
+Never commit secrets: tokens and API keys belong in the environment or a local,
+git-ignored secret file. `config.yaml`, `secrets/`, `data/` and `logs/` are
+git-ignored; `config.example.yaml` and `.env.example` are templates and stay in
+the repository.

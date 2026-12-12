@@ -20,13 +20,17 @@ data/
 logs/
 *.log
 
-# Secrets and local configuration
+# Secrets and local configuration (never commit the live files)
 .env
 .env.*
-!.env.example
 config.yaml
+config.*.yaml
 secrets/
 *.secret
+
+# Templates are tracked on purpose: they contain placeholders only.
+!.env.example
+!config.example.yaml
 
 # OS / editor
 .DS_Store

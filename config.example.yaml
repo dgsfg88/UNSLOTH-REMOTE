@@ -1,0 +1,223 @@
+# Unsloth Remote — example configuration (non-secret settings only).
+#
+# Copy this file to `config.yaml` (the install scripts do it for you when the file
+# is absent) and edit the values marked REPLACE. `config.yaml` is git-ignored.
+#
+# Secrets are NEVER stored here. `telegram.bot_token`, `studio.api_key`,
+# `gateway.token` and `gateway.token_previous` are read from the environment or
+# from the secret file `secrets/secrets.env` (owner-only permissions). A key whose
+# name looks like a secret in this file is a startup error, not a warning
+# (docs/SECURITY.md §1.1).
+#
+# Precedence: environment variable > secret file > this file > built-in default.
+# Non-secret overrides use `UNSLOTH_REMOTE_<SECTION>__<KEY>`, for example
+# `UNSLOTH_REMOTE_TELEGRAM__OWNER_CHAT_ID`. Unknown keys are startup errors.
+#
+# Reference: docs/CONFIGURATION.md, docs/INTERFACES.md §4.5 (frozen).
+
+# ---------------------------------------------------------------------------
+# app — process identity, directories and lifecycle budgets
+# ---------------------------------------------------------------------------
+app:
+  # dev | prod. `prod` enforces structured JSON logging and the owner-only secret
+  # file ACL; use `dev` only on a development machine.
+  env: prod
+  # Runtime directories. They must exist or be creatable; all state lives here.
+  data_dir: data
+  log_dir: logs
+  secrets_dir: secrets
+  # IANA zone used for display only; storage and expiry are always UTC.
+  timezone: UTC
+  shutdown_grace_s: 10    # 1-60: time allowed for in-flight work at shutdown
+  startup_budget_s: 30    # 5-300: exceeding it logs a warning, it never aborts
+
+# ---------------------------------------------------------------------------
+# database — SQLite (WAL, single writer)
+# ---------------------------------------------------------------------------
+database:
+  path: data/unsloth_remote.db   # must stay inside app.data_dir
+  busy_timeout_ms: 5000          # 500-30000
+  journal_mode: WAL              # must be WAL; anything else is a startup error
+  synchronous: NORMAL            # NORMAL | FULL
+  integrity_check: quick         # off | quick | full (`full` blocks startup)
+  backup_on_start: true          # VACUUM INTO data/backups/ before migrations
+  backup_keep: 7                 # 1-90 backups retained
+  min_free_disk_mb: 512          # 64-102400; below it writes are refused
+  write_executor_workers: 1      # must be 1 (single-writer invariant)
+
+# ---------------------------------------------------------------------------
+# telegram — long polling only, no webhook, no public port
+# ---------------------------------------------------------------------------
+telegram:
+  enabled: true
+  # bot token: set UNSLOTH_REMOTE_TELEGRAM_BOT_TOKEN (environment or secret file).
+  owner_user_id: 123456789   # REPLACE: your numeric Telegram user id
+  owner_chat_id: 123456789   # REPLACE: your private chat id (same value for a DM)
+  # `allowed_user_ids` defaults to [owner_user_id]; set it explicitly to add more,
+  # which also requires allow_multiple_users: true.
+  allowed_user_ids: [123456789]   # REPLACE (must contain owner_user_id)
+  allow_multiple_users: false
+  poll_timeout_s: 25             # 5-60 long-poll hold
+  poll_limit: 100                # 1-100 updates per poll
+  drop_pending_updates: false    # true discards a backlog at start
+  message_chunk_chars: 4000      # 100-4000, must stay below 4096
+  edit_interval_ms: 1000         # 500-5000, streaming reply coalescing
+  typing_refresh_s: 4            # 1-10
+  outbox_retry_window_s: 120     # 0-600, life of a `queued` notification
+  update_dedupe_ttl_s: 600       # 60-86400, survives a restart
+  webhook_url: null              # must be null: the bot is long-poll only
+
+# ---------------------------------------------------------------------------
+# studio — local Unsloth Studio REST/OpenAI-compatible client
+# ---------------------------------------------------------------------------
+studio:
+  # Loopback only. Studio's default headless port is 8888; ADR-001 §5 forbids
+  # exposing it. Must include an explicit port and no path, query or credentials.
+  base_url: "http://127.0.0.1:8888"
+  # API key: set UNSLOTH_REMOTE_STUDIO_API_KEY (Settings -> API in Studio).
+  # Never enable this: it is only for a deliberate, documented remote setup.
+  allow_remote_studio: false
+  connect_timeout_s: 2              # 1-30
+  read_timeout_s: 30                # 5-300
+  catalog_read_timeout_s: 600       # 180-1800 (a cold model scan is slow)
+  chat_first_token_timeout_s: 600   # 60-1800 (may include a model load)
+  chat_total_timeout_s: 900         # 60-3600
+  health_interval_s: 15             # 5-300
+  catalog_refresh_interval_s: 300   # 60-3600
+  max_retries: 1                    # 0-3, idempotent reads only
+  thread_id_prefix: ur              # 1-16 chars [a-z0-9_-], alphanumeric first
+  # Q-4.8 frozen: the phone chat path is tool-free. Changing this is a contract
+  # change (it also requires streaming and the X-Unsloth-Events header).
+  mcp_enabled_in_chat: false
+
+# ---------------------------------------------------------------------------
+# gateway — upstream MCP server for Studio agents (loopback, streamable HTTP)
+# ---------------------------------------------------------------------------
+# Studio registers this server as an external MCP server so its agents can call
+# notify_user / request_approval / wait_for_approval / ask_user / send_file /
+# get_status. Registration (Settings -> Agents -> add custom server) and the
+# exact URL/header are documented in docs/INSTALLATION.md §6. The gateway is not
+# implemented yet (P4-8); these keys are already the frozen §3.17 schema.
+gateway:
+  enabled: true
+  host: 127.0.0.1        # immutable: the IPv4 literal, no override (SR-01)
+  port: 8790             # 1024-65535, must not be 8888 (that is Studio)
+  path: /mcp             # immutable: '/mcp' selects streamable HTTP in Studio
+  # token: set UNSLOTH_REMOTE_GATEWAY_TOKEN ('urg_' + 43 URL-safe chars).
+  # token_previous: set UNSLOTH_REMOTE_GATEWAY_TOKEN_PREVIOUS only during a
+  # planned rotation (and only with rotation_grace_s > 0).
+  rotation_grace_s: 600          # 0-3600; 0 = emergency revocation
+  block_default_s: 60            # 5-240; how long a tool call may block by default
+  block_max_s: 240               # 5-240; must be >= block_default_s
+  pending_margin_s: 5            # 2-10; safety margin below Studio's MCP timeout
+  max_concurrent_waits: 4        # 1-16
+  max_pending_approvals: 32      # 1-256
+  max_joiners_per_approval: 8    # 1-32
+  max_pending_questions: 32      # 1-256
+  approval_ttl_s: 900            # 60-86400
+  approval_replay_window_s: 300  # 0-3600
+  approval_cards_per_hour: 30    # 1-300 (volume control, SR-28)
+  card_max_chars: 3500           # 500-3500
+  question_ttl_s: 900            # 60-86400
+  notify_dedupe_window_s: 600    # 0-86400
+  artifact_dedupe_window_s: 600  # 0-86400
+  max_sessions: 16               # 1-64
+  session_idle_s: 900            # 60-3600
+  max_body_bytes: 262144         # 4096-4194304
+  send_file_budget_s: 60         # 5-120
+  max_artifact_bytes: 52428800   # <= 52428800 (50 MiB Telegram upload ceiling)
+  max_message_chars: 4000        # 100-4000
+  rate_limits:                   # per-tool requests per 60 s
+    notify_user: 30
+    request_approval: 10
+    wait_for_approval: 60
+    ask_user: 10
+    send_file: 10
+    get_status: 60
+    global: 120
+  retention_s: 86400             # 3600-604800; pending-record retention
+  log_message_bodies: false      # keep false: message bodies never go to the log
+  secret_scan_enabled: true      # must stay true in prod (refuses leaked secrets)
+  secret_scan_min_length: 32     # 16-128
+  secret_scan_entropy_bits_per_char: 4.0   # 2.0-6.0
+  secret_scan_extra_patterns: []           # regex list, validated at startup
+
+# ---------------------------------------------------------------------------
+# media — sizes, quotas, directories (always under app.data_dir)
+# ---------------------------------------------------------------------------
+media:
+  root: data/media               # inside app.data_dir
+  tmp_root: data/tmp             # inside app.data_dir, never the system temp dir
+  max_download_bytes: 20971520   # 20 MiB Telegram bot download ceiling
+  max_upload_bytes: 52428800     # 50 MiB Telegram bot upload ceiling
+  max_text_bytes: 1048576        # 1024-10485760
+  artifact_ttl_h: 168            # 1-8760
+  quota_bytes: 5368709120        # 104857600-107374182400 (5 GiB)
+  cleanup_interval_s: 900        # 60-86400
+  tmp_ttl_s: 3600                # 60-86400
+  dedupe_window_s: 600           # 0-86400
+  probe_timeout_s: 10            # 1-60 (ffprobe, when present)
+  max_image_pixels: 40000000     # 1000000-100000000 (decompression bombs)
+  zip_max_entries: 1000          # 1-10000
+  zip_max_total_uncompressed: 209715200   # 1048576-1073741824
+  zip_max_ratio: 100             # 1-1000
+  ffmpeg_path: null              # absolute path or null (auto-detect, optional)
+
+# ---------------------------------------------------------------------------
+# security — secret file, audit retention, ingress rate limits
+# ---------------------------------------------------------------------------
+security:
+  secret_file: secrets/secrets.env   # inside app.secrets_dir, owner-only ACL
+  require_owner_only_acl: true       # must stay true in prod
+  audit_dir: logs                    # owner-only
+  audit_retention_days: 30           # 30-3650 (SR-33 requires >= 30)
+  audit_export_batch: 200            # 1-1000 rows per flush
+  audit_fsync_on_rotate: true
+  skew_tolerance_s: 2                # 0-10, time comparison tolerance
+  redaction_extra_patterns: []       # regex list, validated at startup
+  rate_limits:                       # per 60 s
+    telegram_messages_per_min: 20    # 1-120
+    telegram_commands_per_min: 30    # 1-120
+    media_ingest_per_min: 10         # 1-120
+
+# ---------------------------------------------------------------------------
+# logging — structured JSON lines, size-based rotation, console mirror
+# ---------------------------------------------------------------------------
+logging:
+  level: INFO            # DEBUG | INFO | WARNING | ERROR
+  format: json           # must be json in prod (structured logging, SR-34)
+  file: logs/app.jsonl   # inside app.log_dir
+  rotate_max_bytes: 20971520   # 1048576-1073741824
+  rotate_keep: 10              # 1-100
+  console: true
+  slow_operation_ms: 500       # 50-60000, slow-operation warnings
+
+# ---------------------------------------------------------------------------
+# events — bounded queues, subscriber timeout, event journal
+# ---------------------------------------------------------------------------
+events:
+  queue_size: 1024                # 16-65536
+  subscriber_timeout_s: 2         # 1-60
+  journal_enabled: true
+  journal_ttl_s: 86400            # 0-604800
+  journal_max_rows: 200000        # 1000-10000000
+  drop_warn_threshold: 100        # 1-100000
+
+# ---------------------------------------------------------------------------
+# monitoring — health cadence, staleness bound, disk/busy warnings
+# ---------------------------------------------------------------------------
+monitoring:
+  health_interval_s: 15     # 5-300
+  health_ttl_s: 30          # 5-600, staleness bound for a health snapshot
+  disk_warn_free_mb: 1024   # 64-1048576
+  db_busy_warn_ms: 200      # 10-60000
+
+# ---------------------------------------------------------------------------
+# agents — persona default and conversation-history limits (no agent loop)
+# ---------------------------------------------------------------------------
+agents:
+  default_persona: assistant        # slug of [a-z0-9_-], must resolve at startup
+  history_retention_days: 30        # 1-3650
+  context_max_messages: 20          # 1-200
+  context_max_chars: 12000          # 1000-200000
+  system_prompt_max_chars: 8000     # 1000-64000
