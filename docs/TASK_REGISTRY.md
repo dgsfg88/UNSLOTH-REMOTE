@@ -58,3 +58,4 @@ explicit path scope at that time.
 | 2026-12-12 | P1-8 accepted | orchestrator | `INTERFACES.md` §3 FROZEN-1.2 + ADR-003 accepted; P1-4 started |
 | 2026-12-12 | P1-5 accepted | orchestrator | §4 FROZEN-2.0 accepted; O-12/O-13/O-14 closed; P1-6 started |
 | 2026-12-12 | Phase 1 complete | orchestrator | All P1 tasks done; `PHASE1_ACCEPTANCE.md`; Phase 2 P2-0 started |
+| 2026-12-12 | Atomic commit workflow | orchestrator | `docs/GIT_WORKFLOW.md`; 10 commits, tag `phase-1` at `1bd0b6b` |

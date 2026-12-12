@@ -55,3 +55,8 @@ Decision: Phase 2 (core platform) may start.
 - Studio’s own MCP `/mcp/` remains off; it is optional downstream, not a dependency.
 - The P1-2 chat test left `HauhauCS/Qwen3.5-4B-Uncensored-HauhauCS-Aggressive` loaded; unload it from Studio when convenient.
 - No application code exists yet: `src/` and `tests/` are absent by design.
+
+## Commit and tag
+
+Phase 1 evidence is committed atomically; the acceptance commit is tagged
+`phase-1`. See `docs/GIT_WORKFLOW.md`.
