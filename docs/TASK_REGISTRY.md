@@ -1,0 +1,60 @@
+# Task Registry
+
+Updated by `project-orchestrator`. One row per task; statuses:
+`todo`, `in_progress`, `blocked`, `review`, `done`.
+
+## Phase 0 — Team
+
+| ID | Task | Owner | Status | Evidence |
+| --- | --- | --- | --- | --- |
+| P0-1 | Verify OpenCode version and config syntax | orchestrator | done | V2.4.3; V2 docs fetched; `debug agents` |
+| P0-2 | Create team agents and scoped permissions | orchestrator | done | `.opencode/agents/*.md` |
+| P0-3 | Ownership + delegation protocol + commands | orchestrator | done | `docs/TEAM.md`, `.opencode/commands/` |
+| P0-4 | Work plan and registry | orchestrator | done | `docs/WORKPLAN.md`, this file |
+| P0-5 | Validate configuration | orchestrator | done | `docs/progress/PHASE0_VERIFICATION.md`; `docs/progress/CONFIG_AUDIT_2026-12-12.md` |
+
+## Phase 1 — Analysis
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P1-1 | Detect installed Studio version/paths/ports/auth | architecture-engineer | done | [`P1-1_STUDIO_ENVIRONMENT.md`](progress/P1-1_STUDIO_ENVIRONMENT.md); ADR-001 approved |
+| P1-2 | REST endpoint inventory with evidence | unsloth-integration-engineer | done | [`STUDIO_API.md`](STUDIO_API.md); chat/stream verified; 1 model left loaded |
+| P1-3 | MCP integration surface (Studio external client + optional server) | unsloth-integration-engineer | done | [`MCP_TOOLS.md`](MCP_TOOLS.md); aligned to ADR-003 final (300 s, resolvability window) |
+| P1-4 | Module boundaries, error model, events, gateway placement | architecture-engineer | done | `ARCHITECTURE.md`; `INTERFACES.md` §4 draft; 11 Mermaid blocks |
+| P1-5 | Freeze `docs/INTERFACES.md`, ADRs, diagrams | architecture-engineer | done | `INTERFACES.md` v1.0 §4 FROZEN-2.0 accepted; `ARCHITECTURE.md` v0.2 |
+| P1-6 | Capability matrix + unsupported decisions | architecture-engineer | done | [`CAPABILITIES.md`](CAPABILITIES.md); 182 rows, 20 do-not-promise items |
+| P1-7 | Threat model v0 + media constraints + P1-8 security review | security-engineer | done | [`THREAT_MODEL.md`](THREAT_MODEL.md), [`SECURITY.md`](SECURITY.md); v0 accepted, closure at P8-2 |
+| P1-8 | Upstream MCP gateway contract (tools/auth/timeouts/approvals) | architecture-engineer + security-engineer | done | `INTERFACES.md` §3 FROZEN-1.2 accepted; ADR-003 accepted |
+
+## Phase 2 — Core platform
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P2-0 | Package/test bootstrap: `pyproject.toml`, minimal package, tool config | devops-engineer | done | editable install, ruff/mypy green, pytest 0 tests expected, pydantic mypy plugin enabled |
+| P2-1 | Pydantic config: YAML + env, secret separation, safe defaults | architecture-engineer | in_progress | P2-0, P1-5; task in `docs/tasks/P2-1.md` |
+| P2-1b | Secret file loader, ACL and pairwise distinctness | security-engineer | todo | P2-1; implements the SecretProvider seam |
+| P2-2 | SQLite models, migrations, repositories, indexes, WAL, backup hooks | architecture-engineer | todo | P2-0, P1-5 |
+| P2-3 | Async event bus, typed events, subscriber isolation | architecture-engineer | todo | P2-0, P1-5 |
+| P2-4 | Structured logging, redaction, health primitives | architecture-engineer | todo | P2-0, P1-5 |
+| P2-5 | Composition root and lifecycle | architecture-engineer | todo | P2-1..P2-4 |
+| P2-6 | Core tests (config, DB, events, logging) | architecture-engineer + QA | todo | P2-1..P2-5 |
+
+## Phases 3–8
+
+Task IDs and dependencies are defined in `docs/WORKPLAN.md`. They enter this
+registry when their phase starts; the orchestrator assigns one owner and an
+explicit path scope at that time.
+
+## Blockers and decisions log
+
+| Date | Item | Owner | Resolution |
+| --- | --- | --- | --- |
+| 2026-12-12 | Phase 0 complete | orchestrator | Nine agents load under OpenCode V2.4.3; see verification report |
+| 2026-12-12 | ADR-001 approved | orchestrator | HTTP-only, owner-supplied API key; CLI cache is one-off only |
+| 2026-12-12 | Studio MCP is off | owner action | Downstream `/mcp/` is optional; does not block the upstream gateway. Runtime downstream inventory can be deferred. |
+| 2026-12-12 | Architecture pivot: MCP-first | user + orchestrator | ADR-002: Studio agents drive Telegram through our upstream MCP gateway; internal autonomous engine reduced |
+| 2026-12-12 | Full configuration audit | orchestrator | 9 agents load; permissions narrowed; no secrets; see `docs/progress/CONFIG_AUDIT_2026-12-12.md` |
+| 2026-12-12 | P1-7 security verdict | orchestrator | Approve with conditions: AR-1…AR-9 accepted; B-1/B-2/H-1…H-4/M-1…M-10 applied before freeze |
+| 2026-12-12 | P1-8 accepted | orchestrator | `INTERFACES.md` §3 FROZEN-1.2 + ADR-003 accepted; P1-4 started |
+| 2026-12-12 | P1-5 accepted | orchestrator | §4 FROZEN-2.0 accepted; O-12/O-13/O-14 closed; P1-6 started |
+| 2026-12-12 | Phase 1 complete | orchestrator | All P1 tasks done; `PHASE1_ACCEPTANCE.md`; Phase 2 P2-0 started |
