@@ -68,3 +68,17 @@ def test_interfaces_records_proposed_change_note() -> None:
 
     assert "v1.1-proposed" in text
     assert "P7-7" in text
+
+
+def test_docs_record_p7_7b_guardrails() -> None:
+    interfaces = INTERFACES.read_text(encoding="utf-8")
+    adr = ADR_004.read_text(encoding="utf-8")
+
+    assert "at most 16" in interfaces
+    assert "home directory itself" in interfaces
+    assert "overlap" in interfaces
+    assert "Proposed" in adr
+    assert "P7-7b" in adr
+    assert "at most 16" in adr
+    assert "home directory itself" in adr
+    assert "Protected-path overlap" in adr

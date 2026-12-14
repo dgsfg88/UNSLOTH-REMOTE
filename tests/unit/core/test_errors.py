@@ -72,6 +72,18 @@ GATEWAY_TOOL_CODES = frozenset(
         "artifact_not_ready",
         "artifact_too_large",
         "artifact_checksum_mismatch",
+        "workspace_root_not_configured",
+        "workspace_path_not_found",
+        "workspace_path_outside_root",
+        "workspace_path_ambiguous",
+        "workspace_path_not_regular",
+        "workspace_path_symlink",
+        "media_too_large",
+        "media_type_rejected",
+        "media_quota_exceeded",
+        "media_disk_full",
+        "storage_busy",
+        "telegram_too_large",
         "studio_unavailable",
         "gateway_shutting_down",
         "internal",
@@ -85,9 +97,42 @@ GATEWAY_TOOL_RETRYABLE = frozenset(
         "pending_limit_reached",
         "telegram_unavailable",
         "artifact_not_ready",
+        "media_quota_exceeded",
+        "media_disk_full",
+        "storage_busy",
         "studio_unavailable",
         "gateway_shutting_down",
         "internal",
+    }
+)
+
+#: The 14 workspace/send codes of INTERFACES §3.7.7 (P7-7b).
+WORKSPACE_SEND_CODES = frozenset(
+    {
+        "workspace_root_not_configured",
+        "workspace_path_not_found",
+        "workspace_path_outside_root",
+        "workspace_path_ambiguous",
+        "workspace_path_not_regular",
+        "workspace_path_symlink",
+        "media_too_large",
+        "media_type_rejected",
+        "media_quota_exceeded",
+        "media_disk_full",
+        "storage_busy",
+        "telegram_unavailable",
+        "telegram_rejected",
+        "telegram_too_large",
+    }
+)
+
+#: Retryable subset of the 14 workspace/send codes.
+WORKSPACE_SEND_RETRYABLE = frozenset(
+    {
+        "media_quota_exceeded",
+        "media_disk_full",
+        "storage_busy",
+        "telegram_unavailable",
     }
 )
 
@@ -119,7 +164,17 @@ MAPPED_CODES = frozenset(
         "telegram_unavailable",
         "telegram_rejected",
         "telegram_rate_limited",
+        "telegram_too_large",
         "media_too_large",
+        "media_type_rejected",
+        "media_quota_exceeded",
+        "media_disk_full",
+        "workspace_root_not_configured",
+        "workspace_path_not_found",
+        "workspace_path_outside_root",
+        "workspace_path_ambiguous",
+        "workspace_path_not_regular",
+        "workspace_path_symlink",
         "unknown_approval",
         "unknown_question",
         "approval_expired",
@@ -150,13 +205,13 @@ FORBIDDEN_SENTENCE_FRAGMENTS = (
 
 
 # --------------------------------------------------------------------------- #
-# Taxonomy shape: 49 rows / 51 codes (F-5)
+# Taxonomy shape: 56 rows / 58 codes (F-5 + P7-7b workspace/send codes)
 # --------------------------------------------------------------------------- #
 
 
-def test_registry_covers_51_unique_codes() -> None:
-    assert len(ALL_ERROR_CODES) == 51
-    assert len(set(ALL_ERROR_CODES)) == 51
+def test_registry_covers_58_unique_codes() -> None:
+    assert len(ALL_ERROR_CODES) == 58
+    assert len(set(ALL_ERROR_CODES)) == 58
     assert set(ALL_ERROR_CODES) == set(ERROR_SPECS)
     assert tuple(ERROR_SPECS) == ALL_ERROR_CODES
 
@@ -184,14 +239,14 @@ def test_family_composition_matches_the_doc() -> None:
         "auth": 6,
         "policy": 5,
         "studio": 9,
-        "telegram": 5,
-        "media": 9,
+        "telegram": 6,
+        "media": 15,
         "reservation": 3,
         "storage": 5,
         "audit": 1,
         "internal": 1,
     }
-    assert sum(counts.values()) == 51
+    assert sum(counts.values()) == 58
 
 
 def test_config_codes_match_the_config_module() -> None:
@@ -216,7 +271,7 @@ def test_retryable_matrix_is_exact() -> None:
     retryable = {code for code, spec in ERROR_SPECS.items() if spec.retryable}
     assert retryable == RETRYABLE_CODES
     terminal = set(ALL_ERROR_CODES) - retryable
-    assert len(terminal) == 36
+    assert len(terminal) == 43
 
 
 @pytest.mark.parametrize("code", sorted(ALL_ERROR_CODES))
@@ -372,7 +427,25 @@ def test_error_for_returns_a_plain_taxonomy_error() -> None:
 
 def test_gateway_vocabulary_matches_the_doc() -> None:
     assert GATEWAY_CODES == GATEWAY_TOOL_CODES
-    assert len(GATEWAY_CODES) == 15
+    assert len(GATEWAY_CODES) == 27
+
+
+def test_workspace_send_codes_are_registered_and_direct_mapping() -> None:
+    assert WORKSPACE_SEND_CODES <= set(ERROR_SPECS)
+    assert WORKSPACE_SEND_CODES <= GATEWAY_CODES
+    for code in sorted(WORKSPACE_SEND_CODES):
+        spec = ERROR_SPECS[code]
+        assert spec.retryable is (code in WORKSPACE_SEND_RETRYABLE), code
+        assert gateway_code_for(code) == code
+        tool_error = to_tool_error(error_for(code))
+        assert tool_error.code == code
+        assert tool_error.retryable is spec.retryable
+        assert tool_error.message == error_for(code).user_message
+        assert len(tool_error.message) <= MAX_USER_MESSAGE_CHARS
+        assert "/" not in tool_error.message and "\\" not in tool_error.message
+        assert (
+            "workspace_roots" not in tool_error.message or code == "workspace_root_not_configured"
+        )
 
 
 def test_only_the_mapped_codes_map_to_a_tool_code() -> None:

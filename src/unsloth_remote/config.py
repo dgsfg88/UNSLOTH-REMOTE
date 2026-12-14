@@ -371,6 +371,61 @@ _WORKSPACE_ROOT_DEVICE_NAMES: Final[frozenset[str]] = frozenset(
     + [f"COM{i}" for i in range(1, 10)]
     + [f"LPT{i}" for i in range(1, 10)]
 )
+_MAX_WORKSPACE_ROOTS: Final[int] = 16
+
+
+def _resolved_path(path: Path) -> Path:
+    """Resolve a configuration path for overlap checks; existence is not required.
+
+    Args:
+        path: an absolute or relative path (relative paths resolve against cwd via
+            :meth:`Path.resolve`).
+
+    Returns:
+        The resolved :class:`Path`. ``strict=False`` means a missing directory is
+        normalised lexically without raising.
+
+    Failure modes: falls back to :func:`os.path.abspath` when the platform refuses
+    resolution (``OSError``/``RuntimeError``); never raises.
+    """
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(os.path.abspath(str(path)))
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    """Report whether two resolved paths overlap (equal, ancestor or descendant).
+
+    Args:
+        first: resolved path (for example a workspace root).
+        second: resolved path (for example ``app.data_dir``).
+
+    Returns:
+        ``True`` when one path is equal to or contained in the other; ``False``
+        otherwise (including across drives on Windows, where ``commonpath`` raises).
+
+    Failure modes: none; paths need not exist.
+    """
+    first_key = os.path.normcase(str(_resolved_path(first)))
+    second_key = os.path.normcase(str(_resolved_path(second)))
+    try:
+        common = os.path.commonpath([first_key, second_key])
+    except ValueError:
+        return False
+    return common in {first_key, second_key}
+
+
+def _same_path(first: Path, second: Path) -> bool:
+    """Report whether two paths resolve to the same location (case-normalised).
+
+    Inputs: two paths; neither needs to exist.
+    Outputs: ``True`` when the resolved, case-normalised paths are equal.
+    Failure modes: none.
+    """
+    return os.path.normcase(str(_resolved_path(first))) == os.path.normcase(
+        str(_resolved_path(second))
+    )
 
 
 def _default_workspace_roots() -> list[Path]:
@@ -399,8 +454,9 @@ def _validate_workspace_root(raw: Any, index: int) -> Path:
     Raises:
         ValueError: the entry is not a path, is empty, is ``.``, contains NUL or ``..``,
             is a UNC/device path, contains a Windows ADS/drive-relative colon, names a
-            Windows device, has an unexpandable ``~``, or expands to a relative path that
-            cannot be made absolute. Messages name only the field index, never the path.
+            Windows device, has an unexpandable ``~``, expands to a relative path that
+            cannot be made absolute, is a filesystem/drive root, or is the user's home
+            directory itself. Messages name only the field index, never the path.
     """
     field = f"media.workspace_roots[{index}]"
     if isinstance(raw, Path):
@@ -441,7 +497,12 @@ def _validate_workspace_root(raw: Any, index: int) -> Path:
         raise ValueError(f"{field} contains an unexpanded '~' home reference")
     if not expanded.is_absolute():
         expanded = Path.cwd() / expanded
-    return Path(os.path.abspath(str(expanded)))
+    candidate = Path(os.path.abspath(str(expanded)))
+    if candidate.parent == candidate:
+        raise ValueError(f"{field} must not be a filesystem root or drive root")
+    if _same_path(candidate, Path.home()):
+        raise ValueError(f"{field} must not be the user's home directory itself")
+    return candidate
 
 
 def _validate_workspace_roots(value: Any) -> list[Path]:
@@ -450,17 +511,20 @@ def _validate_workspace_roots(value: Any) -> list[Path]:
     Args:
         value: the raw list from YAML/env or the default factory. An empty list is legal
             and disables workspace file ingress (the tool reports
-            ``workspace_root_not_configured``).
+            ``workspace_root_not_configured``); at most 16 entries are accepted.
 
     Returns:
         A new list of validated absolute :class:`Path` entries.
 
     Raises:
-        ValueError: the value is not a list/tuple, or any entry fails
-            :func:`_validate_workspace_root`. Messages never contain a path value.
+        ValueError: the value is not a list/tuple, has more than 16 entries, or any
+            entry fails :func:`_validate_workspace_root`. Messages never contain a path
+            value.
     """
     if not isinstance(value, (list, tuple)):
         raise ValueError("media.workspace_roots must be a list of paths")
+    if len(value) > _MAX_WORKSPACE_ROOTS:
+        raise ValueError("media.workspace_roots must contain at most 16 entries")
     return [_validate_workspace_root(item, index) for index, item in enumerate(value)]
 
 
@@ -1437,7 +1501,60 @@ def _check_gateway(gateway: GatewaySettings, app: AppSettings) -> None:
         )
 
 
-def _check_media(media: MediaSettings, app: AppSettings, cwd: Path) -> None:
+def _check_workspace_roots(
+    media: MediaSettings,
+    app: AppSettings,
+    security: SecuritySettings,
+    cwd: Path,
+    config_path: Path | None,
+) -> None:
+    """Reject workspace roots that overlap protected state or secrets (P7-7b).
+
+    Args:
+        media: validated media settings carrying ``workspace_roots``.
+        app: validated app paths (``data_dir``, ``secrets_dir``, ``log_dir``).
+        security: validated security paths (secret file, audit directory).
+        cwd: working directory for relative paths.
+        config_path: the configuration file selected for this load, or ``None`` when
+            not known (protected even when the file does not exist yet).
+
+    Returns:
+        ``None`` when every root is disjoint from every protected path.
+
+    Raises:
+        ConfigError: ``config_invalid`` naming ``media.workspace_roots`` when a root
+            equals, contains or is contained in a protected path. The message names
+            the protected label only, never either path value.
+    """
+    if not media.workspace_roots:
+        return
+    protected: list[tuple[str, Path]] = [
+        ("app.data_dir", app.data_dir),
+        ("app.secrets_dir", app.secrets_dir),
+        ("app.log_dir", app.log_dir),
+        ("security.secret_file", security.secret_file),
+        ("security.audit_dir", security.audit_dir),
+    ]
+    if config_path is not None:
+        protected.append(("the config file", config_path))
+    for index, root in enumerate(media.workspace_roots):
+        resolved_root = _resolved_path(_absolute(root, cwd))
+        for label, protected_path in protected:
+            resolved_protected = _resolved_path(_absolute(protected_path, cwd))
+            if _paths_overlap(resolved_root, resolved_protected):
+                raise _invalid(
+                    "media.workspace_roots",
+                    f"entry {index} must not overlap {label}",
+                )
+
+
+def _check_media(
+    media: MediaSettings,
+    app: AppSettings,
+    security: SecuritySettings,
+    cwd: Path,
+    config_path: Path | None,
+) -> None:
     """Keep media directories under ``app.data_dir`` and out of the system temp dir."""
     if not _is_within(media.root, app.data_dir, cwd):
         raise _invalid("media.root", "must be inside app.data_dir")
@@ -1451,6 +1568,7 @@ def _check_media(media: MediaSettings, app: AppSettings, cwd: Path) -> None:
         )
     if _absolute(media.root, cwd) == _absolute(media.tmp_root, cwd):
         raise _invalid("media.tmp_root", "must differ from media.root")
+    _check_workspace_roots(media, app, security, cwd, config_path)
 
 
 def _check_security(security: SecuritySettings, app: AppSettings, cwd: Path) -> None:
@@ -1472,12 +1590,14 @@ def _check_logging(logging_settings: LoggingSettings, app: AppSettings, cwd: Pat
         raise _invalid("logging.format", "must be 'json' in prod (structured logging is mandatory)")
 
 
-def _finalize(settings: Settings, *, cwd: Path) -> None:
+def _finalize(settings: Settings, *, cwd: Path, config_path: Path | None = None) -> None:
     """Run every cross-field and safety rule that Pydantic cannot express alone.
 
     Args:
         settings: the freshly validated tree.
         cwd: working directory used to resolve relative paths.
+        config_path: the configuration file selected for this load; protected against
+            workspace-root overlap even when it does not exist yet.
 
     Raises:
         ConfigError: the first violated rule, with its §4.4.2 code and the field name.
@@ -1488,7 +1608,7 @@ def _finalize(settings: Settings, *, cwd: Path) -> None:
     _check_telegram(settings.telegram)
     _check_studio(settings.studio)
     _check_gateway(settings.gateway, settings.app)
-    _check_media(settings.media, settings.app, cwd)
+    _check_media(settings.media, settings.app, settings.security, cwd, config_path)
     _check_security(settings.security, settings.app, cwd)
     _check_logging(settings.logging, settings.app, cwd)
 
@@ -1557,7 +1677,7 @@ def load_settings(
     except ValidationError as exc:
         raise _config_error_from_validation(exc) from None
 
-    _finalize(settings, cwd=cwd)
+    _finalize(settings, cwd=cwd, config_path=path)
     return settings
 
 

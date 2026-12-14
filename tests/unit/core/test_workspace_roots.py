@@ -271,3 +271,115 @@ def test_unknown_key_still_rejected(tmp_path: Path) -> None:
 
     assert excinfo.value.code == CONFIG_INVALID
     assert "workspace_rooots" in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
+# Security guardrails (P7-7b)
+# --------------------------------------------------------------------------- #
+
+
+def test_at_most_16_roots_are_accepted(tmp_path: Path) -> None:
+    roots = [str(tmp_path / f"root-{index:02d}") for index in range(16)]
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps(roots)})
+
+    settings = load_settings(env=env)
+
+    assert len(settings.media.workspace_roots) == 16
+
+
+def test_more_than_16_roots_are_rejected(tmp_path: Path) -> None:
+    roots = [str(tmp_path / f"root-{index:02d}") for index in range(17)]
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps(roots)})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert "workspace_roots" in str(excinfo.value)
+    assert "16" in str(excinfo.value)
+
+
+def test_filesystem_or_drive_root_is_rejected(tmp_path: Path) -> None:
+    anchor = Path(tmp_path.anchor)
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(anchor)])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert "workspace_roots" in str(excinfo.value)
+    assert "filesystem root" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("raw", ["~", "{home}"])
+def test_home_directory_itself_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    configured = raw.format(home=str(tmp_path))
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([configured])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert "workspace_roots" in str(excinfo.value)
+    assert "home directory" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("overlap", ["data", "secrets", "logs"])
+def test_root_equal_to_protected_directory_is_rejected(tmp_path: Path, overlap: str) -> None:
+    root = tmp_path / overlap
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(root)])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert excinfo.value.field == "media.workspace_roots"
+    assert "overlap" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
+
+
+def test_root_containing_app_data_dir_is_rejected(tmp_path: Path) -> None:
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(tmp_path)])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert excinfo.value.field == "media.workspace_roots"
+    assert "app.data_dir" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
+
+
+def test_root_inside_app_data_dir_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "data" / "workspace"
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(root)])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert excinfo.value.field == "media.workspace_roots"
+    assert "app.data_dir" in str(excinfo.value)
+
+
+def test_root_containing_missing_config_file_is_rejected(tmp_path: Path) -> None:
+    project = tmp_path / "project-area"
+    env = base_env(
+        tmp_path,
+        **{
+            "UNSLOTH_REMOTE_CONFIG": str(project / "config.yaml"),
+            WORKSPACE_ENV: json.dumps([str(project)]),
+        },
+    )
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert excinfo.value.field == "media.workspace_roots"
+    assert "config file" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)

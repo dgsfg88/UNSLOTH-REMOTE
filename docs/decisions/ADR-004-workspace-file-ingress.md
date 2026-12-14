@@ -96,7 +96,9 @@ Add `media.workspace_roots: list[Path]` to the settings tree (implemented in P7-
 | Property | Frozen rule |
 | --- | --- |
 | Default | `[Path.home() / ".unsloth" / "studio" / "sandbox"]` — the generic Studio sandbox. **The default is computed at runtime from `Path.home()`; no user name or home path is committed** in source, tests or examples. |
-| Multiple roots | Allowed, order preserved. An absolute path may fall under any root; overlapping roots are resolved to the most specific containing root. |
+| Multiple roots | Allowed, order preserved, **at most 16 entries** (P7-7b; more is a config error). An absolute path may fall under any root; overlapping roots are resolved to the most specific containing root. |
+| Disallowed broad roots | A filesystem root / drive root (`/`, `C:\`) and the user's home directory itself are rejected at config time (P7-7b). |
+| Protected-path overlap | A root must not equal, contain or be contained in `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the selected config file (P7-7b). The overlap check uses resolved paths (`strict=False`, existence not required), so a missing protected config file is still protected; missing non-overlapping workspace directories remain allowed. |
 | `~` expansion | String entries are expanded with `expanduser()`; the result must be absolute (a relative entry is resolved against the process working directory at config load, like other configured paths). An unexpanded `~` is a config error. |
 | Missing directories | **Allowed at config time**; existence, directory type and link/reparse checks happen at tool time. A missing sandbox therefore does not stop startup. |
 | Empty list | Allowed; it disables workspace ingress (`workspace_root_not_configured`) without touching the other six tools. |
@@ -272,8 +274,9 @@ only after orchestrator acceptance). It touches:
 - P5-10 (`media-engineer`): implement `WorkspaceFileIngress` / resolver with the pipeline,
   typed errors and tests above.
 - Gateway tool implementation (integration + QA): add `send_workspace_file` to catalogue,
-  handlers, rate-limit sharing, `errors.py` registry update for the new codes, and tests
-  (schema, discovery count 7, error table, no path in logs/errors, retry via `send_file`).
+  handlers, rate-limit sharing, and tests (schema, discovery count 7, error table, no path in
+  logs/errors, retry via `send_file`). P7-7b already added the `ERROR_SPECS`/`GATEWAY_CODES`
+  rows and config guardrails.
 - `security-engineer`: cross-review the containment model and residual risks; update
   `docs/THREAT_MODEL.md`/`docs/SECURITY.md` if conditions are added.
 - `devops-engineer`: add `media.workspace_roots` to `config.example.yaml` and
@@ -288,11 +291,13 @@ only after orchestrator acceptance). It touches:
 - Tool results, errors and logs must contain neither the raw path nor file bytes; only
   `artifact_id`/`sha256`/`size_bytes` and `args_digest`.
 - Every error row in §3.7.7 must be present in `docs/INTERFACES.md` and covered by tests.
-- `errors.py`/`GATEWAY_CODES` must include the new codes before the tool ships; the registry
-  update belongs to the implementing task (not P7-7).
+- `errors.py`/`GATEWAY_CODES` includes the new codes as of P7-7b; config guardrails (max 16
+  roots, no filesystem/drive root, no home itself, no protected-path overlap) are enforced as
+  of P7-7b.
 
 ## Change record
 
 | Date | Change | By |
 | --- | --- | --- |
 | 2026-12-14 | Proposed under P7-7 (ADR-004). Adds the seventh gateway tool `send_workspace_file`, `media.workspace_roots`, server-side containment and the 14-code error contract; records the six → seven tool impact and rejects base64 ingress. Status **Proposed** pending security review and orchestrator acceptance. | `architecture-engineer` |
+| 2026-12-14 | **P7-7b implementation of shared pieces (still Proposed).** Added the 14 workspace/send codes to `errors.py` `ERROR_SPECS`/`GATEWAY_CODES` with ≤300-char messages and retryable flags, and added config guardrails to `media.workspace_roots` (max 16 roots; reject filesystem/drive root and the home directory itself; reject overlap with `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the config file after resolve without requiring existence). Missing non-overlapping directories remain allowed. | `architecture-engineer` |

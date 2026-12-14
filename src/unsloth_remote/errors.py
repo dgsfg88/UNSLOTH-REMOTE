@@ -189,7 +189,7 @@ class ErrorSpec:
 
 
 # --------------------------------------------------------------------------- #
-# §4.4.2 — the complete taxonomy: 49 rows covering 51 codes
+# §4.4.2 — the complete taxonomy: 56 rows covering 58 codes
 # --------------------------------------------------------------------------- #
 
 _SPEC_ROWS: Final[tuple[ErrorSpec, ...]] = (
@@ -419,19 +419,29 @@ _SPEC_ROWS: Final[tuple[ErrorSpec, ...]] = (
         retryable=False,
         user_message_template=("The message could not be rendered. This is a bug; report it."),
     ),
+    ErrorSpec(
+        code="telegram_too_large",
+        family="telegram",
+        retryable=False,
+        user_message_template=(
+            "The file exceeds Telegram's upload limit. Do not retry; tell the owner."
+        ),
+        gateway_code="telegram_too_large",
+    ),
     # ---- media ----------------------------------------------------------- #
     ErrorSpec(
         code="media_too_large",
         family="media",
         retryable=False,
         user_message_template="The file is {size} bytes; the limit is {limit}.",
-        gateway_code="artifact_too_large",
+        gateway_code="media_too_large",
     ),
     ErrorSpec(
         code="media_type_rejected",
         family="media",
         retryable=False,
         user_message_template="That file type is not accepted.",
+        gateway_code="media_type_rejected",
     ),
     ErrorSpec(
         code="media_quarantined",
@@ -444,12 +454,58 @@ _SPEC_ROWS: Final[tuple[ErrorSpec, ...]] = (
         family="media",
         retryable=True,
         user_message_template="The media store is full; clean up and retry.",
+        gateway_code="media_quota_exceeded",
     ),
     ErrorSpec(
         code="media_disk_full",
         family="media",
         retryable=True,
         user_message_template="Not enough disk space; nothing was stored.",
+        gateway_code="media_disk_full",
+    ),
+    ErrorSpec(
+        code="workspace_root_not_configured",
+        family="media",
+        retryable=False,
+        user_message_template=(
+            "No workspace root is configured or usable. Ask the owner to set media.workspace_roots."
+        ),
+        gateway_code="workspace_root_not_configured",
+    ),
+    ErrorSpec(
+        code="workspace_path_not_found",
+        family="media",
+        retryable=False,
+        user_message_template="The workspace file was not found inside the configured root.",
+        gateway_code="workspace_path_not_found",
+    ),
+    ErrorSpec(
+        code="workspace_path_outside_root",
+        family="media",
+        retryable=False,
+        user_message_template="The path is outside the configured workspace roots.",
+        gateway_code="workspace_path_outside_root",
+    ),
+    ErrorSpec(
+        code="workspace_path_ambiguous",
+        family="media",
+        retryable=False,
+        user_message_template="A relative path is ambiguous with multiple workspace roots.",
+        gateway_code="workspace_path_ambiguous",
+    ),
+    ErrorSpec(
+        code="workspace_path_not_regular",
+        family="media",
+        retryable=False,
+        user_message_template="The workspace path is not a regular file.",
+        gateway_code="workspace_path_not_regular",
+    ),
+    ErrorSpec(
+        code="workspace_path_symlink",
+        family="media",
+        retryable=False,
+        user_message_template="The workspace path is a link or reparse point.",
+        gateway_code="workspace_path_symlink",
     ),
     # ---- reservation ----------------------------------------------------- #
     ErrorSpec(
@@ -519,7 +575,7 @@ _SPEC_ROWS: Final[tuple[ErrorSpec, ...]] = (
         family="storage",
         retryable=True,
         user_message_template="Storage is busy; retry in {retry_after}.",
-        gateway_code="internal",
+        gateway_code="storage_busy",
     ),
     ErrorSpec(
         code="storage_corrupt",
@@ -563,10 +619,11 @@ ERROR_SPECS: Final[Mapping[str, ErrorSpec]] = MappingProxyType(
     {spec.code: spec for spec in _SPEC_ROWS}
 )
 
-#: Every application code in registry order; 51 codes over 49 rows (§4.4.2 / F-5).
+#: Every application code in registry order; 58 codes over 56 rows (§4.4.2 / F-5).
 ALL_ERROR_CODES: Final[tuple[str, ...]] = tuple(spec.code for spec in _SPEC_ROWS)
 
-#: §3.14.2 tool-level vocabulary (15 codes). Adding one is a §3 change.
+#: §3.14.2 tool-level vocabulary (27 codes; the 12 v1.1-proposed workspace/send codes
+#: were added under P7-7b/ADR-004). Adding one is a §3 change.
 GATEWAY_CODES: Final[frozenset[str]] = frozenset(
     {
         "invalid_argument",
@@ -581,6 +638,18 @@ GATEWAY_CODES: Final[frozenset[str]] = frozenset(
         "artifact_not_ready",
         "artifact_too_large",
         "artifact_checksum_mismatch",
+        "workspace_root_not_configured",
+        "workspace_path_not_found",
+        "workspace_path_outside_root",
+        "workspace_path_ambiguous",
+        "workspace_path_not_regular",
+        "workspace_path_symlink",
+        "media_too_large",
+        "media_type_rejected",
+        "media_quota_exceeded",
+        "media_disk_full",
+        "storage_busy",
+        "telegram_too_large",
         "studio_unavailable",
         "gateway_shutting_down",
         "internal",
