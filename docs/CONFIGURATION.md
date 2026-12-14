@@ -236,6 +236,48 @@ authentication, the allowlist or the loopback rule.
 | `media.zip_max_total_uncompressed` | `209715200` | 1048576–1073741824 |
 | `media.zip_max_ratio` | `100` | 1–1000 |
 | `media.ffmpeg_path` | `null` | absolute path or `null` |
+| `media.workspace_roots` | `[~/.unsloth/studio/sandbox]` | list of ≤16 directories; empty list disables workspace ingress |
+
+`media.workspace_roots` bounds `send_workspace_file` (ADR-004). When omitted, the
+default is the single generic sandbox `~/.unsloth/studio/sandbox`, computed at
+runtime from your home directory (no user-specific path is stored). `~` is
+expanded and entries resolved to absolute paths; multiple roots are allowed and
+order is preserved. Env override is a JSON list:
+
+```powershell
+$env:UNSLOTH_REMOTE_MEDIA__WORKSPACE_ROOTS = '["C:\\UnslothWorkspace"]'
+```
+
+```bash
+export UNSLOTH_REMOTE_MEDIA__WORKSPACE_ROOTS='["~/unsloth-workspace"]'
+```
+
+Validation and behavior:
+
+- **Max 16 roots.** More is `config_invalid`.
+- **Dangerous ancestors rejected:** a root equal to or an ancestor of home,
+  `~/.unsloth`, `~/.unsloth/studio`, the system temp dir, or (on Windows) the
+  Windows directory, shared `Users` and `Users/Public` is refused. The default
+  Studio sandbox and descendants remain allowed.
+- **Protected-path overlap rejected:** a root must not equal, contain or be
+  contained in `app.data_dir`, `app.secrets_dir`, `app.log_dir`,
+  `security.secret_file`, `security.audit_dir` or the selected config file.
+- **Empty list disables workspace ingress** (`workspace_root_not_configured`)
+  without affecting the other gateway tools. Restart required to change (not
+  hot-reloadable).
+- **Missing roots are allowed at startup** and ignored until a tool call; a root
+  that is missing, not a directory, a symlink/junction or a non-regular file is
+  unusable at tool time. If no root is usable the tool returns
+  `workspace_root_not_configured`.
+- Workspace path values never appear in logs, audit rows, errors or validation
+  messages.
+
+> **Warning — keep roots narrow.** Any regular file under a configured root can
+> be sent to your Telegram by a Studio agent **without a per-file approval**
+> (accepted residual AR-10). Use dedicated directories that hold only files you
+> are happy to move to Telegram — never your home folder, a drive root, a shared
+> or system directory, or a project directory containing `.env`, `.git` or other
+> secrets. Removing a root or setting `workspace_roots: []` is the kill switch.
 
 ### `security`
 

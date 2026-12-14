@@ -95,7 +95,11 @@ Secrets live in the environment or in `secrets/secrets.env` (owner-only ACL,
 git-ignored) — never in `config.yaml`, logs, git or a chat, and a secret-like key
 in the YAML is a startup error. The Telegram allowlist is checked before routing,
 the gateway token is dedicated and rotatable, every service binds `127.0.0.1`, and
-there is no shell execution surface. See [`docs/SECURITY.md`](docs/SECURITY.md).
+there is no shell execution surface. Workspace file ingress (`send_workspace_file`)
+is limited to `media.workspace_roots`, which defaults to the narrow
+`~/.unsloth/studio/sandbox`; configure dedicated directories only, never a home
+or drive root ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §5, ADR-004). See
+[`docs/SECURITY.md`](docs/SECURITY.md).
 
 ## Capabilities (target)
 

@@ -162,6 +162,31 @@ media:
   zip_max_total_uncompressed: 209715200   # 1048576-1073741824
   zip_max_ratio: 100             # 1-1000
   ffmpeg_path: null              # absolute path or null (auto-detect, optional)
+  # Read-only directories Studio agents may read with send_workspace_file
+  # (ADR-004, docs/CONFIGURATION.md §5). Default when omitted: the single
+  # generic Studio sandbox shown below (computed at runtime from your home
+  # directory; no user-specific path is committed). `~` is expanded and
+  # relative entries are resolved to absolute paths. At most 16 entries.
+  # Missing roots are allowed at startup and simply ignored/unusable until a
+  # tool call (then workspace_root_not_configured if none is usable). An empty
+  # list (`workspace_roots: []`) disables workspace ingress without affecting
+  # the other gateway tools. Changes require a restart (not hot-reloadable).
+  # Env override (JSON list):
+  #   UNSLOTH_REMOTE_MEDIA__WORKSPACE_ROOTS='["/path/a","/path/b"]'
+  # Rejected at startup: drive/filesystem roots; roots equal to or ancestors
+  # of home, ~/.unsloth, ~/.unsloth/studio, the system temp dir and (Windows)
+  # the Windows dir, shared Users and Users/Public; any root that equals,
+  # contains or is inside data/, secrets/, logs/, audit or the config file.
+  # Symlink/junction roots, lexical traps (.., NUL, UNC/device, ADS) and
+  # non-regular files are refused at tool time; validation errors never echo a
+  # path. SECURITY: any file under a configured root can be sent to the
+  # owner's Telegram by an agent without per-file approval (accepted residual,
+  # AR-10). Use narrow, dedicated directories — never your home folder, a
+  # drive root, or a project folder containing .env/.git. Workspace paths never
+  # appear in logs, audit rows or errors.
+  workspace_roots:
+    - ~/.unsloth/studio/sandbox
+    # - ~/unsloth-workspace       # optional extra dedicated root (max 16 total)
 
 # ---------------------------------------------------------------------------
 # security — secret file, audit retention, ingress rate limits
