@@ -3,7 +3,7 @@
 Three layers, each with one job:
 
 ``GatewayMCPServer``
-    An :class:`mcp.server.mcpserver.MCPServer` whose tools are the frozen six. It
+    An :class:`mcp.server.mcpserver.MCPServer` whose tools are the frozen seven. It
     overrides ``list_tools`` and ``call_tool`` so discovery is served from the static
     catalogue (§3.3.3) and a call is dispatched through :class:`GatewayRuntime` — the
     SDK's own argument model and tool manager are bypassed, because the frozen schemas
@@ -140,7 +140,7 @@ _CALL_CONTEXT: Final[contextvars.ContextVar[_CallContext | None]] = contextvars.
 
 
 class GatewayMCPServer(MCPServer):
-    """The six-tool MCP server behind :class:`GatewayApp` (§3.5, §3.3.3).
+    """The seven-tool MCP server behind :class:`GatewayApp` (§3.5, §3.3.3).
 
     Args:
         runtime: the tool implementation seam.
@@ -158,7 +158,9 @@ class GatewayMCPServer(MCPServer):
             instructions=(
                 "Communication tools for the owner of this machine: notify, request an "
                 "approval, wait for one, ask a question, send a stored artifact, read "
-                "status. They cannot run commands, read files or change models."
+                "status, or send a regular file inside an owner-configured workspace "
+                "root. They cannot run commands or change models; no tool accepts an "
+                "arbitrary path."
             ),
             # No `subscriptions/listen` stream: we never send a server-initiated message.
             subscriptions=False,
@@ -167,7 +169,7 @@ class GatewayMCPServer(MCPServer):
         _restrict_to_tools(self)
 
     async def list_tools(self) -> list[WireTool]:
-        """Return the frozen six-tool catalogue (§3.7).
+        """Return the frozen seven-tool catalogue (§3.7).
 
         Inputs: none. Outputs: a shallow copy of
         :data:`unsloth_remote.mcp.catalog.TOOLS` — constants, so there is no database
@@ -197,7 +199,7 @@ class GatewayMCPServer(MCPServer):
             was delivered and nothing can be concluded.
 
         Failure modes: raises :class:`mcp.shared.exceptions.MCPError` with ``-32602`` for
-        a name outside the closed six (an unknown tool is a protocol error, never an
+        a name outside the closed seven (an unknown tool is a protocol error, never an
         ``isError`` result the model could probe with), and lets the SDK convert any
         unexpected exception into a logged, generic failure.
         """

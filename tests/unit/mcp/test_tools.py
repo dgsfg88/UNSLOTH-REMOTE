@@ -1,4 +1,4 @@
-"""The six frozen tools: success paths, refusals, blocking and error mapping (§3.5-§3.14)."""
+"""The seven frozen tools: success paths, refusals, blocking and error mapping (§3.5-§3.14)."""
 
 from __future__ import annotations
 

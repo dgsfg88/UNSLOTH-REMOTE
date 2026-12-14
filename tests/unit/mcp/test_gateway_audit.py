@@ -55,6 +55,9 @@ _ALLOWED_FIELDS: dict[str, frozenset[str]] = {
             "question_id",
             "notification_id",
             "send_id",
+            "artifact_id",
+            "sha256",
+            "size_bytes",
         }
     ),
 }

@@ -12,9 +12,11 @@ decision cannot reset them.
 This module keeps only the genuinely process-local controls:
 
 * the per-tool and global request-rate windows (§3.5, §3.17) — short-window flood
-  protection, not a record-volume cap;
-* the server-wide blocking-wait permit (``gateway.max_concurrent_waits``, §3.13);
-* the ``notify_user``/``send_file`` dedupe caches;
+  protection, not a record-volume cap; ``send_workspace_file`` shares the
+  ``send_file`` bucket (§3.7.7, ADR-004);
+* the server-wide blocking-wait permit (``gateway.max_concurrent_waits``, §3.13) and
+  the fixed workspace-ingest permit (one whole-file read at a time, C6);
+* the ``notify_user``/``send_file``/``send_workspace_file`` dedupe caches;
 * best-effort pending counters for the process (§3.13 / ``get_status``).
 
 The pending counters are a *non-authoritative* UI hint: a decision or expiry
@@ -35,7 +37,16 @@ from unsloth_remote.ports import Clock
 
 from .limits import ConcurrencyGate, DedupeCache, PendingCounters, RateWindow
 
-__all__ = ["GatewayState"]
+__all__ = ["WORKSPACE_INGEST_CONCURRENCY", "GatewayState"]
+
+#: C6: at most one workspace ingest reads a whole file into memory at a time. One
+#: resolver call buffers at most ``min(media.max_upload_bytes, gateway.max_artifact_bytes,
+#: 50 MiB)`` bytes (≤ 50 MiB), so the process-wide workspace buffer is bounded too.
+WORKSPACE_INGEST_CONCURRENCY: int = 1
+
+#: §3.7.7: ``send_workspace_file`` shares the ``send_file`` 10/min bucket; no new
+#: gateway rate-limit key exists.
+_RATE_LIMIT_BUCKETS: dict[str, str] = {"send_workspace_file": "send_file"}
 
 
 class GatewayState:
@@ -59,6 +70,7 @@ class GatewayState:
         "send_dedupe",
         "settings",
         "waits",
+        "workspace_ingest",
     )
 
     def __init__(self, settings: GatewaySettings, clock: Clock) -> None:
@@ -67,6 +79,7 @@ class GatewayState:
         self.clock = clock
         self.counters = PendingCounters()
         self.waits = ConcurrencyGate(settings.max_concurrent_waits)
+        self.workspace_ingest = ConcurrencyGate(WORKSPACE_INGEST_CONCURRENCY)
         limits = settings.rate_limits
         self._per_tool: dict[str, RateWindow] = {
             "notify_user": RateWindow(limits.notify_user),
@@ -92,7 +105,8 @@ class GatewayState:
         """Charge one request against the per-tool and global windows.
 
         Args:
-            tool: one of the six tool names.
+            tool: one of the seven tool names. ``send_workspace_file`` charges the
+                ``send_file`` bucket (shared 10/min, §3.7.7).
             now: a monotonic reading in seconds.
 
         Returns:
@@ -104,7 +118,8 @@ class GatewayState:
         global_retry = self._global.take(now)
         if global_retry is not None:
             return global_retry
-        window = self._per_tool.get(tool)
+        bucket = _RATE_LIMIT_BUCKETS.get(tool, tool)
+        window = self._per_tool.get(bucket)
         if window is None:
             return None
         return window.take(now)
@@ -128,3 +143,18 @@ class GatewayState:
         self.waits.release()
         if self.counters.waits > 0:
             self.counters.waits -= 1
+
+    def begin_workspace_ingest(self) -> bool:
+        """Take the single workspace-ingest permit (C6 memory bound).
+
+        Returns:
+            ``True`` when the caller may read a workspace file, ``False`` when another
+            ingest is reading one (the handler answers ``storage_busy`` with
+            ``retry_after_s: 5`` and touches no file).
+        Failure modes: none.
+        """
+        return self.workspace_ingest.try_acquire()
+
+    def end_workspace_ingest(self) -> None:
+        """Return the workspace-ingest permit. Never raises; clamps at zero."""
+        self.workspace_ingest.release()

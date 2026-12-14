@@ -1,13 +1,17 @@
 """Injected service bundle for the gateway tools (§3.18, §4.2.3).
 
 The gateway never sends anything itself: it resolves a tool call into a request
-against one of five ports and awaits a receipt (§3.18). This module is that bundle,
-plus the small amount of glue the composition root needs to wire it.
+against one of its injected ports and awaits a receipt (§3.18). This module is that
+bundle, plus the small amount of glue the composition root needs to wire it.
 
 The bundle is deliberately **one object**: a handler cannot reach a Telegram client,
-a model, a database or the filesystem from here — only the five communication seams
-and the owner chat id. That is the structural half of "no shell, no model control, no
-arbitrary path" (§1.1, §3.16), and it is why the tool tests can run with fakes only.
+a model, a database or the filesystem from here — only the six communication seams
+(including the workspace ingress resolver) and the owner chat id. That is the
+structural half of "no shell, no model control, no arbitrary path" (§1.1, §3.16), and
+it is why the tool tests can run with fakes only. The workspace seam is the single
+controlled exception of v1.1: ``send_workspace_file`` may ask it to read a regular file
+inside an owner-configured root, and the resolver — never the gateway — performs the
+containment and read (§3.7.7, ADR-004).
 
 Task P7-4c adds two structural backend protocols (:class:`ApprovalBackend` and
 :class:`QuestionBackend`). They extend the frozen ``ApprovalPort``/``QuestionPort``
@@ -25,13 +29,15 @@ same surface.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol
 
+from unsloth_remote.errors import error_for
 from unsloth_remote.ports import (
     ApprovalPort,
     ArtifactEgressPort,
     DeliveryStatus,
+    MediaRecord,
     NotificationPort,
     QuestionPort,
     StatusPort,
@@ -42,7 +48,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only; the services are injected a
     from unsloth_remote.security.questions import QuestionDraft, QuestionOpened
     from unsloth_remote.storage import ApprovalRecord, QuestionRecord
 
-__all__ = ["ApprovalBackend", "GatewayServices", "QuestionBackend"]
+__all__ = ["ApprovalBackend", "GatewayServices", "QuestionBackend", "WorkspaceIngressPort"]
 
 
 class ApprovalBackend(ApprovalPort, Protocol):
@@ -170,9 +176,46 @@ class QuestionBackend(QuestionPort, Protocol):
         ...
 
 
+class WorkspaceIngressPort(Protocol):
+    """The workspace resolver/ingest slice ``send_workspace_file`` relies on (§3.7.7).
+
+    ``media.workspace.WorkspaceFileIngress`` satisfies this structurally: the gateway
+    forwards the untrusted path string and never opens, resolves or lists a file
+    itself. The resolver validates roots, containment, links and type, reads one
+    descriptor with a hard cap, and commits a ready artifact (ADR-004 §3).
+    """
+
+    async def ingest(self, path: str) -> MediaRecord:
+        """Resolve, validate and store one file inside an owner-configured root.
+
+        Inputs: the model-supplied path (absolute, or relative with exactly one root).
+        Outputs: the stored :class:`~unsloth_remote.ports.MediaRecord` (``ready``).
+        Failure modes: raises :class:`~unsloth_remote.errors.UnslothRemoteError` with
+        one of the frozen workspace/media ingest codes; never echoes a path or bytes.
+        """
+        ...
+
+
+class _UnavailableWorkspaceIngress:
+    """Fail-closed default used until P7-9 injects the real resolver.
+
+    Construction of :class:`GatewayServices` without an explicit workspace port still
+    succeeds (existing callers in earlier phases keep working), but
+    ``send_workspace_file`` then answers ``workspace_root_not_configured`` and never
+    touches the filesystem.
+    """
+
+    async def ingest(self, path: str) -> MediaRecord:
+        """Always fail closed with the frozen pre-ingest code. Never touches a file."""
+        raise error_for(
+            "workspace_root_not_configured",
+            message="workspace ingress is not wired",
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class GatewayServices:
-    """Everything the six tools may talk to (§3.12, §3.18).
+    """Everything the seven tools may talk to (§3.12, §3.18).
 
     Attributes:
         owner_chat_id: the single owner Telegram chat every delivery targets. Studio
@@ -183,12 +226,17 @@ class GatewayServices:
         approval: ``request_approval``/``wait_for_approval`` backend
             (``security.approvals.ApprovalService``, P7-2).
         question: ``ask_user`` backend (``security.questions.QuestionService``, P7-2).
-        artifact: ``send_file`` egress (``media/egress.py``, P5-8).
+        artifact: ``send_file``/``send_workspace_file`` egress (``media/egress.py``, P5-8).
         status: ``get_status`` snapshot (``mcp/status.py`` by default).
+        workspace: ``send_workspace_file`` resolver/ingest seam
+            (``media.workspace.WorkspaceFileIngress``, P7-9). The default fails closed
+            with ``workspace_root_not_configured`` so an unwired gateway never reads a
+            file.
 
     Failure modes: none; the bundle is a frozen value and performs no I/O. A port that
     is missing is a construction error (``TypeError``), never a late ``AttributeError``
-    inside a tool call.
+    inside a tool call; the workspace seam has a fail-closed default only to keep the
+    pre-P7-9 composition root bootable.
     """
 
     owner_chat_id: int
@@ -197,3 +245,4 @@ class GatewayServices:
     question: QuestionBackend
     artifact: ArtifactEgressPort
     status: StatusPort
+    workspace: WorkspaceIngressPort = field(default_factory=_UnavailableWorkspaceIngress)

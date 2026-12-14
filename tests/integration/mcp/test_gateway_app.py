@@ -271,7 +271,7 @@ async def test_healthz_reports_only_liveness_and_needs_no_token() -> None:
     body = response.json()
     assert set(body) == {"status", "gateway_version", "uptime_s", "tools"}
     assert body["status"] == "ok"
-    assert body["tools"] == 6
+    assert body["tools"] == 7
     assert isinstance(body["uptime_s"], int)
 
 
@@ -504,7 +504,7 @@ async def test_a_notification_is_acknowledged_with_202_and_no_body() -> None:
     assert response.content == b""
 
 
-async def test_a_real_client_discovers_six_tools_with_their_schemas() -> None:
+async def test_a_real_client_discovers_seven_tools_with_their_schemas() -> None:
     """§3.3.3: only ``tools`` is advertised; the frozen capability set is exact."""
     async with gateway_app(runtime=make_runtime(), token=TOKEN) as (_client, app):
         async with mcp_session(app) as session:
@@ -517,6 +517,7 @@ async def test_a_real_client_discovers_six_tools_with_their_schemas() -> None:
         "ask_user",
         "send_file",
         "get_status",
+        "send_workspace_file",
     ]
     notify = listed.tools[0]
     assert notify.input_schema["additionalProperties"] is False

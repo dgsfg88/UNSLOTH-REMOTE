@@ -39,6 +39,7 @@ from unsloth_remote.ports import (
     ApprovalRequest,
     ApprovalState,
     ArtifactEgressPort,
+    ArtifactState,
     CardReceipt,
     Decision,
     DeliveryStatus,
@@ -47,6 +48,7 @@ from unsloth_remote.ports import (
     GatewayStatusStudio,
     GatewayStatusTelegram,
     MediaKind,
+    MediaRecord,
     NotificationPort,
     NotifyReceipt,
     NotifyRequest,
@@ -73,6 +75,7 @@ __all__ = [
     "FakeNotificationPort",
     "FakeQuestionPort",
     "FakeStatusPort",
+    "FakeWorkspaceIngress",
     "RecordingAudit",
     "app_from_runtime",
     "captured_logs",
@@ -769,6 +772,58 @@ class FakeArtifactPort(ArtifactEgressPort):
         )
 
 
+class FakeWorkspaceIngress:
+    """Records ``send_workspace_file`` ingest calls and returns a scripted record.
+
+    It mirrors the media resolver's observable contract: an optional scripted error
+    code or exception, and a ready :class:`~unsloth_remote.ports.MediaRecord` whose
+    metadata is exposed to the handler. ``calls`` proves zero filesystem access on
+    every schema/caption/caption-secret failure (``calls == []``).
+    """
+
+    def __init__(
+        self,
+        *,
+        error_code: str | None = None,
+        raises: bool = False,
+        artifact_id: str | None = None,
+        sha256: str = "b" * 64,
+        size_bytes: int = 2_048,
+        kind: MediaKind = MediaKind.image,
+        state: ArtifactState = ArtifactState.ready,
+        display_name: str | None = None,
+    ) -> None:
+        self.calls: list[str] = []
+        self._error_code = error_code
+        self._raises = raises
+        self._artifact_id = artifact_id or valid_artifact_id("workspaceartifact00001")
+        self._sha256 = sha256
+        self._size_bytes = size_bytes
+        self._kind = kind
+        self._state = state
+        self._display_name = display_name
+
+    async def ingest(self, path: str) -> MediaRecord:
+        """Record the path and return the scripted record or raise."""
+        self.calls.append(path)
+        if self._raises:
+            raise RuntimeError("workspace resolver exploded")
+        if self._error_code is not None:
+            raise UnslothRemoteError(self._error_code, message="scripted workspace refusal")
+        return MediaRecord(
+            artifact_id=self._artifact_id,
+            sha256=self._sha256,
+            size_bytes=self._size_bytes,
+            detected_mime="image/png",
+            declared_mime=None,
+            kind=self._kind,
+            state=self._state,
+            display_name=self._display_name,
+            created_at=FAKE_NOW,
+            expires_at=None,
+        )
+
+
 class FakeStatusPort(StatusPort):
     """Returns a fixed snapshot, optionally raising to prove ``get_status`` degrades."""
 
@@ -820,6 +875,7 @@ def make_services(
         "question": FakeQuestionPort(clock=clock, settings=settings),
         "artifact": FakeArtifactPort(),
         "status": FakeStatusPort(),
+        "workspace": FakeWorkspaceIngress(),
     }
     base.update(overrides)
     return GatewayServices(**base)

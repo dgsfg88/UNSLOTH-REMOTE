@@ -1,7 +1,7 @@
 """Discovery through a real MCP client (§3.3.3, §3.5, §3.7, H-4).
 
 ``initialize`` and ``tools/list`` are the two calls Studio makes inside an 8 s probe
-budget, and a failure costs the owner all six tools for 60 s. These tests therefore use
+budget, and a failure costs the owner all seven tools for 60 s. These tests therefore use
 the real ``mcp`` streamable-HTTP client over a real loopback listener and assert the
 frozen payload **and** the availability properties: static (no port I/O), constant-time
 and exempt from every volume control. The last test also closes **O-1** — whether the
@@ -40,7 +40,7 @@ STUDIO_PROBE_BUDGET_S = 8.0
 FROZEN_CAPABILITIES = {"tools": {"listChanged": False}}
 
 
-async def test_a_real_client_initializes_and_lists_exactly_the_six_frozen_tools() -> None:
+async def test_a_real_client_initializes_and_lists_exactly_the_seven_frozen_tools() -> None:
     async with running_gateway() as gateway:
         async with mcp_session(gateway) as session:
             listed = await session.list_tools()
@@ -228,13 +228,13 @@ async def test_tools_list_still_answers_while_a_tool_call_is_blocked() -> None:
             blocked_result = await blocked
 
     assert listing.status_code == 200
-    assert len(listing.json()["result"]["tools"]) == 6
+    assert len(listing.json()["result"]["tools"]) == 7
     assert elapsed < 1.0
     assert blocked_result.json()["result"]["structuredContent"]["status"] == "approved"
 
 
 async def test_a_second_session_sees_the_same_catalogue_and_no_session_state() -> None:
-    """Sessions are serialization only (§3.2.4): a second client sees the same six."""
+    """Sessions are serialization only (§3.2.4): a second client sees the same seven."""
     async with running_gateway() as gateway:
         async with mcp_session(gateway) as first:
             first_names = [tool.name for tool in (await first.list_tools()).tools]

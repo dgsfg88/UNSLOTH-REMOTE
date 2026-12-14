@@ -1,6 +1,7 @@
 """The frozen gateway tool catalogue (``docs/INTERFACES.md`` §3.5, §3.7).
 
-Six communication-only tools, and the set is closed: adding one requires a new ADR
+Seven tools (six communication-only tools plus the v1.1 read-only workspace ingress
+``send_workspace_file``, ADR-004), and the set is closed: adding one requires a new ADR
 (ADR-002 §3, §1.1). The schemas below are copied field-for-field from §3.7 and are
 **flat** on purpose — no ``$ref``, no ``oneOf``/``anyOf``, no nested object except the
 string array in ``ask_user.options`` — because Studio forwards ``inputSchema``
@@ -45,13 +46,14 @@ TOOL_NAMES: Final[tuple[str, ...]] = (
     "ask_user",
     "send_file",
     "get_status",
+    "send_workspace_file",
 )
 
 #: ``_meta`` carried by every tool (§3.3.3, §3.6.1). A fresh dict per tool is not
 #: needed: :data:`TOOLS` is read-only by convention and pydantic copies on dump.
 CARD_VISIBILITY_META: Final[dict[str, Any]] = {"ui": {"visibility": ["model"]}}
 
-#: Frozen descriptions (§3.7.1-§3.7.6). These are the model's only instructions on
+#: Frozen descriptions (§3.7.1-§3.7.7). These are the model's only instructions on
 #: when to call each tool, so they are part of the contract.
 DESCRIPTIONS: Final[MappingProxyType[str, str]] = MappingProxyType(
     {
@@ -79,12 +81,20 @@ DESCRIPTIONS: Final[MappingProxyType[str, str]] = MappingProxyType(
         "send_file": (
             "Send a file that already exists in the artifact store to the owner's "
             "Telegram. You must pass the artifact_id you received from the media "
-            "pipeline; paths are not accepted."
+            "pipeline; paths are not accepted. For a local file inside a configured "
+            "workspace root, use send_workspace_file instead."
         ),
         "get_status": (
             "Read-only health snapshot: is the gateway up, is Telegram reachable, is "
             "Studio reachable, how many approvals/questions are pending. Use it before "
             "telling the owner something is broken."
+        ),
+        "send_workspace_file": (
+            "Send a local regular file that resides inside an owner-configured "
+            "workspace root to the owner's Telegram. Pass an absolute path, or a "
+            "relative path only when exactly one root is configured. Directories, links "
+            "and files outside the roots are refused. Use send_file for artifacts "
+            "already in the store."
         ),
     }
 )
@@ -272,6 +282,37 @@ SCHEMAS: Final[MappingProxyType[str, MappingProxyType[str, Any]]] = MappingProxy
         "get_status": MappingProxyType(
             {"type": "object", "additionalProperties": False, "properties": {}}
         ),
+        "send_workspace_file": MappingProxyType(
+            {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["path"],
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096,
+                        "description": (
+                            "Absolute path, or a path relative to the single configured "
+                            "workspace root. No glob, no URL, no directory, no '~' expansion."
+                        ),
+                    },
+                    "caption": {
+                        "type": "string",
+                        "maxLength": 1000,
+                        "description": (
+                            "Optional caption, plain text. It is scanned for secret "
+                            "shapes like every other outbound string."
+                        ),
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["image", "document", "audio", "video", "other"],
+                        "description": ("Advisory hint only. The stored detected kind wins."),
+                    },
+                },
+            }
+        ),
     }
 )
 
@@ -306,6 +347,6 @@ def tool_names() -> tuple[str, ...]:
     """Return the closed set of permitted tool names (§3.5, §3.16).
 
     Inputs: none. Outputs: :data:`TOOL_NAMES`. Failure modes: none. Used for the tool
-    allowlist check and by the release-check ``grep`` for exactly six names.
+    allowlist check and by the release-check ``grep`` for exactly seven names.
     """
     return TOOL_NAMES

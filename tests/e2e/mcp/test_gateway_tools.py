@@ -32,7 +32,7 @@ from unsloth_remote.mcp import catalog
 
 pytestmark = pytest.mark.e2e
 
-#: Minimal valid approval arguments for the six-tool acceptance probe.
+#: Minimal valid approval arguments for the seven-tool acceptance probe.
 APPROVAL_ARGS = {"action": "Delete 3 old checkpoints", "summary": "Frees 12 GB."}
 
 #: The frozen first words of a model-facing text block (§3.6.1 rule 3).
@@ -414,22 +414,25 @@ async def test_invalid_arguments_name_the_offending_field(
     assert gateway.services.question.records == ()
 
 
-async def test_all_six_frozen_tools_are_callable_through_a_real_client() -> None:
-    """The acceptance sentence: a real MCP client discovers *and calls* the six tools."""
+async def test_all_seven_frozen_tools_are_callable_through_a_real_client() -> None:
+    """The acceptance sentence: a real MCP client discovers *and calls* the seven tools."""
     approval = FakeApprovalPort(block=False)
     question = FakeQuestionPort(block=False)
     services = make_services(approval=approval, question=question)
     async with running_gateway(services=services) as gateway:
         async with mcp_session(gateway) as session:
-            notified = await session.call_tool("notify_user", {"message": "Six-tool probe."})
+            notified = await session.call_tool("notify_user", {"message": "Seven-tool probe."})
             requested = await session.call_tool("request_approval", dict(APPROVAL_ARGS))
             requested_structured = dict(requested.structured_content or {})
             waited = await session.call_tool(
                 "wait_for_approval", {"approval_id": requested_structured["approval_id"]}
             )
-            asked = await session.call_tool("ask_user", {"question": "Six-tool probe?"})
+            asked = await session.call_tool("ask_user", {"question": "Seven-tool probe?"})
             sent = await session.call_tool("send_file", {"artifact_id": valid_artifact_id()})
             status = await session.call_tool("get_status", {})
+            workspace_sent = await session.call_tool(
+                "send_workspace_file", {"path": "C:\\workspace\\probe.png"}
+            )
 
     results = {
         "notify_user": notified,
@@ -438,6 +441,7 @@ async def test_all_six_frozen_tools_are_callable_through_a_real_client() -> None
         "ask_user": asked,
         "send_file": sent,
         "get_status": status,
+        "send_workspace_file": workspace_sent,
     }
     assert set(results) == set(catalog.TOOL_NAMES)
     for name, result in results.items():

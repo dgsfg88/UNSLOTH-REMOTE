@@ -80,7 +80,7 @@ async def test_the_server_binds_the_loopback_and_serves_the_full_surface() -> No
         async with httpx2.AsyncClient(timeout=10.0) as client:
             health = await client.get(f"http://127.0.0.1:{port}/healthz")
             assert health.status_code == 200
-            assert health.json()["tools"] == 6
+            assert health.json()["tools"] == 7
 
             init = await client.post(
                 f"http://127.0.0.1:{port}/mcp",
@@ -275,7 +275,7 @@ async def _assert_serving(port: int) -> None:
             headers={**_auth(), "Content-Type": "application/json"},
         )
     assert health.status_code == 200
-    assert health.json()["tools"] == 6
+    assert health.json()["tools"] == 7
     assert init.status_code == 200
     assert init.headers["mcp-session-id"].startswith("urms_")
     assert status.status_code == 200

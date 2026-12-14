@@ -122,3 +122,26 @@ def test_wait_permits_are_counted_and_released() -> None:
     state.end_wait()
     assert state.counters.waits == 0
     assert state.begin_wait() is True
+
+
+def test_workspace_file_shares_the_send_file_rate_bucket() -> None:
+    settings = make_settings(
+        rate_limits=GatewayRateLimits(global_=20, send_file=1, notify_user=5, get_status=5)
+    )
+    first = GatewayState(settings, make_clock())
+    assert first.check_tool_rate("send_file", 100.0) is None
+    assert first.check_tool_rate("send_workspace_file", 100.5) == 60
+
+    second = GatewayState(settings, make_clock())
+    assert second.check_tool_rate("send_workspace_file", 100.0) is None
+    assert second.check_tool_rate("send_file", 100.5) == 60
+
+
+def test_workspace_ingest_permit_is_bounded_and_released() -> None:
+    state = GatewayState(make_settings(), make_clock())
+    assert state.begin_workspace_ingest() is True
+    assert state.begin_workspace_ingest() is False
+    state.end_workspace_ingest()
+    state.end_workspace_ingest()
+    assert state.workspace_ingest.active == 0
+    assert state.begin_workspace_ingest() is True

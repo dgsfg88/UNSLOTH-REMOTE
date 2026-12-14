@@ -58,7 +58,7 @@ async def test_healthz_needs_no_token_and_discloses_nothing_but_liveness() -> No
     payload = response.json()
     assert set(payload) == {"status", "gateway_version", "uptime_s", "tools"}
     assert payload["status"] == "ok"
-    assert payload["tools"] == 6
+    assert payload["tools"] == 7
     assert TOKEN not in response.text
     assert response.headers["cache-control"] == "no-store"
 

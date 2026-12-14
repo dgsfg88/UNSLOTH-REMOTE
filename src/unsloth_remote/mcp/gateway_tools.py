@@ -1,10 +1,14 @@
-"""The six gateway tools: validation, blocking, pending and error mapping (P4-9).
+"""The seven gateway tools: validation, blocking, pending and error mapping (P4-9/P7-8).
 
 This is the whole of what a Studio agent can do to its owner, and it is deliberately
-narrow (§1.1, §3.5, ADR-002 §3): notify, request an approval, wait for one, ask a
-question, send a stored artifact, read a status snapshot. There is no shell, no path,
-no URL, no glob, no model control and no training control in this module, and the only
-outbound calls are the five injected ports of :class:`GatewayServices`.
+narrow (§1.1, §3.5, ADR-002 §3, ADR-004): notify, request an approval, wait for one, ask
+a question, send a stored artifact, read a status snapshot, and — v1.1 — ask the media
+resolver to ingest one regular file inside an owner-configured workspace root and send
+that artifact. There is no shell, no URL, no glob, no model control and no training
+control in this module, and the only outbound calls are the injected ports of
+:class:`GatewayServices`. ``send_workspace_file`` forwards a path string to
+``services.workspace.ingest``; this module itself never opens, resolves or lists a
+file.
 
 Contract points that are load-bearing, and where each is implemented:
 
@@ -64,12 +68,14 @@ from unsloth_remote.monitoring.clock import SystemClock
 from unsloth_remote.monitoring.ids import SystemIdGenerator
 from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
 from unsloth_remote.ports import (
+    ArtifactState,
     Clock,
     Decision,
     DeliveryStatus,
     IdGenerator,
     IdKind,
     MediaKind,
+    MediaRecord,
     NotifyLevel,
     NotifyReceipt,
     NotifyRequest,
@@ -124,6 +130,99 @@ _QUESTION_MAX: Final[int] = 2000
 _OPTION_MAX: Final[int] = 200
 _CAPTION_MAX: Final[int] = 1000
 _ARTIFACT_ID_MAX: Final[int] = 64
+_PATH_MAX: Final[int] = 4096
+
+#: §3.7.7 frozen table: exact model-facing messages for ``send_workspace_file``.
+#: Constant sentences only — no path, token, chat id, body or exception text.
+_WORKSPACE_MESSAGES: Final[dict[str, str]] = {
+    "workspace_root_not_configured": (
+        "Error: no workspace root is configured or usable. Ask the owner to set "
+        "media.workspace_roots; do not retry."
+    ),
+    "workspace_path_not_found": (
+        "Error: the workspace file was not found. Check the path inside the configured "
+        "root; do not retry."
+    ),
+    "workspace_path_outside_root": (
+        "Error: the path is outside the configured workspace roots. Use only files inside "
+        "them; do not retry."
+    ),
+    "workspace_path_ambiguous": (
+        "Error: a relative path is ambiguous with multiple workspace roots. Pass an "
+        "absolute path; do not retry."
+    ),
+    "workspace_path_not_regular": (
+        "Error: the workspace path is not a regular file. Pass a file, not a directory or device."
+    ),
+    "workspace_path_symlink": (
+        "Error: the workspace path is a link or reparse point. Pass the real file path; "
+        "do not retry."
+    ),
+    "media_too_large": (
+        "Error: the file is too large for media ingress. Use a smaller file; do not retry."
+    ),
+    "media_type_rejected": "Error: that file type is not accepted. Use a supported media type.",
+    "media_quota_exceeded": (
+        "Error: the media store quota is full. Retry after 60s or free space."
+    ),
+    "media_disk_full": "Error: not enough disk space; nothing was stored. Retry after 60s.",
+    "storage_busy": "Error: storage is busy. Retry after 5s.",
+    "telegram_unavailable": (
+        "Error: Telegram is not reachable; nothing was delivered. Retry after 5s."
+    ),
+    "telegram_rejected": (
+        "Error: Telegram rejected the upload; the owner must restart the bot. Do not retry."
+    ),
+    "telegram_too_large": (
+        "Error: the file exceeds Telegram's upload limit. Do not retry; tell the owner."
+    ),
+}
+
+#: §3.7.7 frozen ``next_action`` sentences (constant, <= 300 chars, no path/token/body).
+_WORKSPACE_NEXT_ACTIONS: Final[dict[str, str]] = {
+    "workspace_root_not_configured": (
+        "Ask the owner to create a workspace root or configure `media.workspace_roots`."
+    ),
+    "workspace_path_not_found": ("Check the path inside the configured workspace; do not guess."),
+    "workspace_path_outside_root": (
+        "Use only a regular file inside a configured workspace root; do not retry."
+    ),
+    "workspace_path_ambiguous": ("Pass an absolute path, or configure exactly one workspace root."),
+    "workspace_path_not_regular": ("Pass a regular file path, not a directory or device."),
+    "workspace_path_symlink": (
+        "Pass the real file path; links, junctions and reparse points are refused."
+    ),
+    "media_too_large": "Use a smaller file within `media.max_upload_bytes`.",
+    "media_type_rejected": "Use a supported media type detected by content.",
+    "media_quota_exceeded": "Wait for cleanup or free media quota, then retry once.",
+    "media_disk_full": "Free disk space, then retry once.",
+    "storage_busy": "Retry after 5s; if `artifact_id` is present call `send_file` instead.",
+    "telegram_unavailable": (
+        "Retry `send_file` with the returned `artifact_id` after 5s; do not re-ingest."
+    ),
+    "telegram_rejected": (
+        "Do not retry; tell the owner to restart the bot; the `artifact_id` may be sent "
+        "later via `send_file`."
+    ),
+    "telegram_too_large": ("Do not retry this file; tell the owner it exceeds the upload limit."),
+}
+
+#: Generic gateway codes that can still surface on ``send_workspace_file`` (§3.7.7).
+_GENERIC_NEXT_ACTIONS: Final[dict[str, str]] = {
+    "invalid_argument": "Correct the argument and call again.",
+    "rate_limited": "Wait for retry_after_s, then call again once.",
+    "pending_limit_reached": "Wait for pending requests to finish, then call again.",
+    "gateway_shutting_down": "Wait for the gateway to restart, then call again.",
+    "internal": "Retry once; if it repeats, tell the owner.",
+}
+
+#: §3.7.7 fixed retry hints for the retryable workspace/send codes.
+_WORKSPACE_RETRY_AFTER: Final[dict[str, int]] = {
+    "media_quota_exceeded": 60,
+    "media_disk_full": 60,
+    "storage_busy": 5,
+    "telegram_unavailable": 5,
+}
 
 #: Owner free text is capped at 4000 characters in the result (M-10).
 ANSWER_TEXT_MAX: Final[int] = 4000
@@ -183,7 +282,7 @@ class ToolResult:
 
 
 class UnknownToolError(Exception):
-    """A ``tools/call`` named a tool outside the closed six (§3.5, §3.16).
+    """A ``tools/call`` named a tool outside the closed seven (§3.5, §3.16).
 
     The server maps it to JSON-RPC ``-32602`` and audits ``outcome=rejected``; it never
     becomes an ``isError`` result, because the model must not be able to probe for
@@ -223,7 +322,15 @@ class ToolFailure(Exception):
         code: a §3.14.2 code.
         retry_after_s: the wait hint for the retryable codes.
         field_name / constraint: for the ``invalid_argument`` sentence.
-        extra: additional structured fields (ids only, never bodies).
+        extra: additional top-level ``structuredContent`` fields (ids only, never
+            bodies).
+        error_extra: v1.1 fields merged into ``structuredContent.error`` itself
+            (``send_workspace_file`` carries ``next_action`` and, after ingest,
+            ``artifact_id``/``sha256``/``size_bytes`` there, never at top level).
+        audit_refs: ids/digests the audit row may carry even on a failure (for an
+            egress failure after ingest: ``artifact_id``/``sha256``/``size_bytes``).
+        include_null_retry: emit ``retry_after_s: null`` when not retryable (§3.7.7).
+        sentence: exact frozen model-facing sentence, bypassing the generic map.
 
     Failure modes: none.
     """
@@ -236,6 +343,10 @@ class ToolFailure(Exception):
         field_name: str | None = None,
         constraint: str | None = None,
         extra: Mapping[str, Any] | None = None,
+        error_extra: Mapping[str, Any] | None = None,
+        audit_refs: Mapping[str, Any] | None = None,
+        include_null_retry: bool = False,
+        sentence: str | None = None,
     ) -> None:
         """Build the failure (see the class docstring). Never raises."""
         super().__init__(code)
@@ -244,6 +355,10 @@ class ToolFailure(Exception):
         self.field_name = field_name
         self.constraint = constraint
         self.extra: dict[str, Any] = dict(extra or {})
+        self.error_extra: dict[str, Any] = dict(error_extra or {})
+        self.audit_refs: dict[str, Any] = dict(audit_refs or {})
+        self.include_null_retry = include_null_retry
+        self.sentence = sentence
 
 
 # --------------------------------------------------------------------------- #
@@ -306,17 +421,22 @@ def _failure(code: str, **kwargs: Any) -> ToolResult:
     """Build the ``isError: true`` result for one §3.14.2 code.
 
     Inputs: the code and the optional ``retry_after_s``/``field_name``/``constraint``
-    arguments of :func:`model_facing_sentence`, plus an optional ``extra`` mapping that
-    is merged into ``structuredContent`` beside ``error``.
+    arguments of :func:`model_facing_sentence`, an optional ``extra`` mapping merged
+    into ``structuredContent`` beside ``error``, an optional ``error_extra`` mapping
+    merged **into** ``structuredContent.error`` (v1.1 workspace envelope), an optional
+    ``sentence`` override and ``include_null_retry`` to emit ``retry_after_s: null``.
     Outputs: a :class:`ToolResult` whose text is the frozen sentence and whose
     ``structuredContent.error`` carries ``code``/``message``/``retryable`` plus
     ``retry_after_s`` when known.
     Failure modes: none; a sentence is always produced (§3.6.1 rule 2).
     """
     extra = kwargs.pop("extra", None)
+    error_extra = kwargs.pop("error_extra", None)
+    include_null_retry = bool(kwargs.pop("include_null_retry", False))
+    sentence_override = kwargs.pop("sentence", None)
     retry_after_s = kwargs.get("retry_after_s")
     resolved = code if code in GATEWAY_CODES else (gateway_code_for(code) or "internal")
-    sentence = model_facing_sentence(
+    sentence = sentence_override or model_facing_sentence(
         resolved,
         retry_after_s=retry_after_s,
         field_name=kwargs.get("field_name"),
@@ -336,10 +456,103 @@ def _failure(code: str, **kwargs: Any) -> ToolResult:
     }
     if tool_error.retry_after_s is not None:
         payload["retry_after_s"] = int(tool_error.retry_after_s)
+    elif include_null_retry:
+        payload["retry_after_s"] = None
+    if error_extra:
+        payload.update(error_extra)
     structured: dict[str, Any] = {"error": payload}
     if extra:
         structured.update(extra)
     return ToolResult(text=tool_error.message, structured=structured, is_error=True)
+
+
+def _next_action_for(code: str) -> str:
+    """Return the constant v1.1 ``next_action`` for a workspace-tool error code."""
+    return (
+        _WORKSPACE_NEXT_ACTIONS.get(code)
+        or _GENERIC_NEXT_ACTIONS.get(code)
+        or _GENERIC_NEXT_ACTIONS["internal"]
+    )
+
+
+def _workspace_failure(
+    code: str,
+    *,
+    artifact_id: str | None = None,
+    sha256: str | None = None,
+    size_bytes: int | None = None,
+    retry_after_s: int | None = None,
+    field_name: str | None = None,
+    constraint: str | None = None,
+) -> ToolFailure:
+    """Build the §3.7.7 ``send_workspace_file`` error envelope as a ``ToolFailure``.
+
+    Inputs: a §3.14.2/§3.7.7 code, optional artifact metadata only when the file was
+    already ingested and ``ready``, and optional ``invalid_argument`` field/constraint.
+    Outputs: a :class:`ToolFailure` whose ``error_extra`` carries ``next_action`` (and
+    ``artifact_id``/``sha256``/``size_bytes`` after ingest) inside
+    ``structuredContent.error``; ``include_null_retry`` makes ``retry_after_s`` explicit
+    ``null`` when the code is terminal. The message and next action are fixed constants
+    with no path, token, chat id, body or exception text.
+    Failure modes: none.
+    """
+    resolved = code if code in GATEWAY_CODES else _mapped_code(code)
+    message = _WORKSPACE_MESSAGES.get(resolved)
+    if message is None:
+        message = model_facing_sentence(
+            resolved,
+            retry_after_s=retry_after_s,
+            field_name=field_name,
+            constraint=constraint,
+        )
+    if resolved in _WORKSPACE_RETRY_AFTER:
+        retry_after_s = _WORKSPACE_RETRY_AFTER[resolved]
+    error_extra: dict[str, Any] = {"next_action": _next_action_for(resolved)}
+    audit_refs: dict[str, Any] = {}
+    if artifact_id is not None:
+        error_extra["artifact_id"] = artifact_id
+        audit_refs["artifact_id"] = artifact_id
+        if sha256 is not None:
+            error_extra["sha256"] = sha256
+            audit_refs["sha256"] = sha256
+        if size_bytes is not None:
+            error_extra["size_bytes"] = int(size_bytes)
+            audit_refs["size_bytes"] = int(size_bytes)
+    return ToolFailure(
+        resolved,
+        retry_after_s=retry_after_s,
+        field_name=field_name,
+        constraint=constraint,
+        error_extra=error_extra,
+        audit_refs=audit_refs,
+        include_null_retry=True,
+        sentence=message,
+    )
+
+
+def _failure_from_tool_failure(exc: ToolFailure, *, workspace_tool: bool) -> ToolResult:
+    """Render one :class:`ToolFailure` into the frozen result envelope.
+
+    Inputs: the failure and whether the call was ``send_workspace_file`` (which adds
+    the v1.1 ``next_action``/``retry_after_s: null`` extension even for generic codes).
+    Outputs: the :class:`ToolResult`.
+    Failure modes: none.
+    """
+    error_extra = dict(exc.error_extra)
+    include_null = exc.include_null_retry
+    if workspace_tool and not include_null:
+        error_extra.setdefault("next_action", _next_action_for(exc.code))
+        include_null = True
+    return _failure(
+        exc.code,
+        retry_after_s=exc.retry_after_s,
+        field_name=exc.field_name,
+        constraint=exc.constraint,
+        extra=exc.extra,
+        error_extra=error_extra or None,
+        include_null_retry=include_null,
+        sentence=exc.sentence,
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -506,11 +719,11 @@ class _Args:
 
 
 class GatewayRuntime:
-    """Execute the six frozen tools against the injected ports (§3.5, §3.18).
+    """Execute the seven frozen tools against the injected ports (§3.5, §3.18).
 
     Args:
         settings: the ``gateway.*`` block (caps, windows, TTLs, budgets).
-        services: the five ports plus the owner chat id.
+        services: the injected ports plus the owner chat id.
         clock: the process clock. Defaults to :class:`SystemClock`.
         ids: the shared id generator. Defaults to :class:`SystemIdGenerator`.
         state: the record/limit store. Defaults to a fresh :class:`GatewayState`.
@@ -519,7 +732,7 @@ class GatewayRuntime:
         logger: an optional component logger; the module logger is used by default.
 
     Failure modes: none at construction. :meth:`call_tool` never raises for a domain
-    outcome; it raises :class:`UnknownToolError` for a name outside the closed six
+    outcome; it raises :class:`UnknownToolError` for a name outside the closed seven
     (JSON-RPC ``-32602``) and propagates :class:`asyncio.CancelledError` untouched.
     """
 
@@ -640,6 +853,7 @@ class GatewayRuntime:
 
         started = self._clock.monotonic()
         digest = _arguments_digest(arguments)
+        workspace_tool = name == "send_workspace_file"
         try:
             if not isinstance(arguments, Mapping):
                 raise GatewayArgumentError("arguments", "must be a JSON object")
@@ -652,6 +866,15 @@ class GatewayRuntime:
             )
         except GatewayArgumentError as exc:
             self._audit_call(name, token_id, "rejected", "invalid_argument", started, digest)
+            if workspace_tool:
+                return _failure_from_tool_failure(
+                    _workspace_failure(
+                        "invalid_argument",
+                        field_name=exc.field_name,
+                        constraint=exc.constraint,
+                    ),
+                    workspace_tool=True,
+                )
             return _failure(
                 "invalid_argument",
                 field_name=exc.field_name,
@@ -670,20 +893,31 @@ class GatewayRuntime:
                 },
             )
             self._audit_call(name, token_id, "rejected", "invalid_argument", started, digest)
+            if workspace_tool:
+                return _failure_from_tool_failure(
+                    _workspace_failure(
+                        "invalid_argument",
+                        field_name=exc.field_name,
+                        constraint="that looks like a credential; remove it and call again",
+                    ),
+                    workspace_tool=True,
+                )
             return _failure(
                 "invalid_argument",
                 field_name=exc.field_name,
                 constraint="that looks like a credential; remove it and call again",
             )
         except ToolFailure as exc:
-            self._audit_call(name, token_id, "rejected", exc.code, started, digest)
-            return _failure(
+            self._audit_call(
+                name,
+                token_id,
+                "rejected",
                 exc.code,
-                retry_after_s=exc.retry_after_s,
-                field_name=exc.field_name,
-                constraint=exc.constraint,
-                extra=exc.extra,
+                started,
+                digest,
+                exc.audit_refs or None,
             )
+            return _failure_from_tool_failure(exc, workspace_tool=workspace_tool)
         except asyncio.CancelledError:
             self._audit_call(name, token_id, "failed", "cancelled", started, digest)
             raise
@@ -695,6 +929,10 @@ class GatewayRuntime:
                 error_class=type(exc).__name__,
             )
             self._audit_call(name, token_id, "failed", "internal", started, digest)
+            if workspace_tool:
+                return _failure_from_tool_failure(
+                    _workspace_failure("internal"), workspace_tool=True
+                )
             return _failure("internal")
         self._audit_call(name, token_id, "ok", None, started, digest, self._audit_refs(result))
         return result
@@ -1373,6 +1611,128 @@ class GatewayRuntime:
         payload.setdefault("status", status)
         return ToolResult(text=f"{word} send_id {send_id}.", structured=payload)
 
+    async def _send_workspace_file(self, args: _Args, *, _origin: Origin) -> ToolResult:
+        """``send_workspace_file``: ingest one contained workspace file and send it (§3.7.7).
+
+        Order is load-bearing (ADR-004 §3, C3):
+        1. every schema check (unknown fields, ``path`` 1..4096, ``caption`` <= 1000,
+           ``kind`` enum) runs before any filesystem call;
+        2. the caption is sanitised, sentinel-neutralised and secret-scanned **before**
+           ingestion — a secret-shaped caption refuses the whole call with zero FS access;
+        3. one bounded workspace-ingest permit is taken (C6) and the path string is
+           forwarded to ``services.workspace.ingest`` (this module never opens a file);
+        4. the resulting artifact id is handed to ``services.artifact.send`` with the
+           shared ``send_file`` budget; the send dedupe key is ``(artifact_id, owner)``;
+        5. on egress failure the already-ingested ``artifact_id`` (plus ``sha256`` and
+           ``size_bytes``) is returned inside ``structuredContent.error`` so the agent
+           retries ``send_file`` once instead of re-ingesting anything.
+        """
+        args.reject_unknown(frozenset({"path", "caption", "kind"}))
+        raw_path = args.string("path", required=True, min_len=1, max_len=_PATH_MAX)
+        raw_caption = args.string("caption", required=False, max_len=_CAPTION_MAX)
+        if args.has("kind"):
+            # Advisory only: the stored detected kind wins (§3.7.7).
+            args.enum("kind", _KINDS, default="other")
+        if raw_path is None:  # pragma: no cover - required=True raises instead
+            raise GatewayArgumentError("path", "is required")
+        caption = (
+            self._prepare(raw_caption, field_name="caption", max_chars=_CAPTION_MAX)
+            if raw_caption is not None
+            else None
+        )
+        if not self._state.begin_workspace_ingest():
+            raise _workspace_failure("storage_busy")
+        try:
+            record = await self._ingest_workspace(raw_path)
+        finally:
+            self._state.end_workspace_ingest()
+
+        owner = self._services.owner_chat_id
+        now = self._clock.monotonic()
+        key = (record.artifact_id, str(owner))
+        cached = self._state.send_dedupe.get(key, now)
+        if cached is not None:
+            return self._workspace_result(
+                record=record,
+                send_id=cached[0],
+                status=cached[1],
+                caption=caption,
+            )
+        try:
+            receipt = await self._services.artifact.send(
+                record.artifact_id,
+                owner,
+                caption,
+                deadline_s=float(self._settings.send_file_budget_s),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            raise _workspace_failure(
+                "internal",
+                artifact_id=record.artifact_id,
+                sha256=record.sha256,
+                size_bytes=record.size_bytes,
+            ) from None
+        if not receipt.ok:
+            raise _workspace_failure(
+                _mapped_code(receipt.error_code),
+                artifact_id=record.artifact_id,
+                sha256=record.sha256,
+                size_bytes=record.size_bytes,
+                retry_after_s=receipt.retry_after_s,
+            )
+        status = receipt.status if receipt.status in {"delivered", "queued"} else "queued"
+        self._state.send_dedupe.put(key, (receipt.send_id, status), now)
+        return self._workspace_result(
+            record=record,
+            send_id=receipt.send_id,
+            status=status,
+            caption=caption,
+        )
+
+    def _workspace_result(
+        self,
+        *,
+        record: MediaRecord,
+        send_id: str,
+        status: str,
+        caption: str | None,
+    ) -> ToolResult:
+        """Build the ``send_workspace_file`` success result (§3.7.7, no path/filename)."""
+        word = "Delivered." if status == "delivered" else "Queued."
+        structured = {
+            "status": status,
+            "send_id": send_id,
+            "artifact_id": record.artifact_id,
+            "size_bytes": record.size_bytes,
+            "sha256": record.sha256,
+            "kind": record.kind.value,
+            "caption": caption,
+            "server_time": _iso(self._clock.now()),
+        }
+        return ToolResult(text=f"{word} send_id {send_id}.", structured=structured)
+
+    async def _ingest_workspace(self, raw_path: str) -> MediaRecord:
+        """Forward the untrusted path to the injected resolver and map its errors.
+
+        Inputs: the schema-validated path string. Outputs: a ready ``MediaRecord``.
+        Failure modes: :class:`ToolFailure` with the frozen §3.7.7 code/message/
+        next_action (never the path, a filename or the exception text); propagates
+        :class:`asyncio.CancelledError`.
+        """
+        try:
+            record = await self._services.workspace.ingest(raw_path)
+        except asyncio.CancelledError:
+            raise
+        except UnslothRemoteError as exc:
+            raise _workspace_failure(exc.code) from None
+        except Exception:
+            raise _workspace_failure("internal") from None
+        if record.state != ArtifactState.ready:
+            raise _workspace_failure("storage_busy")
+        return record
+
     async def _get_status(self, args: _Args, *, _origin: Origin) -> ToolResult:
         """``get_status``: read-only snapshot from caches, never a Studio probe (§3.7.6)."""
         args.reject_unknown(frozenset())
@@ -1634,10 +1994,16 @@ class GatewayRuntime:
         if isinstance(approval_id, str):
             refs["approval_id"] = approval_id
             refs["join_count"] = self._join_counts.get(approval_id, 0)
-        for key in ("question_id", "notification_id", "send_id"):
+        for key in ("question_id", "notification_id", "send_id", "artifact_id"):
             value = result.structured.get(key)
             if isinstance(value, str):
                 refs[key] = value
+        sha256 = result.structured.get("sha256")
+        if isinstance(sha256, str):
+            refs["sha256"] = sha256
+        size_bytes = result.structured.get("size_bytes")
+        if isinstance(size_bytes, int) and not isinstance(size_bytes, bool):
+            refs["size_bytes"] = size_bytes
         return refs
 
     def _audit_call(
@@ -1688,6 +2054,7 @@ _HANDLERS: Final[dict[str, Any]] = {
     "ask_user": GatewayRuntime._ask_user,
     "send_file": GatewayRuntime._send_file,
     "get_status": GatewayRuntime._get_status,
+    "send_workspace_file": GatewayRuntime._send_workspace_file,
 }
 
 
