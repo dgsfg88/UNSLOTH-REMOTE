@@ -1,0 +1,29 @@
+# systemd user unit template for Unsloth Remote.
+#
+# Rendered by scripts/autostart-install.sh into
+#   ${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/unsloth-remote.service
+# Placeholders replaced at install time: __REPO_ROOT__, __VENV_PYTHON__.
+# No root, no system-wide unit, no public port. The application reads
+# config.yaml, secrets/, data/ and writes logs/ relative to WorkingDirectory:
+#   __REPO_ROOT__/logs/app.jsonl  (structured JSON, rotated in-process)
+# stdout/stderr (console mirror) are captured by the user journal:
+#   journalctl --user -u unsloth-remote.service -f
+
+[Unit]
+Description=Unsloth Remote (Telegram bridge and loopback MCP gateway)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_ROOT__
+Environment=PYTHONUNBUFFERED=1
+ExecStart="__VENV_PYTHON__" -m unsloth_remote.main
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

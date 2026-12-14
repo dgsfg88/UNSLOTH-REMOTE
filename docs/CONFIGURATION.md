@@ -304,7 +304,7 @@ names a field or an environment variable and never contains a value.
 | Change | Effect |
 | --- | --- |
 | `logging.level`, `logging.console`, `monitoring.health_interval_s`, `events.journal_ttl_s`, `media.cleanup_interval_s`, `security.rate_limits.*` | hot-reloaded snapshot; in-flight work keeps its old snapshot |
-| Gateway token / previous token | **not** a reload: use the rotation procedure (`SECURITY.md` §3) and re-run `scripts/register_studio_gateway.py --register` (`INSTALLATION.md` §6) to update Studio's stored header |
+| Gateway token / previous token | **not** a reload: use `scripts/gateway-token.ps1`/`.sh` (generation, `-KeepPrevious`/`--keep-previous`, `-DropPrevious`/`--drop-previous`), restart, and re-run `scripts/register_studio_gateway.py --register`; see `OPERATIONS.md` §4 and `SECURITY.md` §3 |
 | `telegram.owner_user_id` / `owner_chat_id` | restart (removing them is the documented kill switch) |
 | Everything else (host, port, path, database, media roots, secrets, timeouts) | restart required; a reload attempt logs a WARNING and is ignored |
 

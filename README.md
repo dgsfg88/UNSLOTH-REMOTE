@@ -13,8 +13,10 @@ loopback MCP gateway to notify, ask and request approval on Telegram.
 > lifecycle wired; Phase 4 (Studio bridge + upstream MCP gateway) is in progress.
 > The install path documented here is a **skeleton**: configuration, virtual
 > environment, secrets and first start work today; the Studio-facing gateway,
-> approvals, media, update/backup/autostart scripts land in later tasks. No release
-> claim is made.
+> approvals and media are implemented across Phases 4, 5 and 7, and day-2
+> operations scripts (update, health check, backup/restore, token rotation,
+> autostart, uninstall) are documented in `docs/OPERATIONS.md`. No release claim
+> is made.
 
 ## How it works
 
@@ -65,7 +67,10 @@ version and does not load config or secrets.
 
 `unsloth-remote` is the primary start command (installed as a console entry point by
 `pip install -e ".[dev]"`); `python -m unsloth_remote.main` stays available as a
-development fallback. Service/autostart/update scripts are still P8-4.
+development fallback. Day-2 scripts (update, health check, backup/restore,
+gateway token rotation, autostart, uninstall) are documented in
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md); the installer itself does not install
+a service or register autostart.
 
 For automation, both installers accept a non-interactive mode and a dry run:
 
@@ -78,7 +83,9 @@ For automation, both installers accept a non-interactive mode and a dry run:
 ```
 
 Details: [`docs/INSTALLATION.md`](docs/INSTALLATION.md) (prerequisites, guided
-install, secrets, Studio MCP registration, first start, troubleshooting) and
+install, secrets, Studio MCP registration, first start, troubleshooting),
+[`docs/OPERATIONS.md`](docs/OPERATIONS.md) (update, health check, backup/restore,
+gateway token rotation, Windows/Linux autostart, uninstall) and
 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) (every key, precedence, loopback
 rules, reload policy).
 
@@ -107,6 +114,7 @@ there is no shell execution surface. See [`docs/SECURITY.md`](docs/SECURITY.md).
 | --- | --- |
 | `AGENTS.md` | Binding project rules |
 | `docs/INSTALLATION.md` | Windows/Linux install, secrets, first start, troubleshooting |
+| `docs/OPERATIONS.md` | Update, health check, backup/restore, token rotation, autostart, uninstall |
 | `docs/CONFIGURATION.md` | Key reference, precedence, loopback rules, reload |
 | `docs/REQUIREMENTS_REVISED.md` | MCP-first scope and acceptance criteria |
 | `docs/ARCHITECTURE.md` | Component boundaries and lifecycle |

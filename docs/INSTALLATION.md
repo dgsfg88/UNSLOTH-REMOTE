@@ -20,13 +20,14 @@ Telegram  <-- outbound long polling --  unsloth-remote (this repo)
 | Studio REST client, upstream MCP gateway, approvals, media storage/egress | implemented (Phases 4, 5 and 7); Telegram media download and some media validators/extractors are still open (P5-2, P5-4, P5-5, P5-7) |
 | Studio gateway registration | helper script and this page (§6); a real Studio chat calling a gateway tool is verified by the owner / P7-5 |
 | Console entry point (`unsloth-remote`) | implemented (P8-3b); `--version` prints only the package version |
-| Install/update/backup/autostart scripts | this page covers the install skeleton; update, backups and autostart are P8-4 |
+| Install/update/backup/autostart scripts | install scripts in §3; update, health check, backup/restore, gateway-token, autostart and uninstall scripts in [`OPERATIONS.md`](OPERATIONS.md) (P8-4) |
 
 So an install today gives you: a working virtual environment, a validated
 configuration, a running process, a Telegram bot that connects and answers the
 commands above, and a loopback MCP gateway that can be registered in Studio with
-the helper in §6. Update, backup/restore, health-check, token-rotation and
-autostart scripts are still P8-4. Nothing here is a release claim.
+the helper in §6. Day-2 operations (update, health check, backup/restore, gateway
+token rotation, Windows/Linux autostart and uninstall) are documented in
+[`OPERATIONS.md`](OPERATIONS.md). Nothing here is a release claim.
 
 ## 1. Prerequisites
 
@@ -114,7 +115,8 @@ Options: `--python PATH`, `--venv DIR`, `--runtime-only`, `--non-interactive`,
 
 Both scripts are idempotent: running them again performs no new action. They never
 create, print or store a secret, and they never install a service or register
-autostart (that is P8-4 and is always an explicit, documented OS mechanism).
+autostart. Autostart is a separate, explicit, documented OS mechanism (Task
+Scheduler / systemd user unit) in [`OPERATIONS.md`](OPERATIONS.md) §5.
 
 ## 4. Configure `config.yaml`
 
@@ -183,22 +185,27 @@ no `export`, no expansion, no inline comments.
 
 ### 5.2 Generate the gateway token
 
+Use the helper script; it generates `urg_` + 43 URL-safe characters, writes
+`UNSLOTH_REMOTE_GATEWAY_TOKEN` into `secrets/secrets.env` without printing the
+value, and applies owner-only permissions (`icacls` / `chmod 600`). It refuses to
+overwrite an existing token unless `-Force`/`--force` is passed.
+
 ```powershell
-# Windows: write it straight into the secret file; never echo it into a terminal,
-# a chat, an issue or a screenshot.
-python -c "import secrets,pathlib; p=pathlib.Path('secrets/gateway_token'); p.write_text('urg_'+secrets.token_urlsafe(32), encoding='utf-8'); print('written')"
-icacls secrets\gateway_token /inheritance:r /grant:r "$env:USERNAME:(R,W)"
+# Windows
+.\scripts\gateway-token.ps1 -DryRun
+.\scripts\gateway-token.ps1
 ```
 
 ```bash
-# Linux / macOS: umask first, then write, then chmod.
-( umask 077; python -c "import secrets;open('secrets/gateway_token','w').write('urg_'+secrets.token_urlsafe(32))" )
-chmod 600 secrets/gateway_token
+# Linux / macOS
+./scripts/gateway-token.sh --dry-run
+./scripts/gateway-token.sh
 ```
 
-Add the value to `secrets/secrets.env` as
-`UNSLOTH_REMOTE_GATEWAY_TOKEN=…` and delete the temporary file. The same value is
-typed into Studio's MCP server form once (§6). Rotation and revocation follow
+If `secrets/secrets.env` did not exist it is created with the gateway token line
+only; add the Studio API key and Telegram bot token from `.env.example`. The same
+value is registered in Studio once (§6). Rotation and emergency revocation use
+the same helper and are documented in [`OPERATIONS.md`](OPERATIONS.md) §4 and
 `docs/SECURITY.md` §3.
 
 ### 5.3 Environment instead of a file
@@ -300,15 +307,19 @@ Notes, from the verified Studio build (`docs/MCP_TOOLS.md` §2):
 
 ### 6.3 Token rotation
 
-1. Generate a new token (§5.2) and put it in `secrets/secrets.env` as
-   `UNSLOTH_REMOTE_GATEWAY_TOKEN`. During a planned rotation keep the old value in
-   `UNSLOTH_REMOTE_GATEWAY_TOKEN_PREVIOUS` for the configured grace window, then
-   restart the bot.
+1. Generate a new token with `scripts/gateway-token.ps1 -Force -KeepPrevious`
+   (Linux/macOS: `./scripts/gateway-token.sh --force --keep-previous`). It writes
+   the new `UNSLOTH_REMOTE_GATEWAY_TOKEN` and keeps the old value in
+   `UNSLOTH_REMOTE_GATEWAY_TOKEN_PREVIOUS` for the configured grace window,
+   without printing either value. Restart the bot.
 2. Re-run `scripts/register_studio_gateway.py --register`. It sees the stored
    `Authorization` header differs, issues `PUT /api/mcp/servers/{id}` (Studio
    evicts its tool cache and closes open MCP sessions), and prints `updated`.
 3. `--status` shows the same server id still enabled; `--remove` deletes the row.
-   The full rotation and emergency-revocation procedure is `docs/SECURITY.md` §3.
+   After the grace window remove the previous token line from
+   `secrets/secrets.env` and restart again. The exact commands, rollback and
+   emergency revocation are in [`OPERATIONS.md`](OPERATIONS.md) §4 and
+   `docs/SECURITY.md` §3.
 
 A real Studio chat discovering and calling the gateway tools
 (`mcp__<server_id>__notify_user`, etc.) is verified by the owner / **P7-5** with a
@@ -359,8 +370,29 @@ never prints secrets or configuration.
 From Telegram, as the owner: `/start`, `/help`, `/status`, `/settings`. Any other
 sender is rejected by the allowlist before routing.
 
-Starting automatically (systemd user unit / Windows Task Scheduler), updating,
-backups and health-check scripts are **P8-4** and not part of this install.
+Day-2 operations are in [`OPERATIONS.md`](OPERATIONS.md): autostart (Windows Task
+Scheduler / Linux systemd user unit, no admin/root), update, health check,
+backup/restore, gateway token rotation and uninstall. Quick reference from the
+repository root:
+
+```powershell
+# Windows
+.\scripts\healthcheck.ps1
+.\scripts\autostart-install.ps1 -DryRun
+.\scripts\update.ps1 -DryRun
+.\scripts\backup.ps1
+```
+
+```bash
+# Linux / macOS
+./scripts/healthcheck.sh
+./scripts/autostart-install.sh --dry-run
+./scripts/update.sh --dry-run
+./scripts/backup.sh
+```
+
+The install scripts themselves still do **not** install a service or register
+autostart; that remains a separate explicit command.
 
 ## 8. Verify and troubleshoot
 
@@ -395,24 +427,40 @@ curl -fsS http://127.0.0.1:8888/api/health
 
 ## 9. What this install does **not** do
 
-- No Windows service, systemd unit, Task Scheduler task or autostart: P8-4.
-- No update/uninstall script, no database backup/restore, no log-rotation helper:
-  P8-4 (`logs/app.jsonl` is rotated in-process by `logging.rotate_max_bytes`).
-- No health-check command, no gateway token rotation helper: P8-4.
+- The install scripts (`install.ps1` / `install.sh`) do not install a service or
+  register autostart. Autostart is an explicit separate step documented in
+  [`OPERATIONS.md`](OPERATIONS.md) §5 (Task Scheduler for the current user /
+  systemd user unit, no admin/root).
+- The installer does not run updates, backups, health checks or token rotation;
+  those scripts are in `scripts/` and documented in
+  [`OPERATIONS.md`](OPERATIONS.md) §1–§4.
+- There is no external log-rotation helper: `logs/app.jsonl` is rotated
+  in-process by `logging.rotate_max_bytes` / `logging.rotate_keep`.
 - No public port, no webhook, no cloud deployment — by design, permanently.
 
-## 10. Uninstall (manual, today)
+## 10. Uninstall
+
+Use the uninstall script (it prints exactly what changes, stops the service and
+keeps `data/`, `secrets/`, `config.yaml` and `logs/` unless purge is explicitly
+requested and confirmed):
 
 ```powershell
-# Windows — stop the process (Ctrl+C), then remove local state you no longer need.
-Remove-Item -Recurse -Force .venv, data, logs, secrets, config.yaml
+# Windows: preview, then uninstall (keeps data/secrets/config/logs)
+.\scripts\uninstall.ps1 -DryRun
+.\scripts\uninstall.ps1
+# Remove data/logs/secrets/config too (requires typing PURGE or -Yes):
+.\scripts\uninstall.ps1 -Purge
 ```
 
 ```bash
 # Linux / macOS
-rm -rf .venv data logs secrets config.yaml
+./scripts/uninstall.sh --dry-run
+./scripts/uninstall.sh
+./scripts/uninstall.sh --purge
 ```
 
-`data/` holds the SQLite database and media; `secrets/` holds your secrets. Both
-are git-ignored. Deleting them removes all local state; Studio itself is
-untouched.
+See [`OPERATIONS.md`](OPERATIONS.md) §6 for the full behavior, rollback and
+manual cleanup notes. `data/` holds the SQLite database and media; `secrets/`
+holds your secrets; both are git-ignored and remain on disk without purge.
+Studio itself is untouched — optionally delete the gateway row first with
+`scripts/register_studio_gateway.py --remove` while the venv still exists.

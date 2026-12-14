@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-16"?>
+<!--
+  Reference Task Scheduler definition for Unsloth Remote (Windows, current user).
+  Prefer scripts\autostart-install.ps1, which registers the equivalent task with
+  the ScheduledTasks PowerShell cmdlets. This template is provided for policy or
+  automation environments that import XML with `schtasks /Create /XML`.
+
+  Placeholders to replace before importing:
+    __TASK_NAME__     e.g. UnslothRemote
+    __USER_ID__       e.g. DOMAIN\User (run: whoami)
+    __REPO_ROOT__     absolute path to this repository
+    __VENV_PYTHON__   absolute path to <repo>\.venv\Scripts\python.exe
+
+  Import (current user, no admin required on a default Windows install):
+    schtasks /Create /TN "UnslothRemote" /XML "task.xml" /F
+  Remove:
+    schtasks /Delete /TN "UnslothRemote" /F
+
+  Properties: logon trigger for the user, least privilege, restart on failure
+  (5 attempts, 1 minute apart), no execution time limit, working directory set
+  to the repository so config.yaml/data/logs resolve correctly. Logs are in
+  __REPO_ROOT__\logs\app.jsonl (JSON) and Task Scheduler history.
+-->
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Author>Unsloth Remote</Author>
+    <Description>Unsloth Remote (Telegram bridge and loopback MCP gateway)</Description>
+    <URI>\__TASK_NAME__</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>__USER_ID__</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>__USER_ID__</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>5</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>__VENV_PYTHON__</Command>
+      <Arguments>-m unsloth_remote.main</Arguments>
+      <WorkingDirectory>__REPO_ROOT__</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
