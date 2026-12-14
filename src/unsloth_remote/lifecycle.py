@@ -2,10 +2,15 @@
 
 One :class:`Runtime` object owns the start and stop sequence of the core platform.
 It is the only place that knows the concrete storage, events, monitoring, secret,
-Telegram, Studio, security-service and upstream-MCP-gateway classes (§2.2 rule 5)
-and it holds **no business logic**: it wires, starts, reports health and stops. Media
-is deliberately absent until P5; the fail-closed artifact port returns
-``artifact_missing`` rather than pretending ``send_file`` exists.
+Telegram, Studio, security-service, media-store/egress and upstream-MCP-gateway
+classes (§2.2 rule 5) and it holds **no business logic**: it wires, starts, reports
+health and stops. Since P5-8c the ``send_file`` port is the real
+:class:`~unsloth_remote.media.MediaArtifactEgress` over
+:class:`~unsloth_remote.media.FileMediaStore` and the lazily bound
+:class:`~unsloth_remote.telegram.files.TelegramFileUploader`; the former fail-closed
+``UnavailableArtifactEgressPort`` has been removed. When Telegram is absent the
+uploader provider resolves to ``None`` and ``send_file`` fails closed with
+``telegram_unavailable`` instead of raising.
 
 Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and readiness)
 ---------------------------------------------------------------------------------------
@@ -28,17 +33,28 @@ Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and re
 #. **reconcile** — the frozen §4.6.3 repair pass, **before** the bus and before any
    listener. With ``gateway.rotation_grace_s = 0`` every pending approval and
    question is expired with ``token_rotated`` first (H-3, §3.6).
-#. **events** — the bounded journal plus the bus, started as one unit.
+#. **events** — the bounded journal plus the bus, started as one unit. The media
+   store is opened right after reconciliation (always, not only when the gateway is
+   enabled, because inbound media will need it regardless, P5-8c) and the cleanup
+   sweeper runs one best-effort ``sweep(clock.now())`` at startup and then every
+   ``media.cleanup_interval_s``. No lifecycle step is recorded for either: the frozen
+   trace is unchanged.
 #. **health** — register ``config``/``storage``/``events``/``logging`` plus the
    optional ``telegram`` component, take the first observation, and require
    readiness before serving anything.
 #. **telegram** — build the Studio chat ports (:class:`~.SessionStoreAdapter`,
    ``StudioClient``/``StudioChat`` when the transport is enabled, P3-4b), build the
    card/approval/question/notification services and start the long-polling transport
-   (P3-1b, P7-4a). Skipped when ``telegram.enabled`` is false: no step is recorded for
-   the transport itself, no telegram component appears and nothing is reported ``down``.
+   (P3-1b, P7-4a). The Telegram file uploader and
+   :class:`~unsloth_remote.media.MediaArtifactEgress` are built just before the
+   transport starts, so the uploader shares the bot's limiter and resolves the bot
+   through the same lazy proxy as the card sender (``None`` until binding —
+   fail-closed ``telegram_unavailable``). Skipped when ``telegram.enabled`` is false:
+   no step is recorded for the transport itself, no telegram component appears and
+   nothing is reported ``down``; the uploader then has no limiter and its provider
+   stays ``None``.
 #. **gateway** — build the Studio health monitor/catalog cache, the gateway services
-   (including the fail-closed artifact port) and the loopback MCP gateway, start it,
+   (with the real artifact egress) and the loopback MCP gateway, start it,
    register its **required** health component and start the background Studio probes
    (P4-6, P7-4a). Skipped when ``gateway.enabled`` is false.
 #. **ready** — the runtime is running; ``app.ready`` logs the final aggregate.
@@ -48,13 +64,13 @@ Rehydration runs after reconciliation and before the gateway listener can serve:
 send never committed, and with ``gateway.rotation_grace_s == 0`` the services revoke any
 remaining pending records with ``token_rotated`` (H-3).
 
-Shutdown is the reverse order (§1.3): mark not ready, stop the gateway, close the
-notification outbox, stop the Telegram transport, close the Studio client, stop the
-Studio monitor/catalog tasks, drain and stop the bus, close the database with
-``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers. Every step is idempotent; a
-failed start rolls back what it created — including a half-started gateway, a
-half-started transport, the monitors and an already-built Studio client — and leaves the
-runtime ``failed``, never half-running.
+Shutdown is the reverse order (§1.3): mark not ready, stop the gateway, stop the media
+cleanup sweeper, close the notification outbox, stop the Telegram transport, close the
+Studio client, stop the Studio monitor/catalog tasks, drain and stop the bus, close the
+database with ``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers. Every step is
+idempotent; a failed start rolls back what it created — including a half-started
+gateway, the sweeper task, a half-started transport, the monitors and an already-built
+Studio client — and leaves the runtime ``failed``, never half-running.
 
 Chat ports are wired here, chat behaviour is not (P3-4b)
 -------------------------------------------------------
@@ -85,9 +101,12 @@ This module and :mod:`unsloth_remote.main` are the **only** modules allowed to i
 ``unsloth_remote.studio``: the client is a transport the runtime owns and closes, exactly
 like the Telegram transport. Since P7-4a the composition root also constructs
 ``unsloth_remote.mcp``'s upstream gateway server and the security-owned approval/question
-services; it still never imports ``unsloth_remote.media``, ``unsloth_remote.agents``,
-``httpx`` or ``uvicorn`` directly — those stay behind their ports and packages, and the
-Studio package remains the one place that speaks Studio HTTP.
+services; since P5-8c it constructs the media store/egress over
+``unsloth_remote.media`` and the Telegram file uploader. It still never imports
+``unsloth_remote.agents``, ``httpx`` or ``uvicorn`` directly, and
+:mod:`unsloth_remote.main` imports none of the feature transports — the Studio package
+remains the one place that speaks Studio HTTP and the media package the one place that
+validates media.
 
 Telegram is optional, never a readiness gate (P3-1b)
 ----------------------------------------------------
@@ -157,6 +176,7 @@ from unsloth_remote.mcp import (
     GatewayServices,
     GatewayStatusProvider,
 )
+from unsloth_remote.media import FileMediaStore, MediaArtifactEgress
 from unsloth_remote.monitoring.clock import SystemClock
 from unsloth_remote.monitoring.health import (
     CheckOutcome,
@@ -172,13 +192,12 @@ from unsloth_remote.monitoring.logging import (
     get_logger,
 )
 from unsloth_remote.ports import (
-    ArtifactEgressPort,
     CatalogSnapshot,
     Clock,
     IdGenerator,
     IdKind,
+    MediaStore,
     MessageRecord,
-    SendReceipt,
     SessionKey,
     SessionRecord,
     SessionStore,
@@ -204,6 +223,7 @@ from unsloth_remote.telegram import (
     TelegramCardSender,
     TelegramNotificationPort,
 )
+from unsloth_remote.telegram.files import TelegramFileUploader, UploadBot
 
 __all__ = [
     "CHECK_TIMEOUT_S",
@@ -224,7 +244,6 @@ __all__ = [
     "StudioHealthWorker",
     "TelegramFactory",
     "TelegramTransport",
-    "UnavailableArtifactEgressPort",
     "build_secret_provider",
     "build_studio_chat",
     "build_studio_client",
@@ -275,6 +294,10 @@ TELEGRAM_UNKNOWN: Final[str] = "unknown"
 
 #: The only loopback literal the gateway may bind (§2 rule 1, §4.5.4).
 _LOOPBACK_HOST: Final[str] = "127.0.0.1"
+
+#: Task name of the background media cleanup sweeper (P5-8c); a test asserts no task
+#: with this name outlives the runtime or a rolled-back start.
+_MEDIA_SWEEPER_TASK_NAME: Final[str] = "media-cleanup"
 
 
 def build_secret_provider(env: Mapping[str, str] | None = None) -> SecretFileProvider:
@@ -570,6 +593,16 @@ class _LazyBotProxy:
         """Whether a Bot API surface has been bound. Failure modes: none."""
         return self._sender is not None
 
+    @property
+    def sender(self) -> object | None:
+        """Return the bound Bot API surface, or ``None`` before binding (P5-8c).
+
+        Inputs: none. Outputs: the object bound by :meth:`bind`, or ``None``.
+        Failure modes: none; the uploader's zero-argument provider turns ``None`` into
+        the fail-closed ``telegram_unavailable`` receipt instead of raising.
+        """
+        return self._sender
+
     def bind(self, sender: object) -> None:
         """Bind the proxy to the bot surface (idempotent last bind wins). None."""
         self._sender = cast(_BotApiSurface, sender)
@@ -646,43 +679,105 @@ class _LazyBotProxy:
         )
 
 
-class UnavailableArtifactEgressPort(ArtifactEgressPort):
-    """Fail-closed ``send_file`` egress until the media layer exists (P5).
+class _MediaCleanupSweeper:
+    """Background media cleanup sweeper over a ``MediaStore`` (P5-8c).
 
-    The gateway's ``send_file`` tool is wired with this port in P7-4a: every call
-    returns ``ok=False`` with the frozen ``artifact_missing`` code and mints a
-    ``snd_`` id for traceability. It never touches the filesystem, never accepts a
-    path and never pretends an artifact was delivered; P5-8 replaces it with
-    ``media/egress.py``.
+    Runs one best-effort ``store.sweep(clock.now())`` inside :meth:`start` (awaited, so
+    the startup sweep is deterministic and cannot race readiness) and then repeats it
+    every ``media.cleanup_interval_s`` on one named asyncio task. The 900 s cadence is a
+    real-time :func:`asyncio.sleep`, never the injected clock's ``sleep_until``: a
+    :class:`~unsloth_remote.monitoring.clock.ManualClock` would return immediately and
+    spin the loop.
+
+    Args:
+        store: the open :class:`~unsloth_remote.ports.MediaStore`.
+        clock: injected clock; supplies the timezone-aware ``now`` for each sweep.
+        interval_s: seconds between periodic sweeps (``media.cleanup_interval_s``).
+
+    Inputs: none beyond the constructor; :meth:`start` and :meth:`stop` drive it.
+    Outputs: structured per-sweep counts (``app.media_swept``) and value-free failure
+    events (``app.media_sweep_failed``).
+
+    Failure modes: :meth:`start` raises :class:`ValueError` for a non-positive interval;
+    a failing sweep is logged with its code/class only (never a message, path or body)
+    and never fails startup or stops the loop. :meth:`stop` cancels and awaits the task,
+    leaving no orphan; a cancellation of the stop itself propagates so shutdown stays
+    retryable.
     """
 
-    __slots__ = ("_ids",)
+    __slots__ = ("_clock", "_interval_s", "_store", "_task")
 
-    def __init__(self, ids: IdGenerator) -> None:
-        """Keep the id generator used for the failure receipt. Failure modes: none."""
-        self._ids = ids
+    def __init__(self, store: MediaStore, *, clock: Clock, interval_s: float) -> None:
+        """Create an unstarted sweeper. Failure modes: ``ValueError`` for interval <= 0."""
+        interval = float(interval_s)
+        if interval <= 0.0:
+            raise ValueError("media cleanup interval must be positive")
+        self._store = store
+        self._clock = clock
+        self._interval_s = interval
+        self._task: asyncio.Task[None] | None = None
 
-    async def send(
-        self, artifact_id: str, owner_chat_id: int, caption: str | None, deadline_s: float
-    ) -> SendReceipt:
-        """Return the fail-closed ``artifact_missing`` receipt (no I/O).
+    async def start(self) -> None:
+        """Run the startup sweep and launch the periodic task (idempotent).
 
-        Inputs: the gateway's request fields (ignored except for the minted id).
-        Outputs: ``SendReceipt(ok=False, status='failed', error_code='artifact_missing')``.
-        Failure modes: none; never raises for a delivery failure and propagates only
-        :class:`asyncio.CancelledError` (there is no await).
+        Failure modes: none surfaced from the sweep (best effort, logged); propagates
+        :class:`asyncio.CancelledError` if the caller is cancelled mid-sweep.
         """
-        return SendReceipt(
-            ok=False,
-            status="failed",
-            send_id=self._ids.new(IdKind.SEND),
-            telegram_message_id=None,
-            error_code="artifact_missing",
-            retry_after_s=None,
-            size_bytes=None,
-            sha256=None,
-            kind=None,
+        if self._task is not None and not self._task.done():
+            return
+        await self.sweep_once()
+        self._task = asyncio.create_task(self._run(), name=_MEDIA_SWEEPER_TASK_NAME)
+
+    async def sweep_once(self) -> None:
+        """Run one sweep, logging counts or a value-free failure.
+
+        Inputs: none. Outputs: ``None``.
+        Failure modes: never raises for a sweep error; propagates
+        :class:`asyncio.CancelledError` so cancellation is never mistaken for a failure.
+        """
+        try:
+            report = await self._store.sweep(self._clock.now())
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - best effort: a sweep cannot fail startup
+            _LOG.error(
+                "app.media_sweep_failed",
+                error_code=getattr(exc, "code", "internal"),
+                error_class=type(exc).__name__,
+            )
+            return
+        _LOG.info(
+            "app.media_swept",
+            deleted=report.deleted,
+            freed_bytes=report.freed_bytes,
+            skipped_referenced=report.skipped_referenced,
+            failures=report.failures,
         )
+
+    async def _run(self) -> None:
+        """Wait one interval, sweep, repeat until cancelled."""
+        while True:
+            await asyncio.sleep(self._interval_s)
+            await self.sweep_once()
+
+    async def stop(self) -> None:
+        """Cancel and await the periodic task (idempotent, no orphan task).
+
+        Failure modes: none surfaced for a normal stop or a loop crash (logged without a
+        body or path); propagates :class:`asyncio.CancelledError` when the caller
+        cancels the stop, so the runtime can restore the reference and retry.
+        """
+        task, self._task = self._task, None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            return
+        except Exception:  # noqa: BLE001 - a crashed loop cannot block shutdown
+            _LOG.error("app.media_sweeper_failed", step="stop")
 
 
 class SessionRepositoryPort(Protocol):
@@ -1145,6 +1240,10 @@ class Runtime:
         "_journal",
         "_lock",
         "_log_setup",
+        "_media_egress",
+        "_media_store",
+        "_media_sweeper",
+        "_media_uploader",
         "_notification_port",
         "_phase",
         "_provider",
@@ -1190,6 +1289,10 @@ class Runtime:
         self._sessions: SessionStore | None = None
         self._studio_health: StudioHealthWorker | None = None
         self._studio_catalog: StudioCatalogWorker | None = None
+        self._media_store: FileMediaStore | None = None
+        self._media_uploader: TelegramFileUploader | None = None
+        self._media_egress: MediaArtifactEgress | None = None
+        self._media_sweeper: _MediaCleanupSweeper | None = None
         self._bot_proxy: _LazyBotProxy | None = None
         self._card_sender: TelegramCardSender | None = None
         self._approval_service: ApprovalService | None = None
@@ -1375,6 +1478,39 @@ class Runtime:
         return self._sessions
 
     @property
+    def media_store(self) -> FileMediaStore | None:
+        """The filesystem media store, or ``None`` before start / after stop (P5-8c).
+
+        Built right after storage reconciliation whenever the database is open,
+        independent of ``gateway.enabled`` and ``telegram.enabled``, so inbound media
+        (P5-2) and the cleanup sweeper both have a store. Dropped when the runtime stops
+        or rolls back.
+
+        Failure modes: none; reads state only.
+        """
+        return self._media_store
+
+    @property
+    def media_uploader(self) -> TelegramFileUploader | None:
+        """The Telegram file uploader over the lazy bot proxy, or ``None`` (P5-8c).
+
+        Its provider resolves the bound bot on every upload and returns ``None`` before
+        binding (or when Telegram is disabled), so the upload fails closed with
+        ``telegram_unavailable`` rather than raising.
+
+        Failure modes: none; reads state only.
+        """
+        return self._media_uploader
+
+    @property
+    def media_egress(self) -> MediaArtifactEgress | None:
+        """The real ``send_file`` egress port, or ``None`` before start / after stop.
+
+        Failure modes: none; reads state only.
+        """
+        return self._media_egress
+
+    @property
     def studio_health(self) -> StudioHealthWorker | None:
         """The Studio health monitor built for the gateway/status path, or ``None``.
 
@@ -1531,12 +1667,17 @@ class Runtime:
                 self._record(LifecycleStep.STORAGE)
                 await self._reconcile()
                 self._record(LifecycleStep.RECONCILE)
+                self._open_media_store()
                 await self._start_events()
                 self._record(LifecycleStep.EVENTS)
+                await self._start_media_sweeper()
                 await self._start_health()
                 self._record(LifecycleStep.HEALTH)
                 if await self._start_telegram():
                     self._record(LifecycleStep.TELEGRAM)
+                # Telegram disabled: still build the egress port (no limiter, unbound
+                # bot provider) so the gateway's send_file fails closed cleanly.
+                self._ensure_media_egress()
                 if await self._start_gateway():
                     self._record(LifecycleStep.GATEWAY)
                 self._record(LifecycleStep.READY)
@@ -1763,6 +1904,148 @@ class Runtime:
             revoked=options.revoke_pending,
         )
 
+    def _open_media_store(self) -> None:
+        """Open the filesystem media store over ``Database.media`` (P5-8c).
+
+        Built unconditionally after storage/reconciliation — not only in the gateway
+        step — because inbound media (P5-2) and the cleanup sweeper need it regardless
+        of ``gateway.enabled``. No lifecycle step is recorded (the frozen trace is
+        unchanged). No path is logged: only the quota and the sweep interval.
+
+        Failure modes: :class:`~unsloth_remote.errors.UnslothRemoteError`
+        (``media_disk_full``) when a media directory cannot be created or is a
+        link/reparse point; startup then rolls back and closes storage/logs. ``internal``
+        when the database is absent (a composition-root defect).
+        """
+        if self._media_store is not None:
+            return
+        db = self._require_db()
+        store = FileMediaStore(
+            settings=self._settings,
+            repository=db.media,
+            clock=self._clock,
+            ids=self._ids,
+            cwd=self._cwd,
+        )
+        self._media_store = store
+        _LOG.info(
+            "app.media_store_ready",
+            quota_bytes=store.quota_bytes,
+            cleanup_interval_s=int(self._settings.media.cleanup_interval_s),
+        )
+
+    async def _start_media_sweeper(self) -> None:
+        """Start the background cleanup sweeper after the bus (P5-8c).
+
+        The first best-effort sweep is awaited inside the sweeper's start, so it is done
+        before readiness; a failing sweep is logged with its code/class only and never
+        fails startup.
+
+        Failure modes: ``internal`` when the media store was not opened (a wiring
+        defect); propagates :class:`asyncio.CancelledError`. The caller's rollback stops
+        the sweeper before the database closes.
+        """
+        if self._media_sweeper is not None:
+            return
+        store = self._media_store
+        if store is None:
+            raise _internal("the media store must be open before the cleanup sweeper")
+        sweeper = _MediaCleanupSweeper(
+            store,
+            clock=self._clock,
+            interval_s=float(self._settings.media.cleanup_interval_s),
+        )
+        self._media_sweeper = sweeper
+        await sweeper.start()
+
+    async def _stop_media_sweeper(self) -> None:
+        """Cancel and await the media sweeper before the bus drains / storage closes.
+
+        Failure modes: none surfaced — a failing stop is logged without a body or path
+        and the rest of shutdown still runs. Propagates :class:`asyncio.CancelledError`
+        after restoring the sweeper so a cancelled shutdown stays retryable.
+        """
+        sweeper, self._media_sweeper = self._media_sweeper, None
+        if sweeper is None:
+            return
+        try:
+            await sweeper.stop()
+        except asyncio.CancelledError:
+            self._media_sweeper = sweeper
+            raise
+        except Exception:  # noqa: BLE001 - a stuck sweep cannot block the database close
+            _LOG.error("app.media_sweeper_stop_failed", step="stop")
+
+    def _resolve_upload_bot(self) -> UploadBot | None:
+        """Resolve the Bot API surface for a file upload, or ``None`` (lazy bot, P5-8c).
+
+        The provider is called by :class:`~unsloth_remote.telegram.files.TelegramFileUploader`
+        on every upload. Before :meth:`_bind_bot_proxy` runs (Telegram disabled, proxy
+        unbound, or no Telegram step yet) it returns ``None`` so the uploader fails
+        closed with ``telegram_unavailable``. It also returns ``None`` when the bound
+        surface has no ``send_document`` (e.g. a minimal test double), never raising.
+
+        Inputs: none. Outputs: the bound bot surface cast to ``UploadBot``, or ``None``.
+        Failure modes: none.
+        """
+        proxy = self._bot_proxy
+        if proxy is None:
+            return None
+        sender = proxy.sender
+        if sender is None:
+            return None
+        if not callable(getattr(sender, "send_document", None)):
+            return None
+        return cast(UploadBot, sender)
+
+    def _ensure_media_egress(self) -> MediaArtifactEgress:
+        """Build the uploader and ``MediaArtifactEgress`` over the open store (P5-8c).
+
+        Idempotent. Called just before the Telegram transport starts (so the uploader
+        can share the transport's limiter) and again after the telegram step when
+        Telegram is disabled (so the gateway's ``send_file`` still gets a real port that
+        fails closed with ``telegram_unavailable`` through the provider returning
+        ``None``). The port never accepts a path and the uploader never touches the
+        filesystem.
+
+        Failure modes:
+            * ``internal`` when the media store is not open (a wiring defect).
+            * :class:`ValueError` from the uploader for an invalid limiter bound (not
+              reachable with the transport's validated limiter).
+            * The ``storage_*`` taxonomy from :meth:`_require_db`.
+        """
+        if self._media_egress is not None:
+            return self._media_egress
+        store = self._media_store
+        if store is None:
+            raise _internal("the media store must be open before the egress port")
+        limiter_obj = (
+            getattr(self._telegram, "limiter", None) if self._telegram is not None else None
+        )
+        limiter = cast(RateLimiter, limiter_obj) if limiter_obj is not None else None
+        uploader = TelegramFileUploader(
+            bot_provider=self._resolve_upload_bot,
+            limiter=limiter,
+            clock=self._clock.monotonic,
+        )
+        egress = MediaArtifactEgress(
+            store=store,
+            uploader=uploader,
+            clock=self._clock,
+            ids=self._ids,
+            settings=self._settings,
+            repository=self._require_db().media,
+        )
+        self._media_uploader = uploader
+        self._media_egress = egress
+        _LOG.info(
+            "app.media_egress_wired",
+            uploader=True,
+            limiter=limiter is not None,
+            repository=True,
+        )
+        return egress
+
     async def _start_events(self) -> None:
         """Build the journal and the bus and start them as one unit (§1.4 step 6).
 
@@ -1934,6 +2217,9 @@ class Runtime:
             card_lookup=self._card_sender,
         )
         self._telegram = transport
+        # Built before the transport starts so the uploader shares the bot limiter and
+        # the lazy provider stays None until _bind_bot_proxy runs (fail closed).
+        self._ensure_media_egress()
         await transport.start()
         self._bind_bot_proxy(transport)
         self._ensure_notification_port(transport)
@@ -2219,6 +2505,7 @@ class Runtime:
         question_service = self._question_service
         if approval_service is None or question_service is None:  # pragma: no cover
             raise _internal("approval/question services must exist before the gateway")
+        artifact_egress = self._ensure_media_egress()
         server_holder: list[GatewayServerPort] = []
         status = GatewayStatusProvider(
             version=PACKAGE_VERSION,
@@ -2237,7 +2524,7 @@ class Runtime:
             notification=notification,
             approval=approval_service,
             question=question_service,
-            artifact=UnavailableArtifactEgressPort(self._ids),
+            artifact=artifact_egress,
             status=status,
         )
         self._gateway_status = status
@@ -2317,6 +2604,9 @@ class Runtime:
         self._gateway_services = None
         self._gateway_status = None
         self._bot_proxy = None
+        self._media_egress = None
+        self._media_uploader = None
+        self._media_store = None
         self._records_rehydrated = False
 
     def _chat_limits(self) -> ChatLimits:
@@ -2533,12 +2823,12 @@ class Runtime:
     async def stop(self) -> None:
         """Stop in the reverse §1.3 order. Idempotent and never raises.
 
-        Order: mark not ready (readiness false immediately) → stop the gateway → close
-        the notification outbox → stop the Telegram transport (no new handler can
-        enqueue work) → close the Studio client (no ``/chat`` request can outlive the
-        transport) → stop the Studio monitor/catalog tasks → drain and stop the bus
-        (which also stops the journal) → close the database with a WAL checkpoint →
-        flush and close the log handlers.
+        Order: mark not ready (readiness false immediately) → stop the gateway → stop
+        the media cleanup sweeper → close the notification outbox → stop the Telegram
+        transport (no new handler can enqueue work) → close the Studio client (no
+        ``/chat`` request can outlive the transport) → stop the Studio monitor/catalog
+        tasks → drain and stop the bus (which also stops the journal) → close the
+        database with a WAL checkpoint → flush and close the log handlers.
 
         Inputs: none. Outputs: ``None``; :attr:`phase` is ``stopped``, :attr:`telegram`,
         :attr:`studio_client`, :attr:`studio_chat` and :attr:`sessions` are ``None`` and
@@ -2565,6 +2855,7 @@ class Runtime:
             _LOG.info("app.stopping", steps=len(self._steps))
 
             await self._close_gateway()
+            await self._stop_media_sweeper()
             await self._close_notification_port()
             await self._close_telegram()
             if await self._close_studio():
@@ -2655,14 +2946,16 @@ class Runtime:
         a final ``rollback`` step is appended. Every closer swallows its own error so
         the original exception is the one the caller sees. The gateway goes first: a
         failed start must never leave an inbound listener serving tool calls into a
-        bus or a database that is closing; then the notification outbox worker, the
-        Telegram transport, the Studio client, the Studio monitor/catalog tasks and the
-        services; finally the bus, database and log handlers. No token or body is ever
-        logged; the failure record carries only the redacted code.
+        bus or a database that is closing; then the media cleanup sweeper, the
+        notification outbox worker, the Telegram transport, the Studio client, the
+        Studio monitor/catalog tasks and the media/approval/question services; finally
+        the bus, database and log handlers. No token or body is ever logged; the failure
+        record carries only the redacted code.
 
         Failure modes: none surfaced; propagates :class:`asyncio.CancelledError`.
         """
         await self._close_gateway()
+        await self._stop_media_sweeper()
         await self._close_notification_port()
         await self._close_telegram()
         await self._close_studio()

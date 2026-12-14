@@ -66,11 +66,11 @@ from unsloth_remote.lifecycle import (
     Runtime,
     RuntimePhase,
     SessionStoreAdapter,
-    UnavailableArtifactEgressPort,
     build_secret_provider,
     build_telegram_transport,
 )
 from unsloth_remote.mcp import GatewayServices, GatewayStatusProvider
+from unsloth_remote.media import FileMediaStore, MediaArtifactEgress
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.health import ComponentStatus, HealthSnapshot
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
@@ -79,16 +79,20 @@ from unsloth_remote.ports import (
     CatalogSnapshot,
     ChatRequest,
     ChatResult,
+    EgressHandle,
     LoadedModel,
+    MediaKind,
     MessageRecord,
     NotifyLevel,
     NotifyRequest,
     Origin,
     RiskLevel,
+    SendReceipt,
     SessionKey,
     SessionRecord,
     StudioSnapshot,
     TelegramHealth,
+    UploadReceipt,
 )
 from unsloth_remote.security import ApprovalService, QuestionService
 from unsloth_remote.storage import Database, ReconcileOptions, faults
@@ -97,10 +101,12 @@ from unsloth_remote.studio.chat import StudioChat
 from unsloth_remote.telegram import (
     BotState,
     ChatLimits,
+    RateLimiter,
     TelegramBot,
     TelegramCardSender,
     TelegramNotificationPort,
 )
+from unsloth_remote.telegram.files import TelegramFileUploader
 
 #: Fixed instant every lifecycle test starts from (2026-12-12 12:00:00 UTC).
 START = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
@@ -368,6 +374,8 @@ class FakeTransport:
         fail_start: BaseException | None = None,
         fail_stop: BaseException | None = None,
         runtime: Runtime | None = None,
+        sender: object | None = None,
+        limiter: Any = None,
     ) -> None:
         """Create the fake transport. Failure modes: none."""
         self.poller = POLL_STOPPED
@@ -376,6 +384,10 @@ class FakeTransport:
         self.fail_start = fail_start
         self.fail_stop = fail_stop
         self.runtime = runtime
+        # P5-8c: optional Bot API surface and limiter, discovered by the runtime's
+        # lazy bot proxy and uploader wiring exactly like the real TelegramBot.
+        self.sender = sender
+        self.limiter = limiter
         self.observed_at_stop: dict[str, Any] | None = None
 
     async def start(self) -> None:
@@ -2476,7 +2488,11 @@ async def test_gateway_starts_after_telegram_and_registers_required_component(
         assert runtime.gateway_state == "running"
         assert runtime.gateway_services is not None
         assert isinstance(runtime.gateway_services, GatewayServices)
-        assert isinstance(runtime.gateway_services.artifact, UnavailableArtifactEgressPort)
+        assert isinstance(runtime.gateway_services.artifact, MediaArtifactEgress)
+        assert runtime.gateway_services.artifact is runtime.media_egress
+        assert isinstance(runtime.media_store, FileMediaStore)
+        assert isinstance(runtime.media_egress, MediaArtifactEgress)
+        assert isinstance(runtime.media_uploader, TelegramFileUploader)
         assert runtime.gateway_status is not None
         assert isinstance(runtime.gateway_status, GatewayStatusProvider)
         assert runtime.gateway_services.owner_chat_id == TELEGRAM_OWNER_CHAT_ID
@@ -2537,6 +2553,9 @@ async def test_gateway_starts_after_telegram_and_registers_required_component(
     assert runtime.notification_port is None
     assert runtime.studio_health is None
     assert runtime.studio_catalog is None
+    assert runtime.media_store is None
+    assert runtime.media_uploader is None
+    assert runtime.media_egress is None
 
 
 async def test_disabled_gateway_is_skipped_and_exposes_no_gateway_objects(
@@ -2846,17 +2865,17 @@ async def test_gateway_status_snapshot_reports_counters_sessions_telegram_and_st
         await runtime.stop()
 
 
-async def test_fail_closed_artifact_port_returns_artifact_missing(
+async def test_missing_artifact_fails_closed_with_artifact_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Until P5, ``send_file`` fails closed: no path, no I/O, ``artifact_missing``."""
+    """The real egress port still fails closed for an unknown artifact id (P5-8c)."""
     wiring = make_gateway_runtime(tmp_path, monkeypatch)
     runtime = wiring.runtime
     await runtime.start()
     try:
         services = runtime.gateway_services
         assert services is not None
-        assert isinstance(services.artifact, UnavailableArtifactEgressPort)
+        assert isinstance(services.artifact, MediaArtifactEgress)
         receipt = await services.artifact.send(
             "art_" + "a" * 22, TELEGRAM_OWNER_CHAT_ID, "caption", 1.0
         )
@@ -2873,12 +2892,13 @@ async def test_fail_closed_artifact_port_returns_artifact_missing(
 
 
 class FakeBotSurface:
-    """A recording Bot API surface satisfying both the card and message seams."""
+    """A recording Bot API surface satisfying the card, message and upload seams."""
 
     def __init__(self) -> None:
         self.messages: list[tuple[int, str, Any]] = []
         self.edits: list[tuple[int, int, str, Any]] = []
         self.markup_edits: list[tuple[int, int, Any]] = []
+        self.documents: list[dict[str, Any]] = []
 
     async def send_message(
         self,
@@ -2913,6 +2933,33 @@ class FakeBotSurface:
     ) -> Any:
         self.markup_edits.append((chat_id, message_id, reply_markup))
         return SimpleNamespace(message_id=message_id)
+
+    async def send_document(
+        self,
+        chat_id: int,
+        document: Any,
+        *,
+        caption: str | None = None,
+        filename: str | None = None,
+        parse_mode: str | None = None,
+        read_timeout: float | None = None,
+        write_timeout: float | None = None,
+        connect_timeout: float | None = None,
+    ) -> Any:
+        """Record one ``sendDocument`` upload and return a sent message."""
+        self.documents.append(
+            {
+                "chat_id": chat_id,
+                "bytes": document.read(),
+                "caption": caption,
+                "filename": filename,
+                "parse_mode": parse_mode,
+                "read_timeout": read_timeout,
+                "write_timeout": write_timeout,
+                "connect_timeout": connect_timeout,
+            }
+        )
+        return SimpleNamespace(message_id=9000 + len(self.documents))
 
 
 async def test_lazy_bot_proxy_binds_after_real_bot_start_for_cards_and_notifications(
@@ -2979,6 +3026,326 @@ async def test_lazy_bot_proxy_binds_after_real_bot_start_for_cards_and_notificat
         assert notification.status == "delivered"
         assert notification.telegram_message_id == 102
         assert fake_bot.messages[1][1] == "hello owner"
+    finally:
+        await runtime.stop()
+
+
+# --------------------------------------------------------------------------- #
+# Media store, artifact egress and cleanup sweeper (P5-8c)
+# --------------------------------------------------------------------------- #
+
+
+async def test_media_store_and_sweeper_are_wired_when_gateway_is_disabled(
+    tmp_path: Path,
+) -> None:
+    """The store/uploader/egress exist and the sweeper runs even with no gateway."""
+    runtime = make_runtime(tmp_path, settings=build_settings(tmp_path))
+    assert runtime.media_store is None
+    assert runtime.media_uploader is None
+    assert runtime.media_egress is None
+
+    await runtime.start()
+    try:
+        assert runtime.steps == STARTUP_ORDER  # no new lifecycle step
+        assert isinstance(runtime.media_store, FileMediaStore)
+        assert isinstance(runtime.media_uploader, TelegramFileUploader)
+        assert isinstance(runtime.media_egress, MediaArtifactEgress)
+        assert runtime.gateway_services is None
+        assert "media-cleanup" in {task.get_name() for task in asyncio.all_tasks()}
+        records = log_records(tmp_path)
+        swept = [record for record in records if record.get("event") == "app.media_swept"]
+        assert len(swept) == 1
+        assert swept[0]["deleted"] == 0
+        assert swept[0]["failures"] == 0
+        assert swept[0]["freed_bytes"] == 0
+        assert swept[0]["ts"] == "2026-12-12T12:00:00.000Z"  # injected clock only
+        # The store layout lives under the injected cwd (tmp_path/data), never logged.
+        assert (tmp_path / "data" / "media" / "incoming").is_dir()
+        assert (tmp_path / "data" / "tmp").is_dir()
+        assert "app.media_store_ready" in {record.get("event") for record in records}
+        assert "app.media_egress_wired" in {record.get("event") for record in records}
+    finally:
+        await runtime.stop()
+
+    assert runtime.media_store is None
+    assert runtime.media_uploader is None
+    assert runtime.media_egress is None
+    await asyncio.sleep(0)
+    assert "media-cleanup" not in {task.get_name() for task in asyncio.all_tasks()}
+    text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+    assert str(tmp_path) not in text
+
+
+async def test_sweeper_failure_is_best_effort_and_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing sweep cannot fail startup and never logs a path or token."""
+
+    async def _failing_sweep(_self: FileMediaStore, _now: Any) -> Any:
+        raise RuntimeError(f"boom {TELEGRAM_TOKEN} under {tmp_path}")
+
+    monkeypatch.setattr(FileMediaStore, "sweep", _failing_sweep)
+    runtime = make_runtime(tmp_path, settings=build_settings(tmp_path))
+    await runtime.start()
+    try:
+        assert runtime.phase is RuntimePhase.RUNNING
+        assert (await runtime.health()).ready is True
+        failures = [
+            record
+            for record in log_records(tmp_path)
+            if record.get("event") == "app.media_sweep_failed"
+        ]
+        assert len(failures) == 1
+        assert failures[0]["error_code"] == "internal"
+        assert failures[0]["error_class"] == "RuntimeError"
+        payload = json.dumps(failures[0])
+        assert TELEGRAM_TOKEN not in payload
+        assert str(tmp_path) not in payload
+        text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        assert TELEGRAM_TOKEN not in text
+        assert str(tmp_path) not in text
+    finally:
+        await runtime.stop()
+    await asyncio.sleep(0)
+    assert "media-cleanup" not in {task.get_name() for task in asyncio.all_tasks()}
+
+
+@pytest.mark.parametrize("failing_step", ["telegram", "gateway"])
+async def test_media_sweeper_is_cancelled_on_startup_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failing_step: str,
+) -> None:
+    """A rollback after the sweeper started leaves no media-cleanup task or store."""
+    if failing_step == "telegram":
+        failure = UnslothRemoteError("telegram_unavailable", message="forced")
+        transport = FakeTransport(fail_start=failure)
+        runtime, _transport, _factory = make_telegram_runtime(tmp_path, transport=transport)
+    else:
+        wiring = make_gateway_runtime(tmp_path, monkeypatch, fail_start=GatewayBindError(8790))
+        runtime = wiring.runtime
+
+    with pytest.raises(UnslothRemoteError):
+        await runtime.start()
+
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.steps[-1] is LifecycleStep.ROLLBACK
+    assert runtime.media_store is None
+    assert runtime.media_uploader is None
+    assert runtime.media_egress is None
+    assert runtime.db is None
+    # The startup sweep happened before the failure; the task did not survive it.
+    assert any(record.get("event") == "app.media_swept" for record in log_records(tmp_path))
+    await asyncio.sleep(0)
+    names = {task.get_name() for task in asyncio.all_tasks()}
+    assert "media-cleanup" not in names
+    assert "events-journal" not in names
+
+
+class ProbingTransport(FakeTransport):
+    """A transport that attempts a ``send_file`` during ``start`` (before bot bind)."""
+
+    def __init__(self, *, sender: object, limiter: Any) -> None:
+        super().__init__(sender=sender, limiter=limiter)
+        self.probe_receipt: SendReceipt | None = None
+        self.probe_artifact_id: str | None = None
+
+    async def start(self) -> None:
+        """Probe the egress port while the lazy bot proxy is still unbound."""
+        runtime = self.runtime
+        assert runtime is not None
+        assert runtime.media_store is not None
+        assert runtime.media_egress is not None
+        record = await runtime.media_store.save_artifact(
+            b"probe artifact",
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            direction="egress",
+            declared_name="probe.txt",
+        )
+        self.probe_artifact_id = record.artifact_id
+        self.probe_receipt = await runtime.media_egress.send(
+            record.artifact_id, TELEGRAM_OWNER_CHAT_ID, None, 30.0
+        )
+        await super().start()
+
+
+async def test_artifact_egress_delivers_through_lazy_bot_and_shares_limiter(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Provider is ``None`` before binding (fail closed) and the bot after start."""
+    fake_bot = FakeBotSurface()
+    limiter = RateLimiter(per_minute=30, burst=10)
+    transport = ProbingTransport(sender=fake_bot, limiter=limiter)
+    wiring = make_gateway_runtime(tmp_path, monkeypatch, transport=transport)
+    runtime = wiring.runtime
+
+    await runtime.start()
+    try:
+        # During transport.start() the proxy was created but not yet bound: the
+        # uploader provider returned None -> uploader telegram_unavailable receipt.
+        assert transport.probe_receipt is not None
+        assert transport.probe_artifact_id is not None
+        assert transport.probe_receipt.ok is False
+        assert transport.probe_receipt.status == "failed"
+        assert transport.probe_receipt.error_code == "telegram_unavailable"
+        assert transport.probe_receipt.send_id.startswith("snd_")
+        assert fake_bot.documents == []
+
+        # After start the proxy is bound and the uploader shares the bot limiter.
+        assert runtime.media_uploader is not None
+        assert runtime.media_uploader._limiter is limiter
+        services = runtime.gateway_services
+        assert services is not None
+        assert services.artifact is runtime.media_egress
+        assert isinstance(services.artifact, MediaArtifactEgress)
+
+        receipt = await services.artifact.send(
+            transport.probe_artifact_id, TELEGRAM_OWNER_CHAT_ID, "caption", 30.0
+        )
+        assert receipt.ok is True
+        assert receipt.status == "delivered"
+        assert receipt.telegram_message_id == 9001
+        assert receipt.size_bytes == len(b"probe artifact")
+        assert receipt.sha256 == hashlib.sha256(b"probe artifact").hexdigest()
+        assert receipt.kind is MediaKind.document
+        assert receipt.send_id == transport.probe_receipt.send_id  # failed retry reused
+        assert len(fake_bot.documents) == 1
+        upload = fake_bot.documents[0]
+        assert upload["chat_id"] == TELEGRAM_OWNER_CHAT_ID
+        assert upload["bytes"] == b"probe artifact"
+        assert upload["caption"] == "caption"
+        assert upload["filename"] == f"{transport.probe_artifact_id}.txt"
+        assert upload["parse_mode"] is None
+    finally:
+        await runtime.stop()
+
+
+async def test_artifact_egress_fails_closed_when_telegram_is_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without Telegram the gateway egress port returns ``telegram_unavailable``."""
+    settings = build_settings(tmp_path, telegram_enabled=False, gateway_enabled=True)
+    wiring = make_gateway_runtime(tmp_path, monkeypatch, settings=settings)
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        assert runtime.telegram is None
+        assert runtime.media_store is not None
+        assert runtime.media_egress is not None
+        assert runtime.media_uploader is not None
+        assert runtime.media_uploader._resolve_bot() is None
+        services = runtime.gateway_services
+        assert services is not None
+        assert isinstance(services.artifact, MediaArtifactEgress)
+
+        record = await runtime.media_store.save_artifact(
+            b"offline artifact",
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            direction="egress",
+            declared_name="offline.txt",
+        )
+        receipt = await services.artifact.send(
+            record.artifact_id, TELEGRAM_OWNER_CHAT_ID, "caption", 30.0
+        )
+        assert receipt.ok is False
+        assert receipt.status == "failed"
+        assert receipt.error_code == "telegram_unavailable"
+        assert receipt.telegram_message_id is None
+        assert receipt.send_id.startswith("snd_")
+        assert receipt.size_bytes == len(b"offline artifact")
+        assert receipt.kind is MediaKind.document
+        assert "media-cleanup" in {task.get_name() for task in asyncio.all_tasks()}
+    finally:
+        await runtime.stop()
+
+
+class RecordingUploader:
+    """A fake ``TelegramFileUploader`` recording one upload receipt."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    async def upload(
+        self,
+        chat_id: int,
+        handle: EgressHandle,
+        *,
+        caption: str | None,
+        filename: str,
+        mime: str,
+        deadline_s: float,
+    ) -> UploadReceipt:
+        """Record the verified handle contents and report delivery."""
+        data = handle.stream.read()
+        self.calls.append(
+            {
+                "chat_id": chat_id,
+                "artifact_id": handle.artifact_id,
+                "bytes": data,
+                "caption": caption,
+                "filename": filename,
+                "mime": mime,
+                "deadline_s": deadline_s,
+                "has_path": hasattr(handle, "path"),
+            }
+        )
+        return UploadReceipt(
+            ok=True,
+            telegram_message_id=7001,
+            error_code=None,
+            retry_after_s=None,
+        )
+
+
+async def test_gateway_artifact_works_through_injected_uploader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gateway port is the real egress over an injected fake uploader."""
+    uploader = RecordingUploader()
+    created: list[dict[str, Any]] = []
+
+    def _factory(*, bot_provider: Any, limiter: Any, clock: Any) -> RecordingUploader:
+        created.append({"bot_provider": bot_provider, "limiter": limiter, "clock": clock})
+        return uploader
+
+    monkeypatch.setattr(lifecycle_module, "TelegramFileUploader", _factory)
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        assert len(created) == 1
+        assert callable(created[0]["bot_provider"])
+        assert runtime.media_uploader is uploader
+        assert runtime.media_store is not None
+        assert runtime.media_egress is not None
+        services = runtime.gateway_services
+        assert services is not None
+        assert isinstance(services.artifact, MediaArtifactEgress)
+
+        record = await runtime.media_store.save_artifact(
+            b"injected artifact",
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            direction="egress",
+            declared_name="report.txt",
+        )
+        receipt = await services.artifact.send(
+            record.artifact_id, TELEGRAM_OWNER_CHAT_ID, "report caption", 45.0
+        )
+        assert receipt.ok is True
+        assert receipt.status == "delivered"
+        assert receipt.telegram_message_id == 7001
+        assert receipt.error_code is None
+        assert receipt.sha256 == hashlib.sha256(b"injected artifact").hexdigest()
+        assert len(uploader.calls) == 1
+        call = uploader.calls[0]
+        assert call["chat_id"] == TELEGRAM_OWNER_CHAT_ID
+        assert call["artifact_id"] == record.artifact_id
+        assert call["bytes"] == b"injected artifact"
+        assert call["caption"] == "report caption"
+        assert call["filename"] == f"{record.artifact_id}.txt"
+        assert call["mime"] == "text/plain"
+        assert call["has_path"] is False
+        assert call["deadline_s"] == 45.0
     finally:
         await runtime.stop()
 
@@ -3086,14 +3453,15 @@ def test_core_root_wires_no_forbidden_transport(module_path: Path, wires_telegra
     may import ``unsloth_remote.studio`` as well: the runtime builds and closes the one
     chat client ``/chat`` needs. Since **P7-4a** ``lifecycle.py`` may also import
     ``unsloth_remote.mcp``: it constructs and starts the upstream gateway server and its
-    services. Everything else that can send, receive, listen or execute stays out until
+    services. Since **P5-8c** ``lifecycle.py`` may import ``unsloth_remote.media``: it
+    owns the filesystem media store, the real artifact egress and the cleanup sweeper.
+    Everything else that can send, receive, listen or execute stays out until
     its own phase wires it, and ``main.py`` in particular never drives a transport
     directly: it owns the entry point, not the wiring. A direct
     ``python-telegram-bot`` import (``telegram``) stays forbidden in both files, because
     PTB is driven only inside ``unsloth_remote.telegram``.
     """
     forbidden = (
-        "unsloth_remote.media",
         "unsloth_remote.agents",
         "httpx",
         "uvicorn",
@@ -3109,6 +3477,10 @@ def test_core_root_wires_no_forbidden_transport(module_path: Path, wires_telegra
     assert uses_telegram is wires_telegram
     uses_mcp = any(name.startswith("unsloth_remote.mcp") for name in imported)
     assert uses_mcp is wires_telegram
+    # P5-8c: lifecycle constructs the media store/egress and cleanup sweeper; main
+    # remains an entry point that imports no feature transport/package directly.
+    uses_media = any(name.startswith("unsloth_remote.media") for name in imported)
+    assert uses_media is wires_telegram
 
 
 def test_studio_is_imported_only_by_the_composition_root() -> None:

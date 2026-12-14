@@ -3,12 +3,13 @@
 This module is deliberately tiny: it loads settings, builds one
 :class:`~unsloth_remote.lifecycle.Runtime`, waits for a shutdown signal and stops it.
 It contains **no** feature wiring of its own — the Telegram transport, the Studio
-chat/monitoring ports and the upstream MCP gateway with its services are built and
-stopped by the :class:`Runtime` (P3-1b, P3-4b, P7-4a), and the media store is added by
-its own phase at the ``Runtime`` hand-off point, so this file never grows into a second
+chat/monitoring ports, the upstream MCP gateway with its services and the media
+store/artifact egress plus its cleanup sweeper are built and stopped by the
+:class:`Runtime` (P3-1b, P3-4b, P5-8c, P7-4a), so this file never grows into a second
 implementation of them. ``lifecycle`` is the one module allowed to construct the
-Studio client; this entry point only starts and stops the runtime, so it does not
-import ``unsloth_remote.studio`` itself.
+Studio client and the media/uploader services; this entry point only starts and stops
+the runtime, so it does not import ``unsloth_remote.studio`` or ``unsloth_remote.media``
+itself.
 
 There is no console script and no package entry point yet (that is P8). Run it as::
 
