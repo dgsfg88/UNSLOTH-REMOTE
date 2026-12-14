@@ -3,8 +3,8 @@
 These tests start the real composition root over a temporary SQLite database with
 only the Telegram transport faked, so no socket or Bot API is used. They prove that
 startup revocation expires both pending approval and question records before the
-runtime is ready, that an old card can no longer approve/answer anything, and record
-the audit gap reported as P7-6 D-1 (strict xfail).
+runtime is ready, that an old card can no longer approve/answer anything, and that
+startup revocation writes one expiry audit row per expired record (P7-6 D-1).
 """
 
 from __future__ import annotations
@@ -178,14 +178,6 @@ async def test_startup_with_zero_grace_expires_both_kinds_and_old_cards_cannot_a
         await runtime.stop()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "P7-6 D-1: storage reconcile expires the rows before the services are built, so "
-        "startup emergency revocation writes no per-record expiry audit rows "
-        "(owner: architecture-engineer / security-engineer)"
-    ),
-)
 async def test_startup_emergency_revocation_audits_each_expired_record_once(
     tmp_path: Path,
 ) -> None:
