@@ -1,10 +1,11 @@
-"""Process lifecycle and composition root (P2-5, P3-1b, P3-4b, ``ARCHITECTURE.md`` §1.4).
+"""Process lifecycle and composition root (P2-5, P3-1b, P3-4b, P7-4a, ``ARCHITECTURE.md`` §1.4).
 
 One :class:`Runtime` object owns the start and stop sequence of the core platform.
 It is the only place that knows the concrete storage, events, monitoring, secret,
-Telegram and Studio-chat classes (§2.2 rule 5) and it holds **no business logic**: it
-wires, starts, reports health and stops. The MCP gateway, media and agents are
-deliberately absent — later phases add them at the marked points, not here.
+Telegram, Studio, security-service and upstream-MCP-gateway classes (§2.2 rule 5)
+and it holds **no business logic**: it wires, starts, reports health and stops. Media
+is deliberately absent until P5; the fail-closed artifact port returns
+``artifact_missing`` rather than pretending ``send_file`` exists.
 
 Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and readiness)
 ---------------------------------------------------------------------------------------
@@ -32,16 +33,28 @@ Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and re
    optional ``telegram`` component, take the first observation, and require
    readiness before serving anything.
 #. **telegram** — build the Studio chat ports (:class:`~.SessionStoreAdapter`,
-   ``StudioClient``/``StudioChat`` when the transport is enabled, P3-4b), then build and
-   start the long-polling transport (P3-1b). Skipped entirely when ``telegram.enabled``
-   is false: no step is recorded, no component appears and nothing is reported ``down``.
+   ``StudioClient``/``StudioChat`` when the transport is enabled, P3-4b), build the
+   card/approval/question/notification services and start the long-polling transport
+   (P3-1b, P7-4a). Skipped when ``telegram.enabled`` is false: no step is recorded for
+   the transport itself, no telegram component appears and nothing is reported ``down``.
+#. **gateway** — build the Studio health monitor/catalog cache, the gateway services
+   (including the fail-closed artifact port) and the loopback MCP gateway, start it,
+   register its **required** health component and start the background Studio probes
+   (P4-6, P7-4a). Skipped when ``gateway.enabled`` is false.
 #. **ready** — the runtime is running; ``app.ready`` logs the final aggregate.
 
-Shutdown is the reverse order (§1.3): mark not ready, stop the Telegram transport, close
-the Studio client, drain and stop the bus, close the database with
+Rehydration runs after reconciliation and before the gateway listener can serve:
+``ApprovalService.rehydrate``/``QuestionService.rehydrate`` fail closed on cards whose
+send never committed, and with ``gateway.rotation_grace_s == 0`` the services revoke any
+remaining pending records with ``token_rotated`` (H-3).
+
+Shutdown is the reverse order (§1.3): mark not ready, stop the gateway, close the
+notification outbox, stop the Telegram transport, close the Studio client, stop the
+Studio monitor/catalog tasks, drain and stop the bus, close the database with
 ``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers. Every step is idempotent; a
-failed start rolls back what it created — including a half-started transport and an
-already-built Studio client — and leaves the runtime ``failed``, never half-running.
+failed start rolls back what it created — including a half-started gateway, a
+half-started transport, the monitors and an already-built Studio client — and leaves the
+runtime ``failed``, never half-running.
 
 Chat ports are wired here, chat behaviour is not (P3-4b)
 -------------------------------------------------------
@@ -70,10 +83,11 @@ Import boundary
 
 This module and :mod:`unsloth_remote.main` are the **only** modules allowed to import
 ``unsloth_remote.studio``: the client is a transport the runtime owns and closes, exactly
-like the Telegram transport. ``unsloth_remote.mcp``, ``unsloth_remote.media``,
-``unsloth_remote.agents``, ``httpx`` and ``uvicorn`` stay forbidden here — the Studio
-package is the one place that speaks HTTP, and the composition root never re-implements
-it.
+like the Telegram transport. Since P7-4a the composition root also constructs
+``unsloth_remote.mcp``'s upstream gateway server and the security-owned approval/question
+services; it still never imports ``unsloth_remote.media``, ``unsloth_remote.agents``,
+``httpx`` or ``uvicorn`` directly — those stay behind their ports and packages, and the
+Studio package remains the one place that speaks Studio HTTP.
 
 Telegram is optional, never a readiness gate (P3-1b)
 ----------------------------------------------------
@@ -118,6 +132,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final, Protocol, cast
 
+from unsloth_remote import __version__ as PACKAGE_VERSION
 from unsloth_remote.config import (
     CONFIG_INVALID,
     CONFIG_LOOPBACK_REFUSED,
@@ -128,7 +143,20 @@ from unsloth_remote.config import (
     load_settings,
 )
 from unsloth_remote.errors import UnslothRemoteError
-from unsloth_remote.events import EventBus, EventJournal, RepositoryJournalStore
+from unsloth_remote.events import (
+    AppStarted,
+    EventBus,
+    EventFactory,
+    EventJournal,
+    RepositoryJournalStore,
+    SingleResolutionLatch,
+)
+from unsloth_remote.mcp import (
+    TOOL_NAMES,
+    GatewayServer,
+    GatewayServices,
+    GatewayStatusProvider,
+)
 from unsloth_remote.monitoring.clock import SystemClock
 from unsloth_remote.monitoring.health import (
     CheckOutcome,
@@ -144,28 +172,44 @@ from unsloth_remote.monitoring.logging import (
     get_logger,
 )
 from unsloth_remote.ports import (
+    ArtifactEgressPort,
+    CatalogSnapshot,
     Clock,
     IdGenerator,
+    IdKind,
     MessageRecord,
+    SendReceipt,
     SessionKey,
     SessionRecord,
     SessionStore,
     StudioChatClient,
+    StudioSnapshot,
     TelegramHealth,
 )
+from unsloth_remote.security import ApprovalService, AuditTrail, QuestionService
 from unsloth_remote.security.secrets import SecretFileProvider, verify_effective_secrets
 from unsloth_remote.storage import Database, ReconcileOptions, reconcile
 from unsloth_remote.storage.records import ReconciliationReport
 from unsloth_remote.studio import StudioClient
 from unsloth_remote.studio.chat import StudioChat
+from unsloth_remote.studio.health import StudioCatalogCache, StudioHealthMonitor
 from unsloth_remote.telegram import (
     DEFAULT_PERSONA_SLUG,
+    ApprovalDecider,
+    CardLookup,
     ChatLimits,
+    QuestionAsker,
+    RateLimiter,
     TelegramBot,
+    TelegramCardSender,
+    TelegramNotificationPort,
 )
 
 __all__ = [
     "CHECK_TIMEOUT_S",
+    "GATEWAY_COMPONENT",
+    "GATEWAY_DISABLED",
+    "GATEWAY_UNKNOWN",
     "HEALTH_COMPONENTS",
     "TELEGRAM_COMPONENT",
     "LifecycleStep",
@@ -173,11 +217,14 @@ __all__ = [
     "RuntimePhase",
     "SessionRepositoryPort",
     "SessionStoreAdapter",
+    "StudioCatalogWorker",
     "StudioChatFactory",
     "StudioClientFactory",
     "StudioClientPort",
+    "StudioHealthWorker",
     "TelegramFactory",
     "TelegramTransport",
+    "UnavailableArtifactEgressPort",
     "build_secret_provider",
     "build_studio_chat",
     "build_studio_client",
@@ -198,6 +245,16 @@ HEALTH_COMPONENTS: Final[tuple[str, ...]] = ("config", "storage", "events", "log
 #: The optional Telegram component (P3-1b). Registered only when the transport is
 #: enabled, always ``required=False``: Telegram never gates readiness.
 TELEGRAM_COMPONENT: Final[str] = "telegram"
+
+#: The required gateway component (P7-4a). Registered when ``gateway.enabled`` is
+#: true and ``required=True``: a gateway that cannot bind aborts startup (§3.2.1).
+GATEWAY_COMPONENT: Final[str] = "gateway"
+
+#: ``Runtime.gateway_state`` when ``gateway.enabled`` is false (not an error).
+GATEWAY_DISABLED: Final[str] = "disabled"
+
+#: ``Runtime.gateway_state`` before the gateway step (or after a failed start).
+GATEWAY_UNKNOWN: Final[str] = "unknown"
 
 #: The three ``TelegramHealth.poller`` tokens of §4.2.9 — the only values that may
 #: ever appear in the carrier or in a health record.
@@ -380,6 +437,254 @@ def build_studio_chat(client: StudioClientPort, settings: StudioSettings) -> Stu
     return StudioChat(cast(StudioClient, client), settings)
 
 
+class StudioHealthWorker(Protocol):
+    """The slice of :class:`StudioHealthMonitor` the runtime starts and stops (P7-4a)."""
+
+    def snapshot(self) -> StudioSnapshot:
+        """Return the cached Studio snapshot without I/O."""
+        ...
+
+    async def start(self) -> None:
+        """Start the background probe loop (idempotent)."""
+        ...
+
+    async def stop(self) -> None:
+        """Cancel and await the probe loop, leaving no orphan task."""
+        ...
+
+
+class StudioCatalogWorker(Protocol):
+    """The slice of :class:`StudioCatalogCache` the runtime starts and stops (P7-4a)."""
+
+    def snapshot(self) -> CatalogSnapshot:
+        """Return the last good catalog snapshot without I/O."""
+        ...
+
+    async def start(self) -> None:
+        """Start the background refresh loop (idempotent)."""
+        ...
+
+    async def stop(self) -> None:
+        """Cancel and await the refresh loop, leaving no orphan task."""
+        ...
+
+
+class GatewayServerPort(Protocol):
+    """The slice of :class:`~unsloth_remote.mcp.GatewayServer` the runtime drives."""
+
+    @property
+    def running(self) -> bool:
+        """Whether the listener is bound and serving."""
+        ...
+
+    @property
+    def runtime(self) -> object:
+        """The tool runtime (carries the pending counters for ``get_status``)."""
+        ...
+
+    @property
+    def registry(self) -> object:
+        """The session table (carries the live session count for ``get_status``)."""
+        ...
+
+    @property
+    def started_mono(self) -> float:
+        """The monotonic reading taken when the listener bound."""
+        ...
+
+    @property
+    def bound_port(self) -> int:
+        """The port currently bound."""
+        ...
+
+    async def start(self) -> int:
+        """Bind the loopback port and start serving."""
+        ...
+
+    async def stop(self) -> None:
+        """Drain in-flight requests and stop the listener (idempotent)."""
+        ...
+
+
+class _BotApiSurface(Protocol):
+    """The Bot API methods the lazy proxy forwards after the bot exists."""
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = True,
+        reply_markup: object | None = None,
+    ) -> object:
+        """Send one message."""
+        ...
+
+    async def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        reply_markup: object | None = None,
+    ) -> object:
+        """Edit one message in place."""
+        ...
+
+    async def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        reply_markup: object | None = None,
+    ) -> object:
+        """Edit one message's inline keyboard."""
+        ...
+
+
+class _LazyBotProxy:
+    """Lazy ``CardBot``/``MessageSender`` proxy bound after the Telegram app exists.
+
+    The card sender and approval/question services must be constructed *before*
+    :class:`TelegramBot` (the bot needs them for callbacks), while the Bot API surface
+    only exists once the application is built/started. This proxy breaks that cycle
+    without editing ``telegram`` modules: construction stores nothing, :meth:`bind`
+    records the bot after ``start()``, and a call before binding fails with the typed
+    ``telegram_unavailable`` error instead of an ``AttributeError``.
+
+    Failure modes: methods propagate the bot's exceptions unchanged (the card/notifier
+    layers convert delivery errors to receipts); a call before binding raises
+    :class:`~unsloth_remote.errors.UnslothRemoteError` ``telegram_unavailable``.
+    """
+
+    __slots__ = ("_sender",)
+
+    def __init__(self) -> None:
+        """Create an unbound proxy. Failure modes: none."""
+        self._sender: _BotApiSurface | None = None
+
+    @property
+    def bound(self) -> bool:
+        """Whether a Bot API surface has been bound. Failure modes: none."""
+        return self._sender is not None
+
+    def bind(self, sender: object) -> None:
+        """Bind the proxy to the bot surface (idempotent last bind wins). None."""
+        self._sender = cast(_BotApiSurface, sender)
+
+    def _require(self) -> _BotApiSurface:
+        """Return the bound bot or raise ``telegram_unavailable``. Never returns ``None``."""
+        if self._sender is None:
+            raise UnslothRemoteError(
+                "telegram_unavailable",
+                message="the Telegram bot is not started yet",
+            )
+        return self._sender
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = True,
+        reply_markup: object | None = None,
+    ) -> object:
+        """Forward ``sendMessage`` to the bound bot.
+
+        Failure modes: the bot's exception unchanged, or ``telegram_unavailable`` when
+        unbound.
+        """
+        return await self._require().send_message(
+            chat_id,
+            text,
+            parse_mode=parse_mode,
+            disable_web_page_preview=disable_web_page_preview,
+            reply_markup=reply_markup,
+        )
+
+    async def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        reply_markup: object | None = None,
+    ) -> object:
+        """Forward ``editMessageText`` to the bound bot.
+
+        Failure modes: the bot's exception unchanged, or ``telegram_unavailable`` when
+        unbound.
+        """
+        return await self._require().edit_message_text(
+            chat_id,
+            message_id,
+            text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+        )
+
+    async def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        reply_markup: object | None = None,
+    ) -> object:
+        """Forward ``editMessageReplyMarkup`` to the bound bot.
+
+        Failure modes: the bot's exception unchanged, or ``telegram_unavailable`` when
+        unbound.
+        """
+        return await self._require().edit_message_reply_markup(
+            chat_id,
+            message_id,
+            reply_markup=reply_markup,
+        )
+
+
+class UnavailableArtifactEgressPort(ArtifactEgressPort):
+    """Fail-closed ``send_file`` egress until the media layer exists (P5).
+
+    The gateway's ``send_file`` tool is wired with this port in P7-4a: every call
+    returns ``ok=False`` with the frozen ``artifact_missing`` code and mints a
+    ``snd_`` id for traceability. It never touches the filesystem, never accepts a
+    path and never pretends an artifact was delivered; P5-8 replaces it with
+    ``media/egress.py``.
+    """
+
+    __slots__ = ("_ids",)
+
+    def __init__(self, ids: IdGenerator) -> None:
+        """Keep the id generator used for the failure receipt. Failure modes: none."""
+        self._ids = ids
+
+    async def send(
+        self, artifact_id: str, owner_chat_id: int, caption: str | None, deadline_s: float
+    ) -> SendReceipt:
+        """Return the fail-closed ``artifact_missing`` receipt (no I/O).
+
+        Inputs: the gateway's request fields (ignored except for the minted id).
+        Outputs: ``SendReceipt(ok=False, status='failed', error_code='artifact_missing')``.
+        Failure modes: none; never raises for a delivery failure and propagates only
+        :class:`asyncio.CancelledError` (there is no await).
+        """
+        return SendReceipt(
+            ok=False,
+            status="failed",
+            send_id=self._ids.new(IdKind.SEND),
+            telegram_message_id=None,
+            error_code="artifact_missing",
+            retry_after_s=None,
+            size_bytes=None,
+            sha256=None,
+            kind=None,
+        )
+
+
 class SessionRepositoryPort(Protocol):
     """The slice of ``SessionRepository`` :class:`SessionStoreAdapter` delegates to.
 
@@ -545,6 +850,9 @@ class TelegramFactory(Protocol):
         sessions: SessionStore | None = None,
         persona_slug: str = DEFAULT_PERSONA_SLUG,
         chat_limits: ChatLimits | None = None,
+        approvals: ApprovalDecider | None = None,
+        questions: QuestionAsker | None = None,
+        card_lookup: CardLookup | None = None,
     ) -> TelegramTransport:
         """Return an unstarted transport.
 
@@ -561,6 +869,12 @@ class TelegramFactory(Protocol):
             persona_slug: the persona a plain ``/chat`` conversation is bound to
                 (``agents.default_persona``).
             chat_limits: context/prompt bounds for one turn (``agents.context_*``).
+            approvals: storage-backed approval service for inline callbacks and
+                ``/approve``/``/reject`` (P7-3/P7-4a), or ``None``.
+            questions: storage-backed question service for option callbacks and
+                reply-to-card answers, or ``None``.
+            card_lookup: maps a question-card message id back to its ``qst_`` id
+                (normally :class:`TelegramCardSender`).
 
         Returns:
             An unstarted transport. Building performs no I/O.
@@ -582,6 +896,9 @@ def build_telegram_transport(
     sessions: SessionStore | None = None,
     persona_slug: str = DEFAULT_PERSONA_SLUG,
     chat_limits: ChatLimits | None = None,
+    approvals: ApprovalDecider | None = None,
+    questions: QuestionAsker | None = None,
+    card_lookup: CardLookup | None = None,
 ) -> TelegramTransport:
     """Build the default Telegram transport: the real :class:`TelegramBot` (P3-1).
 
@@ -603,6 +920,9 @@ def build_telegram_transport(
         sessions: the session/message port; the other half of ``/chat``.
         persona_slug: the persona a plain ``/chat`` conversation is bound to.
         chat_limits: context/prompt bounds for one turn.
+        approvals: approval service for callbacks and fallback commands (P7-3).
+        questions: question service for option/reply handlers.
+        card_lookup: question-card message-id lookup.
 
     Returns:
         A :class:`~unsloth_remote.telegram.TelegramBot` that has not started.
@@ -620,6 +940,9 @@ def build_telegram_transport(
         sessions=sessions,
         persona_slug=persona_slug,
         chat_limits=chat_limits,
+        approvals=approvals,
+        questions=questions,
+        card_lookup=card_lookup,
     )
 
 
@@ -647,10 +970,11 @@ class LifecycleStep(StrEnum):
     ``ARCHITECTURE.md`` §1.4, so a test can assert the contract without patching
     internals: a startup trace always begins
     ``config, logging, secrets, storage, reconcile, events, health, ready``, with
-    ``telegram`` between ``health`` and ``ready`` **only** when the transport is
-    enabled (a disabled transport records no step at all — §1.4 step 9 is skipped).
-    A shutdown trace is ``stop``, then ``studio_closed`` **only** when a Studio client
-    was built and closed (P3-4b), then ``drain, storage_closed, logs_flushed, stopped``.
+    ``telegram`` between ``health`` and ``gateway`` **only** when its transport is
+    enabled and ``gateway`` between ``telegram`` and ``ready`` **only** when the
+    gateway is enabled (a disabled subsystem records no step at all). A shutdown trace
+    is ``stop``, then ``studio_closed`` **only** when a Studio client was built and
+    closed (P3-4b), then ``drain, storage_closed, logs_flushed, stopped``.
     """
 
     CONFIG = "config"
@@ -661,6 +985,7 @@ class LifecycleStep(StrEnum):
     EVENTS = "events"
     HEALTH = "health"
     TELEGRAM = "telegram"
+    GATEWAY = "gateway"
     READY = "ready"
     ROLLBACK = "rollback"
     STOP = "stop"
@@ -683,6 +1008,51 @@ def _internal(message: str) -> UnslothRemoteError:
     Failure modes: none.
     """
     return UnslothRemoteError("internal", message=message)
+
+
+def _pending_counter(servers: list[GatewayServerPort], field: str) -> int:
+    """Read one live pending counter from the gateway runtime's state.
+
+    Args:
+        servers: the one-element holder assigned by the runtime once the server exists.
+        field: ``approvals`` or ``questions``.
+
+    Returns:
+        The counter value, or ``0`` when the server or its runtime is not available
+        yet. Never raises (``GatewayStatusProvider`` also guards its callables).
+
+    Failure modes: none; a missing attribute degrades to ``0``.
+    """
+    if not servers:
+        return 0
+    runtime_obj = getattr(servers[0], "runtime", None)
+    state = getattr(runtime_obj, "state", None)
+    counters = getattr(state, "counters", None)
+    value = getattr(counters, field, 0)
+    return max(0, int(value)) if isinstance(value, int) else 0
+
+
+def _session_count(servers: list[GatewayServerPort]) -> int:
+    """Read the number of live MCP sessions from the gateway session registry.
+
+    Args:
+        servers: the one-element holder assigned by the runtime once the server exists.
+
+    Returns:
+        The registry's ``count()`` or ``0`` when unavailable. Never raises.
+
+    Failure modes: none; any unexpected shape degrades to ``0``.
+    """
+    if not servers:
+        return 0
+    registry = getattr(servers[0], "registry", None)
+    count = getattr(registry, "count", None)
+    if not callable(count):
+        return 0
+    try:
+        return max(0, int(count()))
+    except Exception:  # noqa: BLE001 - status must never fail on a counter read
+        return 0
 
 
 def _poller_token(value: object) -> str:
@@ -757,27 +1127,39 @@ class Runtime:
     """
 
     __slots__ = (
+        "_approval_service",
+        "_bot_proxy",
         "_bus",
+        "_card_sender",
         "_checkpoint_result",
         "_clock",
         "_cwd",
         "_db",
         "_env",
+        "_event_factory",
+        "_gateway",
+        "_gateway_services",
+        "_gateway_status",
         "_health",
         "_ids",
         "_journal",
         "_lock",
         "_log_setup",
+        "_notification_port",
         "_phase",
         "_provider",
+        "_question_service",
         "_reconcile_report",
+        "_records_rehydrated",
         "_sessions",
         "_settings",
         "_steps",
+        "_studio_catalog",
         "_studio_chat",
         "_studio_chat_factory",
         "_studio_client",
         "_studio_client_factory",
+        "_studio_health",
         "_telegram",
         "_telegram_factory",
     )
@@ -806,6 +1188,18 @@ class Runtime:
         self._studio_client: StudioClientPort | None = None
         self._studio_chat: StudioChatClient | None = None
         self._sessions: SessionStore | None = None
+        self._studio_health: StudioHealthWorker | None = None
+        self._studio_catalog: StudioCatalogWorker | None = None
+        self._bot_proxy: _LazyBotProxy | None = None
+        self._card_sender: TelegramCardSender | None = None
+        self._approval_service: ApprovalService | None = None
+        self._question_service: QuestionService | None = None
+        self._notification_port: TelegramNotificationPort | None = None
+        self._gateway: GatewayServerPort | None = None
+        self._gateway_services: GatewayServices | None = None
+        self._gateway_status: GatewayStatusProvider | None = None
+        self._records_rehydrated: bool = False
+        self._event_factory: EventFactory | None = None
         provider: SecretFileProvider | None
         if settings is None:
             provider = build_secret_provider(snapshot)
@@ -980,6 +1374,91 @@ class Runtime:
         """
         return self._sessions
 
+    @property
+    def studio_health(self) -> StudioHealthWorker | None:
+        """The Studio health monitor built for the gateway/status path, or ``None``.
+
+        Failure modes: none; reads state only.
+        """
+        return self._studio_health
+
+    @property
+    def studio_catalog(self) -> StudioCatalogWorker | None:
+        """The Studio catalog cache built for the gateway/status path, or ``None``.
+
+        Failure modes: none; reads state only.
+        """
+        return self._studio_catalog
+
+    @property
+    def card_sender(self) -> TelegramCardSender | None:
+        """The Telegram card sender handed to the approval/question services, or ``None``.
+
+        Failure modes: none; reads state only.
+        """
+        return self._card_sender
+
+    @property
+    def notification_port(self) -> TelegramNotificationPort | None:
+        """The ``notify_user`` Telegram transport, or ``None``.
+
+        Failure modes: none; reads state only.
+        """
+        return self._notification_port
+
+    @property
+    def approval_service(self) -> ApprovalService | None:
+        """The storage-backed approval service, or ``None`` before/after start.
+
+        Failure modes: none; reads state only.
+        """
+        return self._approval_service
+
+    @property
+    def question_service(self) -> QuestionService | None:
+        """The storage-backed question service, or ``None`` before/after start.
+
+        Failure modes: none; reads state only.
+        """
+        return self._question_service
+
+    @property
+    def gateway(self) -> GatewayServerPort | None:
+        """The upstream MCP gateway server, or ``None`` before start / after stop.
+
+        Failure modes: none; reads state only.
+        """
+        return self._gateway
+
+    @property
+    def gateway_services(self) -> GatewayServices | None:
+        """The five-port bundle handed to the gateway tools, or ``None``.
+
+        Failure modes: none; reads state only.
+        """
+        return self._gateway_services
+
+    @property
+    def gateway_status(self) -> GatewayStatusProvider | None:
+        """The cached ``get_status`` provider, or ``None``.
+
+        Failure modes: none; reads state only.
+        """
+        return self._gateway_status
+
+    @property
+    def gateway_state(self) -> str:
+        """The gateway state for diagnostics: ``disabled``, ``unknown``, ``running``/``stopped``.
+
+        Failure modes: none; reads state only and never performs I/O.
+        """
+        if not self._settings.gateway.enabled:
+            return GATEWAY_DISABLED
+        server = self._gateway
+        if server is None:
+            return GATEWAY_UNKNOWN
+        return "running" if server.running else "stopped"
+
     def telegram_health(self) -> TelegramHealth | None:
         """Return the frozen ``TelegramHealth`` carrier for the running transport.
 
@@ -1058,8 +1537,11 @@ class Runtime:
                 self._record(LifecycleStep.HEALTH)
                 if await self._start_telegram():
                     self._record(LifecycleStep.TELEGRAM)
+                if await self._start_gateway():
+                    self._record(LifecycleStep.GATEWAY)
                 self._record(LifecycleStep.READY)
                 self._log_ready()
+                self._publish_app_started()
             except BaseException as exc:
                 # BaseException: a cancellation must also close what it opened.
                 await self._rollback(exc)
@@ -1300,6 +1782,7 @@ class Runtime:
         bus = EventBus(self._settings.events, journal=journal)
         self._journal = journal
         self._bus = bus
+        self._event_factory = EventFactory(clock=self._clock, ids=self._ids)
         await bus.start()
         _LOG.info(
             "app.events_started",
@@ -1374,41 +1857,69 @@ class Runtime:
             status=snapshot.status.value,
             components=len(snapshot.components),
             telegram=self.telegram_state,
+            gateway=self.gateway_state,
         )
+
+    def _publish_app_started(self) -> None:
+        """Emit the frozen ``app.started`` event when the gateway is serving (P7-4a).
+
+        Only emitted when the gateway step ran: before P7-4a the product had no
+        listener/tool catalogue and claiming ``tool_count=6`` would have been false.
+        The Studio fields come from the cached monitor snapshot (the background probe
+        may not have completed yet), so they are honest: ``None``/``False`` until the
+        first probe reports.
+
+        Failure modes: none; ``EventBus.publish`` never raises.
+        """
+        bus = self._bus
+        factory = self._event_factory
+        if bus is None or factory is None or self._gateway is None:
+            return
+        studio_snapshot = (
+            self._studio_health.snapshot() if self._studio_health is not None else None
+        )
+        payload = AppStarted(
+            version=PACKAGE_VERSION,
+            tool_count=len(TOOL_NAMES),
+            studio_version=None if studio_snapshot is None else studio_snapshot.studio_version,
+            studio_reachable=bool(studio_snapshot.reachable) if studio_snapshot else False,
+        )
+        event = factory.new(
+            "app.started",
+            payload,
+            corr_id=self._ids.new(IdKind.CORRELATION),
+            origin_module="main",
+        )
+        bus.publish(event)
 
     # -- Telegram and chat ports (P3-1b, P3-4b) ---------------------------- #
 
     async def _start_telegram(self) -> bool:
-        """Build the chat ports and start the long-polling transport (§1.4 step 9).
+        """Build the chat/services/cards and start the long-polling transport (§1.4).
 
         Returns:
             ``True`` when a transport was started (the caller records the
             ``telegram`` step), ``False`` when the transport is disabled — the step is
-            skipped entirely, no chat port is built, no component is registered and
-            nothing is reported ``down``.
+            skipped entirely, no transport component is registered and nothing is
+            reported ``down``.
 
-        The chat ports are built before the transport and only when it is enabled: the
-        bot registers ``/chat`` only when it receives both, so building them for a
-        disabled transport would create a client nobody owns.
+        The Studio chat ports and the approval/question/card services are built before
+        the transport: the bot only registers ``/chat`` and the approval/question
+        handlers when it receives them, and the lazy bot proxy lets the card sender be
+        constructed before the application exists (P7-4a).
 
-        Failure modes:
-            * Any exception from :meth:`_wire_chat_ports` (a missing ``studio.api_key``,
-              an invalid chat bound) or from the transport factory or
-              ``TelegramTransport.start``. The client and the transport stay referenced
-              so the caller's rollback closes them too — one extra, idempotent close that
-              guarantees no listener, no connection pool and no task survives a failed
-              start even if an implementation did not clean up after itself. The
-              exception is re-raised unchanged and never formatted with a value.
-
-        Neither token nor key is read, logged or formatted here: the transport owns the
-        bot token and the Studio client owns the API key, and the logging pipeline masks
-        both exact values (§4.8.5).
+        Failure modes: any exception from :meth:`_wire_chat_ports`,
+        :meth:`_ensure_services` (including rehydration/revocation), the transport
+        factory or ``TelegramTransport.start``. Everything stays referenced so the
+        caller's rollback closes it; the exception is re-raised unchanged and never
+        formatted with a value. Neither token nor key is read, logged or formatted here.
         """
         settings = self._settings.telegram
         if not settings.enabled:
             _LOG.info("app.telegram_skipped", reason="disabled", required=False)
             return False
         self._wire_chat_ports()
+        await self._ensure_services()
         transport = self._telegram_factory(
             settings,
             health=self.snapshot,
@@ -1418,14 +1929,21 @@ class Runtime:
             sessions=self._sessions,
             persona_slug=self._settings.agents.default_persona,
             chat_limits=self._chat_limits(),
+            approvals=self._approval_service,
+            questions=self._question_service,
+            card_lookup=self._card_sender,
         )
         self._telegram = transport
         await transport.start()
+        self._bind_bot_proxy(transport)
+        self._ensure_notification_port(transport)
         self._health.report(TELEGRAM_COMPONENT, self._check_telegram())
         _LOG.info(
             "app.telegram_started",
             poller=self.telegram_state,
             chat=self._studio_chat is not None,
+            approvals=self._approval_service is not None,
+            questions=self._question_service is not None,
             required=False,
         )
         return True
@@ -1433,7 +1951,7 @@ class Runtime:
     def _wire_chat_ports(self) -> None:
         """Build the Studio client, the chat adapter and the session-store adapter.
 
-        Called once per start, only when ``telegram.enabled`` is true. The order matters
+        Called once per start when Telegram or the gateway is enabled. The order matters
         for the rollback: the client is stored as soon as it exists, so a failing chat
         factory still leaves a client the shutdown path can close.
 
@@ -1452,6 +1970,354 @@ class Runtime:
         self._studio_chat = self._studio_chat_factory(client, self._settings.studio)
         self._sessions = SessionStoreAdapter(self._require_db().sessions)
         _LOG.info("app.studio_wired", chat=True, session_store=True)
+
+    def _owner_chat_id(self) -> int:
+        """Return the configured owner Telegram chat id or refuse the wiring.
+
+        Failure modes:
+            :class:`~unsloth_remote.config.ConfigError` (``config_invalid``) naming
+            ``telegram.owner_chat_id`` when the owner chat is unset/zero; no value is
+            echoed.
+        """
+        chat_id = self._settings.telegram.owner_chat_id
+        if chat_id is None or chat_id == 0:
+            raise ConfigError(
+                CONFIG_INVALID,
+                field="telegram.owner_chat_id",
+                message=(
+                    "is required when the gateway or Telegram cards are enabled; "
+                    "routing is configuration, never a request field"
+                ),
+            )
+        return int(chat_id)
+
+    async def _ensure_services(self) -> None:
+        """Build cards, approval/question services and run startup rehydration/revoke.
+
+        Called before the Telegram bot and before the gateway listener. Rehydration
+        happens after storage reconciliation (the caller already recorded ``reconcile``)
+        and before any listener can answer: ``rehydrate`` fails closed on unsent cards
+        and expires due rows, and ``rotation_grace_s == 0`` revokes every still-pending
+        record with ``token_rotated`` (H-3). Only counts are logged — never a card,
+        action, question, answer or token.
+
+        Failure modes: ``config_invalid`` for a missing owner chat; the ``storage_*`` or
+        ``audit_append_failed`` taxonomy from rehydration/revocation; ``internal`` when
+        the database is absent. A failure aborts startup and the rollback clears the
+        services.
+        """
+        if self._approval_service is not None and self._question_service is not None:
+            if not self._records_rehydrated:
+                await self._rehydrate_records()
+            return
+        db = self._require_db()
+        if self._bot_proxy is None:
+            self._bot_proxy = _LazyBotProxy()
+        if self._card_sender is None:
+            self._card_sender = TelegramCardSender(
+                self._bot_proxy, owner_chat_id=self._owner_chat_id()
+            )
+        latch = SingleResolutionLatch(clock=self._clock)
+        audit = AuditTrail(database=db, sink=db.audit)
+        self._approval_service = ApprovalService(
+            database=db,
+            latch=latch,
+            cards=self._card_sender,
+            audit=audit,
+            settings=self._settings.gateway,
+            owner_user_id=self._settings.telegram.owner_user_id,
+        )
+        self._question_service = QuestionService(
+            database=db,
+            latch=latch,
+            cards=self._card_sender,
+            audit=audit,
+            settings=self._settings.gateway,
+            owner_user_id=self._settings.telegram.owner_user_id,
+        )
+        _LOG.info(
+            "app.services_wired",
+            approvals=True,
+            questions=True,
+            cards=True,
+        )
+        await self._rehydrate_records()
+
+    async def _rehydrate_records(self) -> None:
+        """Rehydrate approval/question records after reconcile and before listeners.
+
+        Failure modes: propagates the service's mapped storage/audit errors; startup
+        fails closed and rolls back.
+        """
+        approval_service = self._approval_service
+        question_service = self._question_service
+        if approval_service is None or question_service is None:
+            raise _internal("approval/question services must be wired before rehydration")
+        approvals = await approval_service.rehydrate()
+        questions = await question_service.rehydrate()
+        approvals_revoked = 0
+        questions_revoked = 0
+        if self._settings.gateway.rotation_grace_s == 0:
+            approvals_revoked = await approval_service.revoke()
+            questions_revoked = await question_service.revoke()
+        self._records_rehydrated = True
+        _LOG.info(
+            "app.records_rehydrated",
+            approvals_pending=len(approvals.pending),
+            approvals_expired_due=approvals.expired_due,
+            approvals_expired_undeliverable=approvals.expired_undeliverable,
+            questions_pending=len(questions.pending),
+            questions_expired_due=questions.expired_due,
+            questions_expired_undeliverable=questions.expired_undeliverable,
+            approvals_revoked=approvals_revoked,
+            questions_revoked=questions_revoked,
+            revoked=self._settings.gateway.rotation_grace_s == 0,
+        )
+
+    def _bind_bot_proxy(self, transport: TelegramTransport) -> None:
+        """Bind the lazy bot proxy to the started transport's Bot API surface.
+
+        The transport may expose the bot as ``transport.application.bot`` (the real
+        ``TelegramBot``) or as a direct ``bot``/``sender`` attribute (a test fake). An
+        unbound proxy stays unbound; a delivery before binding returns the typed
+        ``telegram_unavailable`` failure through the card/notifier layers.
+
+        Failure modes: none; it reads attributes only.
+        """
+        proxy = self._bot_proxy
+        if proxy is None:
+            return
+        application = getattr(transport, "application", None)
+        bot = getattr(application, "bot", None) if application is not None else None
+        if bot is None:
+            bot = getattr(transport, "bot", None)
+        if bot is None:
+            bot = getattr(transport, "sender", None)
+        if bot is not None:
+            proxy.bind(bot)
+
+    def _ensure_notification_port(self, transport: object | None) -> TelegramNotificationPort:
+        """Build the notification port over the lazy proxy and the transport limiter.
+
+        Failure modes: ``ValueError`` for an unusable owner chat id or chunk bound
+        (configuration validation already refuses these) and ``config_invalid`` for a
+        missing owner chat.
+        """
+        if self._notification_port is not None:
+            return self._notification_port
+        if self._bot_proxy is None:
+            self._bot_proxy = _LazyBotProxy()
+        limiter_obj = getattr(transport, "limiter", None) if transport is not None else None
+        limiter = cast(RateLimiter, limiter_obj) if limiter_obj is not None else None
+        self._notification_port = TelegramNotificationPort(
+            self._owner_chat_id(),
+            self._bot_proxy,
+            chunk_chars=int(self._settings.telegram.message_chunk_chars),
+            limiter=limiter,
+            dedupe_ttl_s=float(self._settings.gateway.notify_dedupe_window_s),
+            outbox_window_s=float(self._settings.telegram.outbox_retry_window_s),
+            clock=self._clock.monotonic,
+        )
+        return self._notification_port
+
+    def _wire_studio_monitoring(self) -> None:
+        """Build the Studio health monitor and catalog cache over the shared client.
+
+        Failure modes: ``ValueError`` from a monitor/catalog bound; ``internal`` when
+        the Studio client was not wired (a composition-root defect).
+        """
+        if self._studio_health is not None and self._studio_catalog is not None:
+            return
+        client = self._studio_client
+        if client is None:
+            raise _internal("the Studio client must be wired before its monitors")
+        concrete = cast(StudioClient, client)
+        factory = self._event_factory
+        publish = self._bus.publish if self._bus is not None else None
+        if self._studio_health is None:
+            monitor = StudioHealthMonitor(
+                concrete,
+                self._settings,
+                clock=self._clock,
+                ids=self._ids,
+                events=factory,
+                publish=publish,
+            )
+            self._studio_health = cast(StudioHealthWorker, monitor)
+        if self._studio_catalog is None:
+            catalog = StudioCatalogCache(concrete, self._settings, clock=self._clock)
+            self._studio_catalog = cast(StudioCatalogWorker, catalog)
+        _LOG.info("app.studio_monitoring_wired", health=True, catalog=True)
+
+    async def _start_studio_workers(self) -> None:
+        """Start the background Studio health and catalog loops (degraded, non-blocking).
+
+        Failure modes: none expected; any exception aborts the gateway step and is
+        rolled back. A Studio that is down is a snapshot value, never a raise.
+        """
+        if self._studio_health is not None:
+            await self._studio_health.start()
+        if self._studio_catalog is not None:
+            await self._studio_catalog.start()
+
+    async def _stop_studio_workers(self) -> None:
+        """Cancel and await the Studio health/catalog loops; log, never raise.
+
+        Failure modes: none surfaced — each stop is idempotent and an unexpected loop
+        error is logged without a body or secret. Propagates ``CancelledError`` after
+        putting the worker back so a cancelled shutdown stays retryable.
+        """
+        monitor, self._studio_health = self._studio_health, None
+        if monitor is not None:
+            try:
+                await monitor.stop()
+            except asyncio.CancelledError:
+                self._studio_health = monitor
+                raise
+            except Exception:  # noqa: BLE001 - a stuck loop cannot block the database close
+                _LOG.error("app.studio_monitor_stop_failed", step="stop")
+        catalog, self._studio_catalog = self._studio_catalog, None
+        if catalog is not None:
+            try:
+                await catalog.stop()
+            except asyncio.CancelledError:
+                self._studio_catalog = catalog
+                raise
+            except Exception:  # noqa: BLE001 - a stuck loop cannot block the database close
+                _LOG.error("app.studio_catalog_stop_failed", step="stop")
+
+    async def _start_gateway(self) -> bool:
+        """Build and start the upstream MCP gateway after Telegram (§1.4, P7-4a).
+
+        Returns:
+            ``True`` when the gateway started (the caller records the ``gateway``
+            step), ``False`` when ``gateway.enabled`` is false — nothing is built and
+            no gateway component is registered.
+
+        The gateway binds its loopback port only after Telegram (and its services) are
+        ready; a bind failure raises the typed ``GatewayBindError`` and the caller's
+        rollback stops everything already built. The ``gateway`` health component is
+        registered **required** so a missing listener can never look ready. The Studio
+        health monitor and catalog cache are built here and started after the listener
+        is serving; their failures are snapshot values, never startup failures.
+
+        Failure modes: ``config_secret_missing`` when ``gateway.token`` is unset (the
+        server refuses to serve), :class:`GatewayBindError` when the port is taken, or
+        any exception from the services/monitor construction; all abort startup and
+        roll back.
+        """
+        settings = self._settings.gateway
+        if not settings.enabled:
+            _LOG.info("app.gateway_skipped", reason="disabled", required=True)
+            return False
+        if self._studio_client is None:
+            self._wire_chat_ports()
+        await self._ensure_services()
+        notification = self._ensure_notification_port(self._telegram)
+        self._wire_studio_monitoring()
+        approval_service = self._approval_service
+        question_service = self._question_service
+        if approval_service is None or question_service is None:  # pragma: no cover
+            raise _internal("approval/question services must exist before the gateway")
+        server_holder: list[GatewayServerPort] = []
+        status = GatewayStatusProvider(
+            version=PACKAGE_VERSION,
+            clock=self._clock,
+            started_mono=self._clock.monotonic(),
+            pending_approvals=lambda: _pending_counter(server_holder, "approvals"),
+            pending_questions=lambda: _pending_counter(server_holder, "questions"),
+            sessions=lambda: _session_count(server_holder),
+            telegram=self.telegram_health,
+            studio=lambda: (
+                self._studio_health.snapshot() if self._studio_health is not None else None
+            ),
+        )
+        services = GatewayServices(
+            owner_chat_id=self._owner_chat_id(),
+            notification=notification,
+            approval=approval_service,
+            question=question_service,
+            artifact=UnavailableArtifactEgressPort(self._ids),
+            status=status,
+        )
+        self._gateway_status = status
+        self._gateway_services = services
+        server = GatewayServer(
+            settings=settings,
+            services=services,
+            clock=self._clock,
+            ids=self._ids,
+        )
+        self._gateway = server
+        server_holder.append(server)
+        await server.start()
+        self._health.register(
+            GATEWAY_COMPONENT,
+            self._check_gateway,
+            required=True,
+            timeout_s=CHECK_TIMEOUT_S,
+        )
+        self._health.report(GATEWAY_COMPONENT, self._check_gateway())
+        await self._start_studio_workers()
+        _LOG.info(
+            "app.gateway_started",
+            host=settings.host,
+            port=server.bound_port,
+            tools=len(TOOL_NAMES),
+            required=True,
+        )
+        return True
+
+    async def _close_gateway(self) -> None:
+        """Stop the gateway listener and drop the reference; log, never raise.
+
+        Failure modes: none surfaced — a failing stop is logged and the remaining
+        shutdown still runs. Propagates ``CancelledError`` after restoring the
+        reference so a cancelled shutdown stays retryable.
+        """
+        server, self._gateway = self._gateway, None
+        if server is None:
+            return
+        try:
+            await server.stop()
+        except asyncio.CancelledError:
+            self._gateway = server
+            raise
+        except Exception:  # noqa: BLE001 - a stuck listener cannot block shutdown
+            _LOG.error("app.gateway_stop_failed", step="stop")
+            return
+        _LOG.info("app.gateway_stopped")
+
+    async def _close_notification_port(self) -> None:
+        """Close the notification outbox worker; log, never raise.
+
+        Failure modes: none surfaced. Queued notifications are dropped (the restart
+        rule of §4.6.3), never sent during shutdown. Propagates ``CancelledError``
+        after restoring the port.
+        """
+        port, self._notification_port = self._notification_port, None
+        if port is None:
+            return
+        try:
+            dropped = await port.aclose()
+        except asyncio.CancelledError:
+            self._notification_port = port
+            raise
+        except Exception:  # noqa: BLE001 - a broken outbox cannot block shutdown
+            _LOG.error("app.notification_close_failed", step="stop")
+            return
+        if dropped:
+            _LOG.info("app.notifications_dropped", count=len(dropped))
+
+    def _clear_services(self) -> None:
+        """Drop the service references after their consumers stopped. Failure modes: none."""
+        self._card_sender = None
+        self._approval_service = None
+        self._question_service = None
+        self._gateway_services = None
+        self._gateway_status = None
+        self._bot_proxy = None
+        self._records_rehydrated = False
 
     def _chat_limits(self) -> ChatLimits:
         """Build the one ``/chat`` bound set from the ``agents`` section.
@@ -1554,6 +2420,21 @@ class Runtime:
             return CheckOutcome.degraded(TELEGRAM_UNAVAILABLE)
         return CheckOutcome.down(TELEGRAM_UNAVAILABLE)
 
+    def _check_gateway(self) -> CheckOutcome:
+        """Probe the required gateway listener from its own running state.
+
+        Returns:
+            ``ok`` while the listener is serving and ``down('internal')`` before bind or
+            after stop. The component is registered only when ``gateway.enabled`` is true
+            and is **required**, so a missing listener fails readiness (§3.2.1).
+
+        Failure modes: none; it reads state only.
+        """
+        server = self._gateway
+        if server is not None and getattr(server, "running", False):
+            return CheckOutcome.ok()
+        return CheckOutcome.down("internal")
+
     def _check_config(self) -> CheckOutcome:
         """Probe the settings invariants the root depends on (no I/O).
 
@@ -1652,11 +2533,12 @@ class Runtime:
     async def stop(self) -> None:
         """Stop in the reverse §1.3 order. Idempotent and never raises.
 
-        Order: mark not ready (readiness false immediately) → stop the Telegram
-        transport (no new handler can enqueue work) → close the Studio client (no
-        ``/chat`` request can outlive the transport) → drain and stop the bus (which also
-        stops the journal) → close the database with a WAL checkpoint → flush and close
-        the log handlers.
+        Order: mark not ready (readiness false immediately) → stop the gateway → close
+        the notification outbox → stop the Telegram transport (no new handler can
+        enqueue work) → close the Studio client (no ``/chat`` request can outlive the
+        transport) → stop the Studio monitor/catalog tasks → drain and stop the bus
+        (which also stops the journal) → close the database with a WAL checkpoint →
+        flush and close the log handlers.
 
         Inputs: none. Outputs: ``None``; :attr:`phase` is ``stopped``, :attr:`telegram`,
         :attr:`studio_client`, :attr:`studio_chat` and :attr:`sessions` are ``None`` and
@@ -1682,9 +2564,13 @@ class Runtime:
             self._health.mark_shutting_down()
             _LOG.info("app.stopping", steps=len(self._steps))
 
+            await self._close_gateway()
+            await self._close_notification_port()
             await self._close_telegram()
             if await self._close_studio():
                 self._record(LifecycleStep.STUDIO_CLOSED)
+            await self._stop_studio_workers()
+            self._clear_services()
             await self._close_bus()
             self._record(LifecycleStep.DRAIN)
             await self._close_storage()
@@ -1758,7 +2644,7 @@ class Runtime:
             return
 
     async def _rollback(self, error: BaseException) -> None:
-        """Undo a partial start: Telegram, Studio client, bus, database, logs.
+        """Undo a partial start: gateway, outbox, Telegram, Studio, monitors, DB, logs.
 
         Args:
             error: the exception that aborted startup. It is logged (redacted) before
@@ -1767,16 +2653,21 @@ class Runtime:
 
         Steps already recorded stay recorded (they are the diagnosis of the failure);
         a final ``rollback`` step is appended. Every closer swallows its own error so
-        the original exception is the one the caller sees. The transport goes first: a
-        failed start must never leave a listener that could still deliver an update into
-        a bus or a database that is closing. The Studio client is closed next — it may
-        exist without a transport when the chat factory or the transport factory fails,
-        and an open connection pool must not outlive the failed start.
+        the original exception is the one the caller sees. The gateway goes first: a
+        failed start must never leave an inbound listener serving tool calls into a
+        bus or a database that is closing; then the notification outbox worker, the
+        Telegram transport, the Studio client, the Studio monitor/catalog tasks and the
+        services; finally the bus, database and log handlers. No token or body is ever
+        logged; the failure record carries only the redacted code.
 
         Failure modes: none surfaced; propagates :class:`asyncio.CancelledError`.
         """
+        await self._close_gateway()
+        await self._close_notification_port()
         await self._close_telegram()
         await self._close_studio()
+        await self._stop_studio_workers()
+        self._clear_services()
         await self._close_bus()
         await self._close_storage()
         _LOG.error(

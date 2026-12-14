@@ -20,11 +20,13 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import hashlib
 import json
 import os
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -49,9 +51,12 @@ from unsloth_remote.config import (
     StudioSettings,
     TelegramSettings,
 )
-from unsloth_remote.errors import UnslothRemoteError
+from unsloth_remote.errors import GatewayBindError, UnslothRemoteError
 from unsloth_remote.events import EventBus
 from unsloth_remote.lifecycle import (
+    GATEWAY_COMPONENT,
+    GATEWAY_DISABLED,
+    GATEWAY_UNKNOWN,
     POLL_BACKOFF,
     POLL_RUNNING,
     POLL_STOPPED,
@@ -61,25 +66,41 @@ from unsloth_remote.lifecycle import (
     Runtime,
     RuntimePhase,
     SessionStoreAdapter,
+    UnavailableArtifactEgressPort,
     build_secret_provider,
     build_telegram_transport,
 )
+from unsloth_remote.mcp import GatewayServices, GatewayStatusProvider
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.health import ComponentStatus, HealthSnapshot
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
 from unsloth_remote.ports import (
+    ApprovalRequest,
+    CatalogSnapshot,
     ChatRequest,
     ChatResult,
     LoadedModel,
     MessageRecord,
+    NotifyLevel,
+    NotifyRequest,
+    Origin,
+    RiskLevel,
     SessionKey,
     SessionRecord,
+    StudioSnapshot,
     TelegramHealth,
 )
+from unsloth_remote.security import ApprovalService, QuestionService
 from unsloth_remote.storage import Database, ReconcileOptions, faults
 from unsloth_remote.studio import StudioClient
 from unsloth_remote.studio.chat import StudioChat
-from unsloth_remote.telegram import BotState, ChatLimits, TelegramBot
+from unsloth_remote.telegram import (
+    BotState,
+    ChatLimits,
+    TelegramBot,
+    TelegramCardSender,
+    TelegramNotificationPort,
+)
 
 #: Fixed instant every lifecycle test starts from (2026-12-12 12:00:00 UTC).
 START = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
@@ -122,6 +143,14 @@ STARTUP_ORDER_WITH_TELEGRAM = STARTUP_ORDER[:7] + (
     LifecycleStep.READY,
 )
 
+#: The same trace with Telegram and the upstream gateway enabled (P7-4a): ``gateway``
+#: starts after ``telegram`` and before ``ready``.
+STARTUP_ORDER_WITH_TELEGRAM_AND_GATEWAY = STARTUP_ORDER[:7] + (
+    LifecycleStep.TELEGRAM,
+    LifecycleStep.GATEWAY,
+    LifecycleStep.READY,
+)
+
 #: Fake Telegram owner identity and bot token for the transport tests (never a
 #: credential; the token never leaves this process because the factory is faked).
 TELEGRAM_OWNER_ID = 111
@@ -135,6 +164,8 @@ def build_settings(
     console: bool = False,
     log_file: Path | None = None,
     gateway_host: str = "127.0.0.1",
+    gateway_enabled: bool = False,
+    gateway_token: str | None = GATEWAY_TOKEN,
     telegram_enabled: bool = False,
     telegram_token: str | None = TELEGRAM_TOKEN,
     telegram_owner: bool = True,
@@ -142,19 +173,21 @@ def build_settings(
 ) -> Settings:
     """Build one valid, immutable settings snapshot rooted at ``tmp_path``.
 
-    The gateway is disabled: P2-5 does not bind a listener, and a disabled gateway
-    needs no token, so no secret is ever created by a test. ``security.secret_file``
-    is an absolute path under ``tmp_path`` that does not exist, so the unloaded-file
-    guard stays quiet unless a test creates it on purpose.
+    The gateway is disabled by default: tests that do not exercise P7-4a need no
+    listener or token. ``gateway_enabled=True`` adds the synthetic token; the unit
+    tests inject a fake ``GatewayServer`` so nothing binds a real port.
+
+    ``security.secret_file`` is an absolute path under ``tmp_path`` that does not
+    exist, so the unloaded-file guard stays quiet unless a test creates it on purpose.
 
     ``telegram`` is disabled by default (the P2-5 contract). A test that exercises
     P3-1b passes ``telegram_enabled=True`` and gets a synthetic token plus the owner
     identity; ``telegram_owner=False`` builds settings the transport must refuse.
 
-    ``studio`` carries a synthetic API key by default because P3-4b builds the real
-    ``StudioClient`` whenever the transport is enabled (it refuses to exist without a
-    credential). ``studio_api_key=None`` is the "no Studio credential" case a test
-    asserts fails closed.
+    ``studio`` carries a synthetic API key by default because P3-4b/P7-4a build the
+    real ``StudioClient`` whenever the transport or gateway is enabled (it refuses to
+    exist without a credential). ``studio_api_key=None`` is the "no Studio credential"
+    case a test asserts fails closed.
     """
     data_dir = tmp_path / "data"
     return Settings(
@@ -169,9 +202,10 @@ def build_settings(
             integrity_check="quick",
         ),
         gateway=GatewaySettings(
-            enabled=False,
+            enabled=gateway_enabled,
             host=gateway_host,
             rotation_grace_s=rotation_grace_s,
+            token=SecretStr(gateway_token) if gateway_token is not None else None,
         ),
         logging=LoggingSettings(
             level="INFO",
@@ -204,6 +238,7 @@ def secret_env(tmp_path: Path, **overrides: str) -> dict[str, str]:
         "UNSLOTH_REMOTE_APP__LOG_DIR": str(tmp_path / "logs"),
         "UNSLOTH_REMOTE_APP__SECRETS_DIR": str(tmp_path / "secrets"),
         "UNSLOTH_REMOTE_DATABASE__PATH": str(tmp_path / "data" / "unsloth_remote.db"),
+        "UNSLOTH_REMOTE_GATEWAY__ENABLED": "false",
         "UNSLOTH_REMOTE_MEDIA__ROOT": str(tmp_path / "data" / "media"),
         "UNSLOTH_REMOTE_MEDIA__TMP_ROOT": str(tmp_path / "data" / "tmp"),
         "UNSLOTH_REMOTE_LOGGING__FILE": str(tmp_path / "logs" / "app.jsonl"),
@@ -398,6 +433,9 @@ class RecordingFactory:
         self.sessions: Any = None
         self.persona_slug: str | None = None
         self.chat_limits: ChatLimits | None = None
+        self.approvals: Any = None
+        self.questions: Any = None
+        self.card_lookup: Any = None
 
     def __call__(
         self,
@@ -410,6 +448,9 @@ class RecordingFactory:
         sessions: Any = None,
         persona_slug: str = "assistant",
         chat_limits: ChatLimits | None = None,
+        approvals: Any = None,
+        questions: Any = None,
+        card_lookup: Any = None,
     ) -> Any:
         """Record the wiring and return the transport (or raise the injected error)."""
         self.calls += 1
@@ -421,6 +462,9 @@ class RecordingFactory:
         self.sessions = sessions
         self.persona_slug = persona_slug
         self.chat_limits = chat_limits
+        self.approvals = approvals
+        self.questions = questions
+        self.card_lookup = card_lookup
         if self.fail is not None:
             raise self.fail
         return self.transport
@@ -457,10 +501,12 @@ class FakeApplication:
     Failure modes: only the injected failure.
     """
 
-    def __init__(self, *, fail_initialize: BaseException | None = None) -> None:
+    def __init__(
+        self, *, fail_initialize: BaseException | None = None, bot: object | None = None
+    ) -> None:
         """Create the fake application. Failure modes: none."""
         self.updater = FakeUpdater()
-        self.bot = object()
+        self.bot = object() if bot is None else bot
         self.calls: list[str] = []
         self.handlers: list[tuple[Any, int]] = []
         self.error_handlers: list[Any] = []
@@ -497,7 +543,10 @@ class FakeApplication:
 
 
 def real_bot_factory(
-    captured: list[TelegramBot], *, fail_initialize: BaseException | None = None
+    captured: list[TelegramBot],
+    *,
+    fail_initialize: BaseException | None = None,
+    bot: object | None = None,
 ) -> Any:
     """Build a factory returning a **real** ``TelegramBot`` over a fake application.
 
@@ -524,11 +573,14 @@ def real_bot_factory(
         sessions: Any = None,
         persona_slug: str = "assistant",
         chat_limits: ChatLimits | None = None,
+        approvals: Any = None,
+        questions: Any = None,
+        card_lookup: Any = None,
     ) -> TelegramBot:
         def _application_factory(_settings: TelegramSettings) -> FakeApplication:
-            return FakeApplication(fail_initialize=fail_initialize)
+            return FakeApplication(fail_initialize=fail_initialize, bot=bot)
 
-        bot = TelegramBot(
+        instance = TelegramBot(
             settings,
             health=health,
             application_factory=_application_factory,
@@ -538,9 +590,12 @@ def real_bot_factory(
             sessions=sessions,
             persona_slug=persona_slug,
             chat_limits=chat_limits,
+            approvals=approvals,
+            questions=questions,
+            card_lookup=card_lookup,
         )
-        captured.append(bot)
-        return bot
+        captured.append(instance)
+        return instance
 
     return _factory
 
@@ -2166,6 +2221,769 @@ def test_build_secret_provider_reads_the_file_again(
 
 
 # --------------------------------------------------------------------------- #
+# Gateway, cards, services and Studio monitoring wiring (P7-4a)
+# --------------------------------------------------------------------------- #
+
+
+def empty_studio_snapshot() -> StudioSnapshot:
+    """Return the I/O-free initial Studio snapshot for monitor/status tests."""
+    return StudioSnapshot(
+        reachable=False,
+        auth_ok=False,
+        model_loaded=False,
+        load_in_flight=False,
+        active_model=None,
+        loaded_models=(),
+        context_length=None,
+        supports_tools=None,
+        is_vision=None,
+        studio_version=None,
+        unsloth_version=None,
+        load_progress_fraction=None,
+        observed_at=None,
+        degraded_reason=None,
+    )
+
+
+class FakeRegistry:
+    """Minimal session registry for the fake gateway's ``get_status`` session count."""
+
+    def __init__(self) -> None:
+        self._count = 0
+
+    def count(self) -> int:
+        return self._count
+
+
+def install_fake_monitors(
+    monkeypatch: pytest.MonkeyPatch, *, order: list[str] | None = None
+) -> tuple[list[Any], list[Any]]:
+    """Replace the Studio monitor/catalog classes with recording fakes."""
+    health_instances: list[Any] = []
+    catalog_instances: list[Any] = []
+
+    class FakeHealth:
+        def __init__(self, client: Any, settings: Any, **kwargs: Any) -> None:
+            self.client = client
+            self.settings = settings
+            self.kwargs = kwargs
+            self.started = 0
+            self.stopped = 0
+            self.running = False
+            self.snapshot_value = empty_studio_snapshot()
+            health_instances.append(self)
+
+        def snapshot(self) -> StudioSnapshot:
+            return self.snapshot_value
+
+        async def start(self) -> None:
+            self.started += 1
+            self.running = True
+
+        async def stop(self) -> None:
+            self.stopped += 1
+            self.running = False
+            if order is not None:
+                order.append("monitor_stop")
+
+    class FakeCatalog:
+        def __init__(self, client: Any, settings: Any, **kwargs: Any) -> None:
+            self.client = client
+            self.settings = settings
+            self.kwargs = kwargs
+            self.started = 0
+            self.stopped = 0
+            self.running = False
+            self.snapshot_value = CatalogSnapshot(
+                model_ids=(), models=(), stale=True, reason="cold", observed_at=None
+            )
+            catalog_instances.append(self)
+
+        def snapshot(self) -> CatalogSnapshot:
+            return self.snapshot_value
+
+        async def start(self) -> None:
+            self.started += 1
+            self.running = True
+
+        async def stop(self) -> None:
+            self.stopped += 1
+            self.running = False
+            if order is not None:
+                order.append("catalog_stop")
+
+    monkeypatch.setattr(lifecycle_module, "StudioHealthMonitor", FakeHealth)
+    monkeypatch.setattr(lifecycle_module, "StudioCatalogCache", FakeCatalog)
+    return health_instances, catalog_instances
+
+
+def install_fake_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    fail_start: BaseException | None = None,
+    fail_stop: BaseException | None = None,
+    order: list[str] | None = None,
+    runtime_ref: list[Runtime] | None = None,
+) -> list[Any]:
+    """Replace ``GatewayServer`` with a recording fake (no socket bind)."""
+    instances: list[Any] = []
+
+    class FakeGatewayServer:
+        def __init__(
+            self, *, settings: GatewaySettings, services: GatewayServices, clock: Any, ids: Any
+        ) -> None:
+            self.settings = settings
+            self.services = services
+            self.clock = clock
+            self.ids = ids
+            self.running = False
+            self.started = 0
+            self.stopped = 0
+            self.runtime_obj = SimpleNamespace(
+                state=SimpleNamespace(counters=SimpleNamespace(approvals=0, questions=0))
+            )
+            self.registry = FakeRegistry()
+            self.started_mono = clock.monotonic()
+            self.bound_port = settings.port
+            self.observed_at_stop: dict[str, Any] | None = None
+            instances.append(self)
+
+        @property
+        def runtime(self) -> Any:
+            return self.runtime_obj
+
+        async def start(self) -> int:
+            self.started += 1
+            if order is not None:
+                order.append("gateway_start")
+            if fail_start is not None:
+                raise fail_start
+            self.running = True
+            self.started_mono = self.clock.monotonic()
+            return self.bound_port
+
+        async def stop(self) -> None:
+            self.stopped += 1
+            if order is not None:
+                order.append("gateway_stop")
+            if runtime_ref:
+                runtime = runtime_ref[0]
+                self.observed_at_stop = {
+                    "telegram": runtime.telegram,
+                    "studio_client": runtime.studio_client,
+                    "bus": runtime.bus,
+                    "db": runtime.db,
+                    "gateway": runtime.gateway,
+                }
+            self.running = False
+            if fail_stop is not None:
+                raise fail_stop
+
+    monkeypatch.setattr(lifecycle_module, "GatewayServer", FakeGatewayServer)
+    return instances
+
+
+@dataclass
+class GatewayWiring:
+    """Collaborators and fakes of one gateway-enabled runtime test."""
+
+    runtime: Runtime
+    gateways: list[Any]
+    monitors: list[Any]
+    catalogs: list[Any]
+    transport: FakeTransport
+    client: FakeStudioClient
+    client_factory: RecordingStudioClientFactory
+    telegram_factory: RecordingFactory
+
+
+def make_gateway_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    settings: Settings | None = None,
+    fail_start: BaseException | None = None,
+    fail_stop: BaseException | None = None,
+    order: list[str] | None = None,
+    runtime_ref: list[Runtime] | None = None,
+    transport: FakeTransport | None = None,
+    client: FakeStudioClient | None = None,
+) -> GatewayWiring:
+    """Build a Telegram+gateway-enabled runtime over fakes (no socket, no HTTP)."""
+    monitors, catalogs = install_fake_monitors(monkeypatch, order=order)
+    gateways = install_fake_gateway(
+        monkeypatch,
+        fail_start=fail_start,
+        fail_stop=fail_stop,
+        order=order,
+        runtime_ref=runtime_ref,
+    )
+    snapshot = (
+        settings
+        if settings is not None
+        else build_settings(tmp_path, telegram_enabled=True, gateway_enabled=True)
+    )
+    fake_client = client if client is not None else FakeStudioClient()
+    client_factory = RecordingStudioClientFactory(fake_client)
+    chat_factory = RecordingStudioChatFactory()
+    fake_transport = transport if transport is not None else FakeTransport()
+    telegram_factory = RecordingFactory(fake_transport)
+    runtime = Runtime(
+        snapshot,
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=telegram_factory,
+        studio_client_factory=client_factory,
+        studio_chat_factory=chat_factory,
+    )
+    fake_client.runtime = runtime
+    fake_transport.runtime = runtime
+    if runtime_ref is not None:
+        runtime_ref.append(runtime)
+    return GatewayWiring(
+        runtime=runtime,
+        gateways=gateways,
+        monitors=monitors,
+        catalogs=catalogs,
+        transport=fake_transport,
+        client=fake_client,
+        client_factory=client_factory,
+        telegram_factory=telegram_factory,
+    )
+
+
+async def test_gateway_starts_after_telegram_and_registers_required_component(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gateway step lands after Telegram, before ready, and is a required component."""
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    assert runtime.gateway_state == GATEWAY_UNKNOWN
+    await runtime.start()
+    try:
+        assert runtime.phase is RuntimePhase.RUNNING
+        assert runtime.steps == STARTUP_ORDER_WITH_TELEGRAM_AND_GATEWAY
+        assert runtime.steps.index(LifecycleStep.TELEGRAM) < runtime.steps.index(
+            LifecycleStep.GATEWAY
+        )
+        assert runtime.steps.index(LifecycleStep.GATEWAY) < runtime.steps.index(LifecycleStep.READY)
+
+        gateway = wiring.gateways[0]
+        assert gateway.started == 1
+        assert gateway.running is True
+        assert runtime.gateway is gateway
+        assert runtime.gateway_state == "running"
+        assert runtime.gateway_services is not None
+        assert isinstance(runtime.gateway_services, GatewayServices)
+        assert isinstance(runtime.gateway_services.artifact, UnavailableArtifactEgressPort)
+        assert runtime.gateway_status is not None
+        assert isinstance(runtime.gateway_status, GatewayStatusProvider)
+        assert runtime.gateway_services.owner_chat_id == TELEGRAM_OWNER_CHAT_ID
+        assert runtime.gateway_services.status is runtime.gateway_status
+        assert runtime.gateway_services.notification is runtime.notification_port
+        assert runtime.gateway_services.approval is runtime.approval_service
+        assert runtime.gateway_services.question is runtime.question_service
+        assert isinstance(runtime.approval_service, ApprovalService)
+        assert isinstance(runtime.question_service, QuestionService)
+        assert isinstance(runtime.card_sender, TelegramCardSender)
+        assert isinstance(runtime.notification_port, TelegramNotificationPort)
+        assert runtime.approval_service is not None
+        assert runtime.question_service is not None
+        assert wiring.telegram_factory.approvals is runtime.approval_service
+        assert wiring.telegram_factory.questions is runtime.question_service
+        assert wiring.telegram_factory.card_lookup is runtime.card_sender
+
+        assert len(wiring.monitors) == 1
+        assert len(wiring.catalogs) == 1
+        assert runtime.studio_health is wiring.monitors[0]
+        assert runtime.studio_catalog is wiring.catalogs[0]
+        assert wiring.monitors[0].started == 1
+        assert wiring.catalogs[0].started == 1
+        assert wiring.monitors[0].client is wiring.client
+        assert wiring.monitors[0].kwargs.get("events") is not None
+        assert wiring.monitors[0].kwargs.get("publish") is not None
+
+        snapshot = await runtime.health()
+        component = snapshot.component(GATEWAY_COMPONENT)
+        assert component is not None
+        assert component.status is ComponentStatus.ok
+        assert component.required is True
+        assert snapshot.ready is True
+        assert snapshot.status is ComponentStatus.ok
+        assert [c.name for c in snapshot.components] == [
+            "config",
+            "events",
+            "gateway",
+            "logging",
+            "storage",
+            "telegram",
+        ]
+        journal = runtime.journal
+        assert journal is not None
+        await journal.drain(2.0)
+        rows = await journal.tail(limit=10)
+        assert any(row.name == "app.started" for row in rows)
+    finally:
+        await runtime.stop()
+
+    assert runtime.gateway is None
+    assert runtime.gateway_state == GATEWAY_UNKNOWN
+    assert runtime.gateway_services is None
+    assert runtime.gateway_status is None
+    assert runtime.approval_service is None
+    assert runtime.question_service is None
+    assert runtime.card_sender is None
+    assert runtime.notification_port is None
+    assert runtime.studio_health is None
+    assert runtime.studio_catalog is None
+
+
+async def test_disabled_gateway_is_skipped_and_exposes_no_gateway_objects(
+    tmp_path: Path,
+) -> None:
+    """A disabled gateway adds no step, no component and no services."""
+    runtime = make_chat_runtime(
+        tmp_path,
+        settings=build_settings(tmp_path, telegram_enabled=True, gateway_enabled=False),
+    ).runtime
+    assert runtime.gateway_state == GATEWAY_DISABLED
+    await runtime.start()
+    try:
+        assert runtime.steps == STARTUP_ORDER_WITH_TELEGRAM
+        assert runtime.gateway is None
+        assert runtime.gateway_services is None
+        assert runtime.gateway_status is None
+        assert runtime.studio_health is None
+        assert runtime.studio_catalog is None
+        assert runtime.approval_service is not None
+        assert runtime.question_service is not None
+        snapshot = await runtime.health()
+        assert snapshot.component(GATEWAY_COMPONENT) is None
+        assert snapshot.ready is True
+    finally:
+        await runtime.stop()
+
+
+@pytest.mark.parametrize("grace_s", [0, 600])
+async def test_rehydrate_then_optional_revoke_run_after_reconcile_before_gateway(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grace_s: int
+) -> None:
+    """Rehydrate/revoke are wired in the right order relative to reconcile and gateway."""
+    order: list[str] = []
+    real_reconcile = lifecycle_module.reconcile
+
+    async def spy_reconcile(database: Database, options: ReconcileOptions) -> Any:
+        order.append("reconcile")
+        return await real_reconcile(database, options)
+
+    original_approval_rehydrate = ApprovalService.rehydrate
+    original_question_rehydrate = QuestionService.rehydrate
+    original_approval_revoke = ApprovalService.revoke
+    original_question_revoke = QuestionService.revoke
+
+    async def spy_approval_rehydrate(self: ApprovalService) -> Any:
+        order.append("approval_rehydrate")
+        return await original_approval_rehydrate(self)
+
+    async def spy_question_rehydrate(self: QuestionService) -> Any:
+        order.append("question_rehydrate")
+        return await original_question_rehydrate(self)
+
+    async def spy_approval_revoke(self: ApprovalService, *, reason: str = "token_rotated") -> int:
+        order.append("approval_revoke")
+        return await original_approval_revoke(self, reason=reason)
+
+    async def spy_question_revoke(self: QuestionService, *, reason: str = "token_rotated") -> int:
+        order.append("question_revoke")
+        return await original_question_revoke(self, reason=reason)
+
+    monkeypatch.setattr(lifecycle_module, "reconcile", spy_reconcile)
+    monkeypatch.setattr(ApprovalService, "rehydrate", spy_approval_rehydrate)
+    monkeypatch.setattr(QuestionService, "rehydrate", spy_question_rehydrate)
+    monkeypatch.setattr(ApprovalService, "revoke", spy_approval_revoke)
+    monkeypatch.setattr(QuestionService, "revoke", spy_question_revoke)
+
+    wiring = make_gateway_runtime(
+        tmp_path,
+        monkeypatch,
+        settings=build_settings(
+            tmp_path,
+            telegram_enabled=True,
+            gateway_enabled=True,
+            rotation_grace_s=grace_s,
+        ),
+        order=order,
+    )
+    await wiring.runtime.start()
+    try:
+        assert order.index("reconcile") < order.index("approval_rehydrate")
+        assert order.index("approval_rehydrate") < order.index("question_rehydrate")
+        assert order.index("question_rehydrate") < order.index("gateway_start")
+        if grace_s == 0:
+            assert "approval_revoke" in order
+            assert "question_revoke" in order
+            assert order.index("question_rehydrate") < order.index("approval_revoke")
+            assert order.index("approval_revoke") < order.index("gateway_start")
+        else:
+            assert "approval_revoke" not in order
+            assert "question_revoke" not in order
+    finally:
+        await wiring.runtime.stop()
+
+
+async def test_gateway_bind_failure_rolls_back_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A gateway bind failure aborts startup and rolls back every subsystem."""
+    failure = GatewayBindError(8790)
+    wiring = make_gateway_runtime(tmp_path, monkeypatch, fail_start=failure)
+    runtime = wiring.runtime
+    with pytest.raises(GatewayBindError) as info:
+        await runtime.start()
+    assert info.value.code == "gateway_bind_failed"
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.steps[-1] is LifecycleStep.ROLLBACK
+    assert LifecycleStep.GATEWAY not in runtime.steps
+    assert LifecycleStep.READY not in runtime.steps
+
+    gateway = wiring.gateways[0]
+    assert gateway.started == 1
+    assert gateway.stopped == 1
+    assert gateway.running is False
+    assert wiring.transport.started == 1
+    assert wiring.transport.stopped == 1
+    assert wiring.client.closed is True
+    assert wiring.client.close_calls == 1
+    assert wiring.monitors[0].stopped == 1
+    assert wiring.catalogs[0].stopped == 1
+    assert runtime.gateway is None
+    assert runtime.gateway_services is None
+    assert runtime.gateway_status is None
+    assert runtime.approval_service is None
+    assert runtime.question_service is None
+    assert runtime.notification_port is None
+    assert runtime.studio_health is None
+    assert runtime.studio_catalog is None
+    assert runtime.db is None
+    assert runtime.bus is None
+    assert runtime.log_setup is None
+    assert (await runtime.health()).ready is False
+
+    await asyncio.sleep(0)
+    assert "events-journal" not in {task.get_name() for task in asyncio.all_tasks()}
+    assert "gateway-serve" not in {task.get_name() for task in asyncio.all_tasks()}
+    await runtime.stop()
+    assert runtime.phase is RuntimePhase.FAILED
+
+
+async def test_gateway_failure_does_not_leak_token_or_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even an exception carrying a token and a path is redacted before it is logged."""
+    failure = RuntimeError(f"boom {GATEWAY_TOKEN} under {tmp_path}")
+    wiring = make_gateway_runtime(tmp_path, monkeypatch, fail_start=failure)
+    with pytest.raises(RuntimeError):
+        await wiring.runtime.start()
+
+    records = log_records(tmp_path)
+    failures = [record for record in records if record.get("event") == "app.startup_failed"]
+    assert len(failures) == 1
+    payload = json.dumps(failures[0])
+    assert GATEWAY_TOKEN not in payload
+    assert TELEGRAM_TOKEN not in payload
+    assert STUDIO_KEY not in payload
+    assert str(tmp_path) not in payload
+    text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+    for token in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+        assert token not in text
+    assert str(tmp_path) not in text
+
+
+async def test_shutdown_stops_gateway_telegram_client_monitors_then_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown order: not ready → gateway → telegram → studio client → monitors → bus."""
+    order: list[str] = []
+    runtime_ref: list[Runtime] = []
+
+    class OrderedTransport(FakeTransport):
+        gateway_at_stop: Any = "unset"
+
+        async def stop(self) -> None:
+            order.append("telegram_stop")
+            if self.runtime is not None:
+                self.gateway_at_stop = self.runtime.gateway
+            await super().stop()
+
+    class OrderedClient(FakeStudioClient):
+        async def aclose(self) -> None:
+            order.append("studio_close")
+            await super().aclose()
+
+    wiring = make_gateway_runtime(
+        tmp_path,
+        monkeypatch,
+        order=order,
+        runtime_ref=runtime_ref,
+        transport=OrderedTransport(),
+        client=OrderedClient(),
+    )
+    runtime = wiring.runtime
+    await runtime.start()
+
+    await runtime.stop()
+
+    assert order.index("gateway_stop") < order.index("telegram_stop")
+    assert order.index("telegram_stop") < order.index("studio_close")
+    assert order.index("studio_close") < order.index("monitor_stop")
+    assert order.index("monitor_stop") < order.index("catalog_stop")
+
+    gateway = wiring.gateways[0]
+    assert gateway.observed_at_stop is not None
+    # The gateway stops first: Telegram, Studio client, bus and DB are all still open.
+    assert gateway.observed_at_stop["telegram"] is wiring.transport
+    assert gateway.observed_at_stop["studio_client"] is wiring.client
+    assert gateway.observed_at_stop["bus"] is not None
+    assert gateway.observed_at_stop["db"] is not None
+    assert gateway.observed_at_stop["gateway"] is None  # dropped before awaiting stop
+
+    # Telegram stops after the gateway and before the Studio client.
+    assert wiring.transport.gateway_at_stop is None
+    assert wiring.transport.observed_at_stop is not None
+    assert wiring.transport.observed_at_stop["studio_client"] is wiring.client
+    assert wiring.transport.observed_at_stop["bus"] is not None
+    assert wiring.transport.observed_at_stop["db"] is not None
+
+    # The Studio client closes after Telegram and before the bus/database.
+    assert wiring.client.observed_at_close is not None
+    assert wiring.client.observed_at_close["telegram"] is None
+    assert wiring.client.observed_at_close["bus"] is not None
+    assert wiring.client.observed_at_close["db"] is not None
+    assert wiring.client.closed is True
+
+    assert runtime.steps[-6:] == (
+        LifecycleStep.STOP,
+        LifecycleStep.STUDIO_CLOSED,
+        LifecycleStep.DRAIN,
+        LifecycleStep.STORAGE_CLOSED,
+        LifecycleStep.LOGS_FLUSHED,
+        LifecycleStep.STOPPED,
+    )
+    assert runtime.gateway is None
+    assert runtime.gateway_services is None
+    assert runtime.approval_service is None
+    assert runtime.notification_port is None
+    assert runtime.studio_health is None
+    assert runtime.studio_catalog is None
+    assert runtime.db is None
+    assert runtime.bus is None
+    assert runtime.phase is RuntimePhase.STOPPED
+    assert gateway.stopped == 1
+    assert wiring.transport.stopped == 1
+    assert wiring.client.close_calls == 1
+    assert wiring.monitors[0].stopped == 1
+    assert wiring.catalogs[0].stopped == 1
+
+    # Idempotent stop: no closer runs again and no task outlives the runtime.
+    steps_after = runtime.steps
+    await runtime.stop()
+    assert runtime.steps == steps_after
+    assert gateway.stopped == 1
+    assert wiring.transport.stopped == 1
+    assert wiring.client.close_calls == 1
+    assert wiring.monitors[0].stopped == 1
+    assert wiring.catalogs[0].stopped == 1
+    await asyncio.sleep(0)
+    assert "events-journal" not in {task.get_name() for task in asyncio.all_tasks()}
+
+
+async def test_gateway_status_snapshot_reports_counters_sessions_telegram_and_studio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``GatewayStatusProvider`` reads cached counters, sessions, Telegram and Studio."""
+    from unsloth_remote import __version__ as package_version
+
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        gateway = wiring.gateways[0]
+        gateway.runtime.state.counters.approvals = 2
+        gateway.runtime.state.counters.questions = 1
+        gateway.registry._count = 3
+        observed_at = START
+        wiring.monitors[0].snapshot_value = StudioSnapshot(
+            reachable=True,
+            auth_ok=True,
+            model_loaded=True,
+            load_in_flight=False,
+            active_model="model-a",
+            loaded_models=(),
+            context_length=4096,
+            supports_tools=True,
+            is_vision=False,
+            studio_version="v0.1.933-beta",
+            unsloth_version="2026.12.7",
+            load_progress_fraction=None,
+            observed_at=observed_at,
+            degraded_reason=None,
+        )
+        status = runtime.gateway_status
+        assert status is not None
+        snapshot = status.snapshot()
+        assert snapshot.gateway.version == package_version
+        assert snapshot.gateway.pending_approvals == 2
+        assert snapshot.gateway.pending_questions == 1
+        assert snapshot.gateway.sessions == 3
+        assert snapshot.telegram.reachable is True
+        assert snapshot.telegram.outbox == 0
+        assert snapshot.studio.reachable is True
+        assert snapshot.studio.model_loaded is True
+        assert snapshot.studio.load_in_flight is False
+        assert snapshot.studio.observed_at == observed_at
+    finally:
+        await runtime.stop()
+
+
+async def test_fail_closed_artifact_port_returns_artifact_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Until P5, ``send_file`` fails closed: no path, no I/O, ``artifact_missing``."""
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        services = runtime.gateway_services
+        assert services is not None
+        assert isinstance(services.artifact, UnavailableArtifactEgressPort)
+        receipt = await services.artifact.send(
+            "art_" + "a" * 22, TELEGRAM_OWNER_CHAT_ID, "caption", 1.0
+        )
+        assert receipt.ok is False
+        assert receipt.status == "failed"
+        assert receipt.error_code == "artifact_missing"
+        assert receipt.telegram_message_id is None
+        assert receipt.send_id.startswith("snd_")
+        assert receipt.size_bytes is None
+        assert receipt.sha256 is None
+        assert receipt.kind is None
+    finally:
+        await runtime.stop()
+
+
+class FakeBotSurface:
+    """A recording Bot API surface satisfying both the card and message seams."""
+
+    def __init__(self) -> None:
+        self.messages: list[tuple[int, str, Any]] = []
+        self.edits: list[tuple[int, int, str, Any]] = []
+        self.markup_edits: list[tuple[int, int, Any]] = []
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        disable_web_page_preview: bool = True,
+        reply_markup: Any = None,
+    ) -> Any:
+        self.messages.append((chat_id, text, reply_markup))
+        return SimpleNamespace(message_id=100 + len(self.messages))
+
+    async def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        parse_mode: str | None = None,
+        reply_markup: Any = None,
+    ) -> Any:
+        self.edits.append((chat_id, message_id, text, reply_markup))
+        return SimpleNamespace(message_id=message_id)
+
+    async def edit_message_reply_markup(
+        self,
+        chat_id: int,
+        message_id: int,
+        *,
+        reply_markup: Any = None,
+    ) -> Any:
+        self.markup_edits.append((chat_id, message_id, reply_markup))
+        return SimpleNamespace(message_id=message_id)
+
+
+async def test_lazy_bot_proxy_binds_after_real_bot_start_for_cards_and_notifications(
+    tmp_path: Path,
+) -> None:
+    """The card sender and notification port work through the lazily bound bot proxy."""
+    captured: list[TelegramBot] = []
+    fake_bot = FakeBotSurface()
+    runtime = Runtime(
+        build_settings(tmp_path, telegram_enabled=True, gateway_enabled=False),
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=real_bot_factory(captured, bot=fake_bot),
+        studio_client_factory=RecordingStudioClientFactory(),
+        studio_chat_factory=RecordingStudioChatFactory(),
+    )
+    await runtime.start()
+    try:
+        assert len(captured) == 1
+        assert runtime.card_sender is not None
+        assert runtime.notification_port is not None
+        assert runtime.telegram is captured[0]
+        assert runtime.notification_port._limiter is captured[0].limiter
+
+        card_text = "Approval card\nAction: restart job"
+        approval_id = "apr_" + "a" * 16
+        origin = Origin(
+            module="mcp",
+            corr_id="corr_" + "0" * 16,
+            received_at=START,
+        )
+        receipt = await runtime.card_sender.present(
+            ApprovalRequest(
+                approval_id=approval_id,
+                owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+                card_text=card_text,
+                card_sha256=hashlib.sha256(card_text.encode("utf-8")).hexdigest(),
+                action_fingerprint="f" * 64,
+                risk=RiskLevel.low,
+                expires_at=START + timedelta(seconds=60),
+                origin=origin,
+            )
+        )
+        assert receipt.ok is True
+        assert receipt.telegram_message_id == 101
+        assert fake_bot.messages[0][0] == TELEGRAM_OWNER_CHAT_ID
+        assert fake_bot.messages[0][1] == card_text
+        assert fake_bot.messages[0][2] is not None
+
+        notification = await runtime.notification_port.submit(
+            NotifyRequest(
+                notification_id="ntf_" + "0" * 16,
+                owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+                level=NotifyLevel.info,
+                task_id=None,
+                text="hello owner",
+                dedupe_key=None,
+                origin=origin,
+            ),
+            deadline_s=2.0,
+        )
+        assert notification.ok is True
+        assert notification.status == "delivered"
+        assert notification.telegram_message_id == 102
+        assert fake_bot.messages[1][1] == "hello owner"
+    finally:
+        await runtime.stop()
+
+
+# --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
 
@@ -2266,14 +3084,15 @@ def test_core_root_wires_no_forbidden_transport(module_path: Path, wires_telegra
     composition root may also import ``unsloth_remote.telegram`` — it is the one feature
     transport the runtime starts and stops itself (``lifecycle.py``). Since **P3-4b** it
     may import ``unsloth_remote.studio`` as well: the runtime builds and closes the one
-    chat client ``/chat`` needs. Everything else that can send, receive, listen or
-    execute stays out until its own phase wires it, and ``main.py`` in particular never
-    drives a transport directly: it owns the entry point, not the wiring. A direct
+    chat client ``/chat`` needs. Since **P7-4a** ``lifecycle.py`` may also import
+    ``unsloth_remote.mcp``: it constructs and starts the upstream gateway server and its
+    services. Everything else that can send, receive, listen or execute stays out until
+    its own phase wires it, and ``main.py`` in particular never drives a transport
+    directly: it owns the entry point, not the wiring. A direct
     ``python-telegram-bot`` import (``telegram``) stays forbidden in both files, because
     PTB is driven only inside ``unsloth_remote.telegram``.
     """
     forbidden = (
-        "unsloth_remote.mcp",
         "unsloth_remote.media",
         "unsloth_remote.agents",
         "httpx",
@@ -2288,6 +3107,8 @@ def test_core_root_wires_no_forbidden_transport(module_path: Path, wires_telegra
     assert violations == []
     uses_telegram = any(name.startswith("unsloth_remote.telegram") for name in imported)
     assert uses_telegram is wires_telegram
+    uses_mcp = any(name.startswith("unsloth_remote.mcp") for name in imported)
+    assert uses_mcp is wires_telegram
 
 
 def test_studio_is_imported_only_by_the_composition_root() -> None:
