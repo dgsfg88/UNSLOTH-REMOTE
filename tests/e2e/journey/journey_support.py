@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,14 +50,17 @@ from unsloth_remote.config import (
     Settings,
 )
 from unsloth_remote.events.latch import SingleResolutionLatch
+from unsloth_remote.lifecycle import _GatewayAuditSink
 from unsloth_remote.mcp.gateway_server import GatewayServer
 from unsloth_remote.mcp.gateway_tools import GatewayRuntime
 from unsloth_remote.mcp.services import GatewayServices
 from unsloth_remote.mcp.status import GatewayStatusProvider
 from unsloth_remote.media.egress import MediaArtifactEgress
 from unsloth_remote.media.store import FileMediaStore
+from unsloth_remote.media.workspace import WorkspaceFileIngress
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
+from unsloth_remote.monitoring.redaction import default_redactor
 from unsloth_remote.ports import (
     ApprovalRequest,
     CardReceipt,
@@ -137,8 +140,9 @@ class RecordedUpload:
 class RecordingUploader:
     """Fake ``TelegramFileUploader`` that reads the verified ``EgressHandle``."""
 
-    def __init__(self) -> None:
+    def __init__(self, receipts: list[UploadReceipt] | None = None) -> None:
         self.calls: list[RecordedUpload] = []
+        self._receipts = list(receipts or [])
 
     async def upload(
         self,
@@ -167,6 +171,8 @@ class RecordingUploader:
                 handle_has_path=hasattr(handle, "path"),
             )
         )
+        if self._receipts:
+            return self._receipts.pop(0)
         return UploadReceipt(
             ok=True,
             telegram_message_id=8_000 + len(self.calls),
@@ -194,6 +200,7 @@ class JourneyHarness:
     notifications: FakeNotificationPort
     store: FileMediaStore
     egress: MediaArtifactEgress
+    workspace: WorkspaceFileIngress
     audit: AuditTrail
     latch: SingleResolutionLatch
     approvals: ApprovalService
@@ -219,8 +226,17 @@ class JourneyHarness:
         return self.base_url + "/mcp"
 
 
-def build_settings(tmp_path: Path, gateway: GatewaySettings) -> Settings:
-    """Build a settings snapshot rooted entirely under ``tmp_path``."""
+def build_settings(
+    tmp_path: Path,
+    gateway: GatewaySettings,
+    *,
+    workspace_roots: Sequence[Path] | None = None,
+) -> Settings:
+    """Build a settings snapshot rooted entirely under ``tmp_path``.
+
+    ``workspace_roots`` defaults to an explicit empty list so no journey test ever
+    resolves the machine's real home sandbox; P7-9 tests pass a temporary root.
+    """
     data_dir = tmp_path / "data"
     return Settings(
         app=AppSettings(
@@ -233,7 +249,11 @@ def build_settings(tmp_path: Path, gateway: GatewaySettings) -> Settings:
             backup_on_start=False,
             integrity_check="quick",
         ),
-        media=MediaSettings(root=data_dir / "media", tmp_root=data_dir / "tmp"),
+        media=MediaSettings(
+            root=data_dir / "media",
+            tmp_root=data_dir / "tmp",
+            workspace_roots=list(workspace_roots or []),
+        ),
         gateway=gateway,
     )
 
@@ -274,15 +294,20 @@ async def open_journey(
     uploader: RecordingUploader | None = None,
     notifications: FakeNotificationPort | None = None,
     gateway_overrides: Mapping[str, Any] | None = None,
+    workspace_roots: Sequence[Path] | None = None,
+    record_gateway_audit: bool = False,
     rehydrate: bool = True,
 ) -> AsyncIterator[JourneyHarness]:
     """Open SQLite, wire the real services/media/listener, and yield the harness.
 
     The listener binds an ephemeral loopback port and is always stopped; the
     database is always closed (without a checkpoint, like the P7-4c storage tests).
+    ``workspace_roots`` configures the real ``WorkspaceFileIngress`` (P7-9) and
+    ``record_gateway_audit`` attaches the production gateway audit sink over the
+    real SQLite ``audit`` repository, so tests can assert persisted audit rows.
     """
     gateway = make_settings(**dict(gateway_overrides or {}))
-    settings = build_settings(tmp_path, gateway)
+    settings = build_settings(tmp_path, gateway, workspace_roots=workspace_roots)
     resolved_clock = clock if clock is not None else ManualClock(FAKE_NOW)
     resolved_ids = ids if ids is not None else SequenceIdGenerator()
     database = await Database.open(
@@ -294,6 +319,7 @@ async def open_journey(
         integrity="quick",
     )
     server: GatewayServer | None = None
+    gateway_audit_sink: _GatewayAuditSink | None = None
     try:
         store = FileMediaStore(
             settings=settings,
@@ -301,6 +327,12 @@ async def open_journey(
             clock=resolved_clock,
             ids=resolved_ids,
             cwd=tmp_path,
+        )
+        workspace = WorkspaceFileIngress(
+            roots=settings.media.workspace_roots,
+            store=store,
+            settings=settings,
+            owner_chat_id=OWNER_CHAT_ID,
         )
         resolved_uploader = uploader if uploader is not None else RecordingUploader()
         egress = MediaArtifactEgress(
@@ -359,6 +391,7 @@ async def open_journey(
             question=questions,
             artifact=egress,
             status=status,
+            workspace=workspace,
         )
         runtime = GatewayRuntime(
             settings=gateway,
@@ -366,10 +399,19 @@ async def open_journey(
             clock=resolved_clock,
             ids=resolved_ids,
         )
+        if record_gateway_audit:
+            gateway_audit_sink = _GatewayAuditSink(
+                database=database,
+                writer=database.audit,
+                clock=resolved_clock,
+                redactor=default_redactor(),
+            )
+            await gateway_audit_sink.start()
         server = GatewayServer(
             settings=gateway,
             services=services,
             runtime=runtime,
+            audit=gateway_audit_sink,
             clock=resolved_clock,
             ids=resolved_ids,
             host="127.0.0.1",
@@ -388,6 +430,7 @@ async def open_journey(
             notifications=resolved_notifications,
             store=store,
             egress=egress,
+            workspace=workspace,
             audit=audit,
             latch=latch,
             approvals=approvals,
@@ -400,6 +443,8 @@ async def open_journey(
     finally:
         if server is not None:
             await server.stop()
+        if gateway_audit_sink is not None:
+            await gateway_audit_sink.stop()
         await database.aclose(checkpoint=False)
 
 

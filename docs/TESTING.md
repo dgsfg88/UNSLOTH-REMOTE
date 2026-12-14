@@ -153,6 +153,28 @@ markers when the owners fix them. New slow tests (`pending_fallback`,
 `expiry_observed_by_blocking_wait`) wait out the real 2 s minimum budget and carry
 `@pytest.mark.slow`.
 
+## Workspace ingress journey suite (P7-9)
+
+`tests/e2e/journey/test_journey_workspace.py` proves the seventh tool
+`send_workspace_file` end-to-end through the real MCP client, real loopback
+`GatewayServer`, real `WorkspaceFileIngress`, real `FileMediaStore` +
+`MediaArtifactEgress` and a real SQLite database, with a **temporary workspace
+root** and the fake Telegram uploader. It covers success (`artifact_id`/`sha256`/
+`size_bytes` + verified uploaded bytes), outside-root refusal, missing and empty
+root fail-closed (`workspace_root_not_configured`, no upload), egress failure then
+`send_file(artifact_id)` retry without re-reading/re-ingesting the deleted
+workspace file, and persisted tier-1 audit rows carrying `artifact_id`/`sha256`/
+`size_bytes` with no path, filename or bytes. The production gateway audit sink
+writes to the real `audit` repository when `open_journey(..., record_gateway_audit=True)`
+is passed; `open_journey(..., workspace_roots=[...])` wires the real resolver and
+defaults to `[]` so journey tests never resolve a machine-local home sandbox.
+`RecordingUploader` accepts optional scripted receipts for the egress-failure test.
+Run with `.\.venv\Scripts\python.exe -m pytest tests/e2e/journey/test_journey_workspace.py -q`.
+The existing P7-8 e2e file `tests/e2e/mcp/test_gateway_workspace.py` remains the
+gateway-realism suite for the same tool. Live Test 1-4 evidence and the owner
+restart/refresh step for the seven-tool catalogue are recorded in
+`docs/TEST_REPORT.md`.
+
 ## Coverage policy
 
 - Coverage is evidence, not a goal: do not chase 100 % (`docs/tasks/P2-6.md`).

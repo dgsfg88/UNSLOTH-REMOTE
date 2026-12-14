@@ -488,6 +488,32 @@ product output.
 | Evidence recorded in `docs/TEST_REPORT.md`; limitations stated | this section and the limitations below |
 | ruff/format green; no file outside owned paths changed | commands below; `git status` shows only `tests/e2e/journey/**`, `docs/TEST_REPORT.md`, `docs/TESTING.md` |
 
+### Live verification — Test 1-4 (owner-run, recorded with P7-9)
+
+The owner ran the four live Telegram/Studio scenarios against the local Studio
+registration; this is the live evidence for the offline journey scenarios above.
+Only public ids are recorded (no tokens, secrets or private paths).
+
+| Live test | Tool / scenario | Observed result |
+| --- | --- | --- |
+| Test 1 | `notify_user` | Delivered; notification id `ntf_90c60a89d49d3442` reached the owner on Telegram |
+| Test 2 | `request_approval` | Approval id `apr_3bee967bd42b0149` reached Telegram, was approved from the phone and reported `approved` with the decision recorded |
+| Test 3 | `ask_user` | Question id `qst_2cf8c060ab2dcb3c` reached Telegram and the owner answered `Beta` |
+| Test 4 | `send_file` | Send id `snd_3619f717b91c7554`, artifact id `art_W9FKLAr1Qy_vjnB5MusGKA`, SHA-256 `431ced…`, size `68` bytes; the artifact arrived on Telegram |
+
+Audit rows were verified for all four live calls: each call produced its persisted
+audit entry with the public id above (and no token, secret or file body). One
+rendering note from the live run: the 1x1 transparent PNG preview rendered black in
+Telegram; the file itself transferred intact (artifact id, digest and size above),
+so this is a Telegram preview rendering characteristic, not a transport defect.
+
+The live run predates the P7-9 build that wires the real `WorkspaceFileIngress`;
+the seventh tool (`send_workspace_file`) is now available in the running code and
+proven by the P7-9 e2e suite below. Live Studio will show the seven-tool catalogue
+after the gateway runtime is restarted and the external server is refreshed
+(`POST /api/mcp/servers/{server_id}/refresh` or the Studio UI Refresh action);
+see the P7-9 section for the exact owner step.
+
 ## Commands and results (exact)
 
 ```text
@@ -909,3 +935,143 @@ limitation, not a product defect.
 - `docs/TEST_REPORT.md`, `docs/TESTING.md` (this P8-1 section / map)
 
 No `src/**`, other docs, `pyproject.toml` or `.opencode/**` edit by QA; no commit made.
+
+---
+
+# Test Report — P7-9 Workspace ingress e2e and live gap closure
+
+- Date: 2026-12-14
+- Task: P7-9 (`docs/tasks/P7-9-workspace-wiring.md`), QA part
+- Owner: `qa-engineer` (e2e/evidence); lifecycle wiring owned by `architecture-engineer`
+  (commit `16c4f3e`, verified by its unit tests below)
+- Scope: prove the seventh gateway tool `send_workspace_file` end-to-end through a
+  real MCP client, real `GatewayServer`, real `WorkspaceFileIngress`, real
+  `FileMediaStore`/`MediaArtifactEgress`, a real SQLite database and the production
+  gateway audit sink over a temporary workspace root; only the Telegram uploader is a
+  recording fake.
+- New tests: 5 in `tests/e2e/journey/test_journey_workspace.py`; harness support in
+  `tests/e2e/journey/journey_support.py`.
+- No `src/**`, other tests, other docs, `pyproject.toml` or `.opencode/**` edit by QA.
+  No real Telegram/Studio/credential/network/GPU.
+
+## Verdict
+
+**P7-9 QA e2e: PASS.** The real MCP client discovers seven tools and
+`send_workspace_file` ingests a file from a temporary workspace root, returns
+`artifact_id`/`sha256`/`size_bytes`, uploads the verified bytes to the fake Telegram
+uploader, refuses outside-root and missing/empty-root paths without an upload, and
+on egress failure returns the ingested artifact id so `send_file(artifact_id)`
+retries without re-reading or re-ingesting the workspace file. The persisted audit row
+carries `artifact_id`/`sha256`/`size_bytes` and no path, filename or file bytes.
+No production defect was found during this task.
+
+## Harness changes
+
+- `journey_support.build_settings` accepts `workspace_roots` (default `[]`, so no
+  journey test resolves the machine's real home sandbox).
+- `open_journey` wires the real `WorkspaceFileIngress` from
+  `settings.media.workspace_roots` into `GatewayServices.workspace`, and exposes it on
+  `JourneyHarness.workspace`.
+- `RecordingUploader` accepts optional scripted `UploadReceipt`s (used to script an
+  egress failure once, then success on retry).
+- `open_journey(..., record_gateway_audit=True)` attaches the production
+  `_GatewayAuditSink` over the real SQLite `audit` repository and the real redactor,
+  starting/stopping it with the listener, so workspace tests assert the persisted
+  tier-1 audit row rather than only an in-memory hook.
+
+## Coverage → test (P7-9 QA requirements)
+
+| Required coverage | Test (`tests/e2e/journey/test_journey_workspace.py`) | Evidence |
+| --- | --- | --- |
+| Success returns `artifact_id`/`sha`/`size` and uploads verified bytes | `test_journey_workspace_file_success_returns_artifact_and_audits_without_path` | Real MCP `send_workspace_file` on a real temp root: `status=delivered`, `snd_…`, `art_…`, `sha256` and `size_bytes` match independently computed SHA-256 and file length; stored `MediaRecord` is `direction=egress`, detected `image/png`, `display_name=chart.png`; fake uploader received the exact PNG bytes, verified handle size/sha/detected MIME, generated filename, owner chat id, caption and no handle `path` attribute; response/logs contain no workspace path or original filename |
+| Discovery reports 7 tools | same test + `tests/e2e/mcp/test_gateway_discovery.py::test_a_real_client_initializes_and_lists_exactly_the_seven_frozen_tools` | Real MCP `tools/list` returns 7 names including `send_workspace_file` and `send_file`; existing discovery suite asserts the exact frozen seven-name catalogue |
+| Outside-root refusal | `test_journey_outside_root_is_refused_without_upload_or_artifact` | Absolute path outside the configured root returns `workspace_path_outside_root` with frozen message/next_action, `retryable=false`, `retry_after_s=null`, no `artifact_id`; result echoes no path/filename; uploader has zero calls |
+| Missing / empty root (fail closed) | `test_journey_missing_or_empty_workspace_root_fails_closed` (parametrized `missing`, `empty`) | Configured missing directory and empty `workspace_roots` both start normally and return `workspace_root_not_configured` with frozen message/next_action, `retryable=false`, no `artifact_id`, no path echo, zero uploads |
+| Egress failure → `send_file(artifact_id)` retry without re-ingest | `test_journey_egress_failure_then_send_file_retry_uses_stored_artifact` | Scripted egress failure returns `telegram_unavailable` with `retryable=true`, `retry_after_s=5`, frozen message/next_action, `artifact_id`/`sha256`/`size_bytes`; source file is then deleted; `send_file(artifact_id)` delivers, fake uploader sees the same bytes a second time with the generated filename, and `media.find_by_digest` still returns exactly one artifact (no second ingest) |
+| Audit row has `artifact_id`/`sha`/`size` and no path | success test + egress-retry test (persisted rows via production sink) | Tier-1 `audit` row `gateway.call.audited` for `send_workspace_file`: `outcome=ok`, `artifact_id`, `send_id`, `sha256`, `size_bytes`, 64-hex `args_digest`; failed-call row: `outcome=rejected`, `error_code=telegram_unavailable`, `artifact_id`/`sha256`/`size_bytes`; retry `send_file` row: `outcome=ok`, `sha256`/`size_bytes`; `repr(rows)` contains neither the temp root path, the source filename nor the file bytes |
+
+Existing P7-8 e2e coverage in `tests/e2e/mcp/test_gateway_workspace.py` (4 tests:
+real PNG success, egress failure + `send_file` retry, outside-root/missing-file
+errors, schema failure with zero FS and no log path) also passes unchanged.
+
+## Live gap closure and owner step for the seventh tool
+
+- The live Test 1-4 run above used the six-tool registration. P7-9 wires the real
+  `WorkspaceFileIngress` into `Runtime` and the e2e suite proves the seventh tool.
+  `GET /api/mcp/servers/{id}/tools` will list `mcp__<server_id>__send_workspace_file`
+  only after Studio refreshes its in-process tool cache.
+- **Studio registration does not need to be re-created** (URL, token, display name
+  and headers are unchanged). It **does need one refresh** so the cached catalogue
+  picks up the seventh tool.
+- **Exact restart step for the owner:** (1) stop the running `unsloth-remote` bot
+  process/service; (2) start it again with the P7-9 build (same config; ensure
+  `media.workspace_roots` points at the intended workspace directory); (3) in
+  Unsloth Studio open Settings → Agents (MCP servers), select the registered
+  `unsloth-remote` server and press **Refresh** (equivalent:
+  `POST /api/mcp/servers/{server_id}/refresh` with the owner API key); (4) confirm
+  the tool list shows 7 tools including `send_workspace_file`. If Studio itself is
+  restarted, its tool cache is empty and the next chat send re-discovers the seven
+  tools automatically.
+
+## Commands and results (exact)
+
+```text
+.\.venv\Scripts\python.exe -m pytest tests/e2e/journey/test_journey_workspace.py -q
+5 passed in 3.21s
+
+.\.venv\Scripts\python.exe -m pytest tests/e2e/journey -q
+21 passed in 12.60s
+
+.\.venv\Scripts\python.exe -m pytest tests/e2e/mcp/test_gateway_workspace.py -q
+4 passed in 2.36s
+
+.\.venv\Scripts\python.exe -m pytest tests/e2e/mcp/test_gateway_discovery.py -q -k "seven"
+1 passed, 9 deselected in 1.38s
+
+.\.venv\Scripts\python.exe -m pytest tests/e2e -q
+134 passed in 42.03s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/core/test_lifecycle.py -q
+93 passed in 14.29s
+
+.\.venv\Scripts\python.exe -m ruff check src/unsloth_remote/lifecycle.py tests/unit/core/test_lifecycle.py tests/e2e
+All checks passed!
+
+.\.venv\Scripts\python.exe -m ruff format --check src/unsloth_remote/lifecycle.py tests/unit/core/test_lifecycle.py tests/e2e
+17 files already formatted
+
+.\.venv\Scripts\python.exe -m mypy src/unsloth_remote/lifecycle.py
+Success: no issues found in 1 source file
+```
+
+## Defects
+
+No production defect was found in P7-9. One note for the live run: the 1x1
+transparent PNG preview rendered black in Telegram; the artifact digest/size and
+delivery were correct, so this is a preview rendering characteristic, not a
+transport or media-integrity defect.
+
+## Limitations and risks
+
+1. **Live seventh-tool call remains owner-run.** The offline e2e proves the real
+   MCP transport, resolver, store, egress and audit sink; the actual Studio chat
+   invocation of `mcp__<server_id>__send_workspace_file` after the restart/refresh
+   step above is a live owner verification, like Test 1-4.
+2. **Telegram uploader is a recording fake** in this journey (as in P7-5); real Bot
+   API upload is covered by its own unit/integration tests and by live Test 4.
+3. **Audit sink in the journey harness is the production adapter writing directly to
+   the SQLite audit repository** (no export file run), which is the relevant
+   persisted-row contract for the tool; full exporter/file rotation is covered by the
+   core audit integration suite.
+4. **No full-repository gate in this task**; the P7-9 task gate (`test_lifecycle`,
+   `tests/e2e`, ruff check/format, mypy on lifecycle) is green above and the
+   orchestrator owns the milestone/P8 gate.
+
+## Files changed
+
+- `tests/e2e/journey/journey_support.py` (workspace roots wiring, `JourneyHarness.workspace`, scripted uploader receipts, optional persisted gateway audit sink)
+- `tests/e2e/journey/test_journey_workspace.py` (new: 5 P7-9 journey tests)
+- `docs/TEST_REPORT.md` (P7-5 live Test 1-4 section and this P7-9 section)
+- `docs/TESTING.md` (P7-9 evidence section)
+
+No commit was made (orchestrator owns commits).
