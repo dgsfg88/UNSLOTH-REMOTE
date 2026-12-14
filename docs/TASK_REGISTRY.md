@@ -88,9 +88,10 @@ Updated by `project-orchestrator`. One row per task; statuses:
 
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
-| P5-1 | Media storage layout, IDs, SHA-256, metadata, quota, cleanup | media-engineer | in_progress | P2-2; task in `docs/tasks/P5-foundation.md` |
-| P5-3 | Validators: magic bytes, sanitisation, ZIP safety, traversal | media-engineer | in_progress | P5-1 |
-| P5-8 | ArtifactEgressPort + uploader seam + send_file | media-engineer | in_progress | P5-1, P5-3 |
+| P5-1 | Media storage layout, IDs, SHA-256, metadata, quota, cleanup | media-engineer | done | 91 media tests; commit `411ef8c` |
+| P5-3 | Validators: magic bytes, sanitisation, ZIP safety, traversal | media-engineer | done | commit `411ef8c` |
+| P5-8 | ArtifactEgressPort + uploader seam + send_file | media-engineer | done | commit `411ef8c`; TelegramFileUploader + lifecycle wiring = P5-8b |
+| P5-8b | TelegramFileUploader + wire MediaArtifactEgress into Runtime | telegram + architecture | todo | P5-8, P7-4c |
 | P5-2 | Telegram downloader | media-engineer | todo | P5-1, P3-1 |
 | P5-4 | Images/vision gate | media-engineer | todo | P5-2, P5-3 |
 | P5-5 | Audio/voice/transcription | media-engineer | todo | P5-2, P5-3 |
