@@ -68,7 +68,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-4 | Jobs/training status read paths | unsloth-integration-engineer | todo | P4-1 |
 | P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |
 | P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | done | 251 studio tests; commit `33b1bdf` |
-| P4-6b | Wire health monitor/catalog cache into Runtime | architecture-engineer | in_progress | P4-6; included in P7-4a |
+| P4-6b | Wire health monitor/catalog cache into Runtime | architecture-engineer | done | included in P7-4a (`f8b2a08`) |
 | P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
 | P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | done | 245 MCP tests; commit `e7c1866` |
 | P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | done | same task/commit `e7c1866` |
@@ -106,8 +106,9 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P7-2 | Storage-backed approval/question services | security-engineer | done | 2225 tests; commit `b90997d`; CardSender seam, rehydration, audit |
 | P7-3 | Telegram approval cards, callbacks, `/approve` | telegram-engineer | done | 363 Telegram tests; commit `21e9dd9` |
 | P3-3 | Inline approvals/questions, callback validation (merged into P7-3) | telegram-engineer | done | closed by P7-3 |
-| P7-4a | Wire gateway, services, cards, health into Runtime | architecture-engineer | in_progress | P7-1..P7-3, P4-6, P4-8/9; task in `docs/tasks/P7-4a.md` |
-| P7-4b | Register gateway in Studio + first live E2E | devops-engineer + unsloth-integration-engineer | todo | P7-4a |
+| P7-4a | Wire gateway, services, cards, health into Runtime | architecture-engineer | done | 70 lifecycle tests; commit `f8b2a08` |
+| P7-4c | Storage-backed gateway approvals/questions | unsloth-integration-engineer | in_progress | P7-2/P7-4a; task in `docs/tasks/P7-4c.md` |
+| P7-4b | Register gateway in Studio + first live E2E | devops-engineer + unsloth-integration-engineer | blocked | P7-4c |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | blocked | split into P7-4a/P7-4b |
 | P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
 | P7-6 | Timeout/pending/restart/token-rotation tests | qa-engineer | todo | P7-2..P7-5 |
