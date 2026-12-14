@@ -175,4 +175,4 @@ explicit path scope at that time.
 | 2026-12-12 | Phase 2 complete | orchestrator | 1259 passed, 3 skipped; 92% coverage; tag `phase-2`; Phase 3 Telegram starts |
 
 | P8-2-B1c-T | Telegram unknown-user/notification audit hooks | telegram-engineer | done | 410 Telegram tests; commit `59fd3cf`; wiring pending |
-| P8-2-B1c-M | Media ingest/cleanup/egress audit hooks | media-engineer | in_progress | task in `docs/tasks/P8-2-B1c-media.md` |
+| P8-2-B1c-M | Media ingest/cleanup/egress audit hooks | media-engineer | done | 128 media tests; commit `207ea86`; wiring pending |
