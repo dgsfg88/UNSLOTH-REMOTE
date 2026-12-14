@@ -93,6 +93,7 @@ from telegram.error import (
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
@@ -113,15 +114,20 @@ from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
 from unsloth_remote.ports import IdGenerator, IdKind, SessionStore, StudioChatClient
 
 from .access import AccessDecision, AccessPolicy, RefusalThrottle
+from .approval_ports import ApprovalDecider, CardLookup, QuestionAsker
+from .callbacks import make_callback_handler, make_question_reply_handler
 from .chat import CHAT_DESCRIPTION, DEFAULT_PERSONA_SLUG, ChatLimits, make_chat_handler
 from .commands import (
+    APPROVE_DESCRIPTION,
     HELP_DESCRIPTION,
     REFUSAL_TEXT,
+    REJECT_DESCRIPTION,
     SETTINGS_DESCRIPTION,
     START_DESCRIPTION,
     STATUS_DESCRIPTION,
     HandlerCallback,
     HealthProbe,
+    make_approval_command_handler,
     make_help_handler,
     make_settings_handler,
     make_status_handler,
@@ -136,6 +142,7 @@ from .tasks import HandlerTasks
 
 __all__ = [
     "ALLOWED_UPDATES",
+    "ALLOWED_UPDATES_WITH_CALLBACKS",
     "APPLICATION_ERROR_CODE",
     "POLL_BOOTSTRAP_RETRIES",
     "BotState",
@@ -144,9 +151,14 @@ __all__ = [
     "error_code_for",
 ]
 
-#: Update kinds this phase asks Telegram for. P3-3 adds ``callback_query`` together
-#: with the inline-keyboard handlers, so a tap is never delivered without a handler.
+#: Update kinds the transport asks Telegram for when no callback services are wired.
+#: ``callback_query`` is added (see :data:`ALLOWED_UPDATES_WITH_CALLBACKS`) only when
+#: an approval or question service is injected, so a tap is never delivered without
+#: a handler (P3-3/P7-3).
 ALLOWED_UPDATES: Final[tuple[str, ...]] = ("message",)
+
+#: Update kinds when approval/question callbacks are wired.
+ALLOWED_UPDATES_WITH_CALLBACKS: Final[tuple[str, ...]] = ("message", "callback_query")
 
 #: Bounded bootstrap attempts (delete-webhook + allowed-updates). The long-poll loop
 #: itself retries forever with its own capped backoff; only this first phase must not
@@ -326,6 +338,14 @@ class TelegramBot:
         limiter: per-chat outbound token bucket (P3-5). Defaults to a fresh
             :class:`~.rate_limit.RateLimiter` with the module's conservative values;
             injected so a test can force a refusal without sending a dozen messages.
+        approvals: approval service for inline decision callbacks and ``/approve`` /
+            ``/reject`` (P7-3). ``None`` leaves the callback and fallback commands
+            unregistered.
+        questions: question service for option callbacks and reply-to-card answers.
+            ``None`` leaves the question handlers unregistered.
+        card_lookup: maps a question card message id back to its ``qst_`` id; pass
+            the :class:`~unsloth_remote.telegram.cards.TelegramCardSender` instance
+            to enable free-text replies to question cards.
 
     Inputs: settings plus the injected collaborators. Outputs: :meth:`start`,
     :meth:`stop`, :attr:`state`, :attr:`poller`, :attr:`application`.
@@ -339,6 +359,9 @@ class TelegramBot:
     __slots__ = (
         "_access",
         "_application",
+        "_approvals",
+        "_callback_handler",
+        "_card_lookup",
         "_chat",
         "_chat_limits",
         "_clock",
@@ -352,7 +375,9 @@ class TelegramBot:
         "_now",
         "_persona_slug",
         "_poll_state",
+        "_questions",
         "_refusals",
+        "_reply_handler",
         "_sessions",
         "_settings",
         "_shutdown_grace_s",
@@ -378,6 +403,9 @@ class TelegramBot:
         chat_limits: ChatLimits | None = None,
         now: Callable[[], datetime] | None = None,
         limiter: RateLimiter | None = None,
+        approvals: ApprovalDecider | None = None,
+        questions: QuestionAsker | None = None,
+        card_lookup: CardLookup | None = None,
     ) -> None:
         """Build an unstarted transport (see the class docstring)."""
         self._settings = settings
@@ -393,6 +421,9 @@ class TelegramBot:
         self._chat_limits = chat_limits if chat_limits is not None else ChatLimits()
         self._now: Callable[[], datetime] = now if now is not None else _utc_now
         self._limiter = limiter if limiter is not None else RateLimiter()
+        self._approvals = approvals
+        self._questions = questions
+        self._card_lookup = card_lookup
         self._dedupe = (
             dedupe
             if dedupe is not None
@@ -405,6 +436,8 @@ class TelegramBot:
         # limit and bucket, and PTB only ever passes (update, context).
         self._start_handler = self._bind(start_command)
         self._unknown_handler = self._bind(unknown_command)
+        self._callback_handler = self._build_callback_handler()
+        self._reply_handler = self._build_reply_handler()
         self._commands = self._build_commands()
         self._shutdown_grace_s = max(0.0, float(shutdown_grace_s))
         self._lock = asyncio.Lock()
@@ -472,6 +505,22 @@ class TelegramBot:
         """The per-chat outbound bucket every reply spends a token from (P3-5)."""
         return self._limiter
 
+    @property
+    def callbacks_wired(self) -> bool:
+        """Whether approval/question services are wired (callback updates requested)."""
+        return self._approvals is not None or self._questions is not None
+
+    @property
+    def allowed_updates(self) -> tuple[str, ...]:
+        """Update kinds passed to ``start_polling`` for this build.
+
+        ``callback_query`` is included only when an approval or question service is
+        wired, so a button tap is never requested without a handler (P3-3/P7-3).
+        """
+        if self.callbacks_wired:
+            return ALLOWED_UPDATES_WITH_CALLBACKS
+        return ALLOWED_UPDATES
+
     # -- lifecycle ---------------------------------------------------------- #
 
     async def start(self) -> None:
@@ -507,7 +556,7 @@ class TelegramBot:
                 await updater.start_polling(
                     timeout=self._settings.poll_timeout_s,
                     bootstrap_retries=POLL_BOOTSTRAP_RETRIES,
-                    allowed_updates=list(ALLOWED_UPDATES),
+                    allowed_updates=list(self.allowed_updates),
                     drop_pending_updates=self._settings.drop_pending_updates,
                     error_callback=self.on_poll_error,
                 )
@@ -525,7 +574,7 @@ class TelegramBot:
                 "telegram.started",
                 poll_timeout_s=self._settings.poll_timeout_s,
                 drop_pending_updates=self._settings.drop_pending_updates,
-                allowed_updates=",".join(ALLOWED_UPDATES),
+                allowed_updates=",".join(self.allowed_updates),
                 dedupe_ttl_s=self._dedupe.ttl_s,
                 allow_multiple_users=self._settings.allow_multiple_users,
                 allowlist_size=len(self._access.allowed_user_ids),
@@ -765,12 +814,55 @@ class TelegramBot:
         application.add_handler(TypeHandler(Update, self.gate), group=-1)
         for spec in self._commands.available:
             application.add_handler(CommandHandler(spec.name, spec.handler))
+        if self._callback_handler is not None:
+            application.add_handler(CallbackQueryHandler(self._callback_handler))
+        if self._reply_handler is not None:
+            application.add_handler(
+                MessageHandler(filters.REPLY & ~filters.COMMAND, self._reply_handler)
+            )
         application.add_handler(
             MessageHandler(filters.COMMAND, self._guarded(self._unknown_handler))
         )
         application.add_error_handler(self.on_error)
         self._application = application
         return application
+
+    def _build_callback_handler(self) -> HandlerCallback | None:
+        """Build the inline-button handler when either approval/question service is wired.
+
+        Returns: the guarded callback, or ``None`` when no service is wired (so no
+        ``callback_query`` update is requested and no tap is ever unhandled).
+        Failure modes: none; handler construction performs no I/O.
+        """
+        if self._approvals is None and self._questions is None:
+            return None
+        return self._guarded(
+            make_callback_handler(
+                approvals=self._approvals,
+                questions=self._questions,
+                owner_user_id=self._settings.owner_user_id,
+            )
+        )
+
+    def _build_reply_handler(self) -> HandlerCallback | None:
+        """Build the reply-to-card free-text handler when questions + lookup are wired.
+
+        Returns: the guarded handler, or ``None`` when either half is missing (a
+        reply with nowhere to route would be silently dropped, which is the same
+        behaviour as no handler at all).
+        Failure modes: none.
+        """
+        if self._questions is None or self._card_lookup is None:
+            return None
+        return self._guarded(
+            make_question_reply_handler(
+                self._questions,
+                owner_user_id=self._settings.owner_user_id,
+                card_lookup=self._card_lookup,
+                limit=self._settings.message_chunk_chars,
+                limiter=self._limiter,
+            )
+        )
 
     def _bind(
         self,
@@ -879,6 +971,38 @@ class TelegramBot:
                             limits=self._chat_limits,
                             persona_slug=self._persona_slug,
                             reply_chars=self._settings.message_chunk_chars,
+                            limiter=limiter,
+                        )
+                    ),
+                )
+            )
+        if self._approvals is not None:
+            owner_user_id = self._settings.owner_user_id
+            registry.register(
+                CommandSpec(
+                    "approve",
+                    APPROVE_DESCRIPTION,
+                    self._guarded(
+                        make_approval_command_handler(
+                            self._approvals,
+                            decision="approved",
+                            owner_user_id=owner_user_id,
+                            limit=limit,
+                            limiter=limiter,
+                        )
+                    ),
+                )
+            )
+            registry.register(
+                CommandSpec(
+                    "reject",
+                    REJECT_DESCRIPTION,
+                    self._guarded(
+                        make_approval_command_handler(
+                            self._approvals,
+                            decision="denied",
+                            owner_user_id=owner_user_id,
+                            limit=limit,
                             limiter=limiter,
                         )
                     ),

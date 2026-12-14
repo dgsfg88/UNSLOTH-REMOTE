@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import re
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Final, Protocol
@@ -39,17 +40,33 @@ from telegram import Update
 from telegram.ext import ContextTypes
 
 from unsloth_remote.config import TelegramSettings
+from unsloth_remote.errors import UnslothRemoteError
 from unsloth_remote.monitoring.health import HealthSnapshot
+from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
+from unsloth_remote.ports import Decision
 
 from .access import AccessPolicy
+from .approval_ports import ApprovalDecider
 from .messages import DEFAULT_CHUNK_CHARS, SleepFn, deliver_text
 from .rate_limit import RateLimiter
 from .registry import CommandRegistry, HandlerCallback
 
 __all__ = [
+    "APPROVAL_ALREADY_APPROVED_TEXT",
+    "APPROVAL_ALREADY_DENIED_TEXT",
+    "APPROVAL_ALREADY_EXPIRED_TEXT",
+    "APPROVAL_APPROVED_TEXT",
+    "APPROVAL_DENIED_TEXT",
+    "APPROVAL_ERROR_TEXT",
+    "APPROVAL_EXPIRED_TEXT",
+    "APPROVAL_UNKNOWN_TEXT",
+    "APPROVE_DESCRIPTION",
+    "APPROVE_USAGE_TEXT",
     "HELP_DESCRIPTION",
     "MAX_STATUS_CHARS",
     "REFUSAL_TEXT",
+    "REJECT_DESCRIPTION",
+    "REJECT_USAGE_TEXT",
     "SETTINGS_DESCRIPTION",
     "START_DESCRIPTION",
     "START_TEXT",
@@ -59,6 +76,7 @@ __all__ = [
     "HandlerCallback",
     "HealthProbe",
     "accepted_user_count",
+    "make_approval_command_handler",
     "make_help_handler",
     "make_settings_handler",
     "make_status_handler",
@@ -88,6 +106,29 @@ START_DESCRIPTION: Final[str] = "confirm the bot is reachable"
 HELP_DESCRIPTION: Final[str] = "list the available commands"
 STATUS_DESCRIPTION: Final[str] = "report core platform health"
 SETTINGS_DESCRIPTION: Final[str] = "show the Telegram settings in use"
+APPROVE_DESCRIPTION: Final[str] = "approve an approval request by id"
+REJECT_DESCRIPTION: Final[str] = "reject an approval request by id"
+
+#: Fallback-command copy (P7-3). Fixed sentences only: no exception text, no body.
+APPROVE_USAGE_TEXT: Final[str] = "Usage: /approve <approval_id>"
+REJECT_USAGE_TEXT: Final[str] = "Usage: /reject <approval_id>"
+APPROVAL_APPROVED_TEXT: Final[str] = "Approval approved."
+APPROVAL_DENIED_TEXT: Final[str] = "Approval rejected."
+APPROVAL_ALREADY_APPROVED_TEXT: Final[str] = "This approval was already approved; nothing changed."
+APPROVAL_ALREADY_DENIED_TEXT: Final[str] = "This approval was already rejected; nothing changed."
+APPROVAL_EXPIRED_TEXT: Final[str] = (
+    "This approval has expired or was cancelled; nothing was approved."
+)
+APPROVAL_ALREADY_EXPIRED_TEXT: Final[str] = (
+    "This approval has already expired; nothing was approved."
+)
+APPROVAL_UNKNOWN_TEXT: Final[str] = "Unknown or already closed approval id."
+APPROVAL_ERROR_TEXT: Final[str] = (
+    "The decision could not be recorded right now. Try again in a moment."
+)
+
+_APPROVAL_ID_RE: Final[re.Pattern[str]] = re.compile(r"^apr_[0-9a-f]{16}$")
+_LOG: Final[ComponentLogger] = get_logger("telegram")
 
 #: The one answer an unknown command gets. Fixed text: it never echoes the command
 #: the sender typed (untrusted input, §4.8.7) and never reveals whether a future
@@ -455,6 +496,160 @@ def make_status_handler(
         )
 
     return _status
+
+
+def make_approval_command_handler(
+    approvals: ApprovalDecider,
+    *,
+    decision: str,
+    owner_user_id: int | None,
+    limit: int = DEFAULT_CHUNK_CHARS,
+    limiter: RateLimiter | None = None,
+    logger: ComponentLogger | None = None,
+) -> HandlerCallback:
+    """Build the ``/approve`` or ``/reject`` fallback command (owner only).
+
+    Args:
+        approvals: the approval service (the same ``decide`` the buttons call).
+        decision: ``"approved"`` for ``/approve`` or ``"denied"`` for ``/reject``.
+        owner_user_id: ``telegram.owner_user_id``; only this user may decide.
+        limit: characters per reply message (P3-5 chunking).
+        limiter: the transport's per-chat bucket.
+        logger: optional component logger for tests.
+
+    Returns:
+        A handler callback. Missing/malformed ids, unknown ids, a non-owner sender
+        and any service failure all produce fixed sentences; no raw exception text
+        or token is ever replied or logged.
+
+    Failure modes: :class:`ValueError` for an invalid ``decision`` (programming
+    error at wiring time).
+    """
+    if decision not in ("approved", "denied"):
+        raise ValueError("decision must be 'approved' or 'denied'")
+    usage = APPROVE_USAGE_TEXT if decision == "approved" else REJECT_USAGE_TEXT
+    log = logger if logger is not None else _LOG
+
+    async def _handle(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        chat_id = _chat_id(update)
+        user = getattr(update, "effective_user", None)
+        user_id = getattr(user, "id", None)
+        if (
+            owner_user_id is None
+            or isinstance(user_id, bool)
+            or not isinstance(user_id, int)
+            or user_id != owner_user_id
+        ):
+            log.warning(
+                "telegram.approval_command_rejected",
+                reason_code="forbidden_actor",
+                user_id=user_id if isinstance(user_id, int) else None,
+                outcome="rejected",
+            )
+            await reply(context, chat_id, REFUSAL_TEXT, limit=limit, limiter=limiter)
+            return
+        approval_id = _approval_argument(update, context)
+        if approval_id is None:
+            await reply(context, chat_id, usage, limit=limit, limiter=limiter)
+            return
+        if _APPROVAL_ID_RE.fullmatch(approval_id) is None:
+            await reply(context, chat_id, APPROVAL_UNKNOWN_TEXT, limit=limit, limiter=limiter)
+            return
+        try:
+            decided = await approvals.decide(approval_id, decision=decision, decided_by=user_id)
+        except asyncio.CancelledError:
+            raise
+        except UnslothRemoteError as exc:
+            code = _error_code_of(exc)
+            log.warning(
+                "telegram.approval_command_failed",
+                approval_id=approval_id,
+                error_code=code,
+                outcome="rejected" if code in ("unknown_approval", "forbidden_actor") else "failed",
+            )
+            if code == "unknown_approval":
+                text = APPROVAL_UNKNOWN_TEXT
+            elif code == "forbidden_actor":
+                text = REFUSAL_TEXT
+            else:
+                text = APPROVAL_ERROR_TEXT
+            await reply(context, chat_id, text, limit=limit, limiter=limiter)
+            return
+        except Exception as exc:  # noqa: BLE001 - a handler never leaks an exception
+            log.warning(
+                "telegram.approval_command_failed",
+                approval_id=approval_id,
+                error_class=type(exc).__name__,
+                outcome="failed",
+            )
+            await reply(context, chat_id, APPROVAL_ERROR_TEXT, limit=limit, limiter=limiter)
+            return
+        state = _enum_value(decided.state)
+        delivery = _enum_value(decided.delivery)
+        log.info(
+            "telegram.approval_command_decided",
+            approval_id=approval_id,
+            decision=state,
+            delivery=delivery,
+            decided_by=user_id,
+            outcome="ok",
+        )
+        await reply(
+            context,
+            chat_id,
+            _decision_reply(decided),
+            limit=limit,
+            limiter=limiter,
+        )
+
+    return _handle
+
+
+def _approval_argument(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str | None:
+    """Return the command argument id from ``context.args`` or the message text."""
+    args = getattr(context, "args", None)
+    if isinstance(args, (list, tuple)) and args:
+        value = str(args[0]).strip()
+        return value or None
+    message = getattr(update, "message", None)
+    if message is None:
+        message = getattr(update, "effective_message", None)
+    text = getattr(message, "text", None)
+    if not isinstance(text, str):
+        return None
+    parts = text.split()
+    if len(parts) < 2:
+        return None
+    value = parts[1].strip()
+    return value or None
+
+
+def _decision_reply(decided: Decision) -> str:
+    """Render the fixed user-facing reply for a ``Decision``."""
+    state = _enum_value(decided.state)
+    delivery = _enum_value(decided.delivery)
+    if delivery == "repeat":
+        if state == "approved":
+            return APPROVAL_ALREADY_APPROVED_TEXT
+        if state == "denied":
+            return APPROVAL_ALREADY_DENIED_TEXT
+        return APPROVAL_ALREADY_EXPIRED_TEXT
+    if state == "approved":
+        return APPROVAL_APPROVED_TEXT
+    if state == "denied":
+        return APPROVAL_DENIED_TEXT
+    return APPROVAL_EXPIRED_TEXT
+
+
+def _enum_value(value: object) -> str:
+    """Return the string value of a ``StrEnum`` or plain string."""
+    return str(getattr(value, "value", value))
+
+
+def _error_code_of(error: object) -> str:
+    """Return the §4.4.2 code of an exception without reading its message."""
+    code = getattr(error, "code", None)
+    return code if isinstance(code, str) and code else "internal"
 
 
 def _chat_id(update: Update) -> int | None:

@@ -24,14 +24,24 @@ Phase 3 ships exactly:
 from __future__ import annotations
 
 from .access import AccessDecision, AccessPolicy, RefusalThrottle
+from .approval_ports import ApprovalDecider, CardLookup, QuestionAsker
 from .bot import (
     ALLOWED_UPDATES,
+    ALLOWED_UPDATES_WITH_CALLBACKS,
     POLL_BOOTSTRAP_RETRIES,
     BotState,
     TelegramBot,
     build_application,
     error_code_for,
 )
+from .callbacks import (
+    ParsedCallback,
+    make_callback_handler,
+    make_question_reply_handler,
+    parse_callback_data,
+    sanitize_answer_text,
+)
+from .cards import CardTracker, TelegramCardSender
 from .chat import (
     CHAT_DESCRIPTION,
     CHAT_USAGE_TEXT,
@@ -45,10 +55,13 @@ from .chat import (
     split_text,
 )
 from .commands import (
+    APPROVE_DESCRIPTION,
     REFUSAL_TEXT,
+    REJECT_DESCRIPTION,
     START_TEXT,
     UNKNOWN_COMMAND_TEXT,
     HealthProbe,
+    make_approval_command_handler,
     reply,
     settings_text,
     status_text,
@@ -79,6 +92,8 @@ from .tasks import HandlerTasks
 
 __all__ = [
     "ALLOWED_UPDATES",
+    "ALLOWED_UPDATES_WITH_CALLBACKS",
+    "APPROVE_DESCRIPTION",
     "CHAT_DESCRIPTION",
     "CHAT_USAGE_TEXT",
     "DEFAULT_PERSONA_SLUG",
@@ -87,6 +102,7 @@ __all__ = [
     "FLOODED_TEXT",
     "POLL_BOOTSTRAP_RETRIES",
     "REFUSAL_TEXT",
+    "REJECT_DESCRIPTION",
     "RETRY_AFTER_MAX_WAIT_S",
     "START_TEXT",
     "STATUS_DELIVERED",
@@ -97,8 +113,11 @@ __all__ = [
     "UNKNOWN_COMMAND_TEXT",
     "AccessDecision",
     "AccessPolicy",
+    "ApprovalDecider",
     "BotState",
     "CachedNotification",
+    "CardLookup",
+    "CardTracker",
     "ChatLimits",
     "CommandRegistry",
     "CommandSpec",
@@ -106,9 +125,12 @@ __all__ = [
     "HandlerTasks",
     "HealthProbe",
     "NotificationDedupe",
+    "ParsedCallback",
+    "QuestionAsker",
     "RateLimiter",
     "RefusalThrottle",
     "TelegramBot",
+    "TelegramCardSender",
     "TelegramNotificationPort",
     "UpdateDeduper",
     "build_application",
@@ -117,10 +139,15 @@ __all__ = [
     "deliver",
     "deliver_text",
     "error_code_for",
+    "make_approval_command_handler",
+    "make_callback_handler",
     "make_chat_handler",
+    "make_question_reply_handler",
+    "parse_callback_data",
     "reply",
     "resolve_model_id",
     "retry_after_seconds",
+    "sanitize_answer_text",
     "settings_text",
     "split_text",
     "status_text",
