@@ -180,6 +180,66 @@ The P2-6 integration suite was rerun five times consecutively without a failure
 - A platform-dependent test (signal handling) skips with a reason when the handler
   cannot be installed, and asserts the precondition before acting.
 
+## Full gate and reconnection/concurrency closure (P8-1)
+
+The full repository gate is recorded in `docs/progress/P8-1_FULL_GATE.md` and
+`docs/TEST_REPORT.md` (P8-1 section). Baseline on `46dfaf0`: 2600 passed, 3 skipped,
+90 % coverage, ruff check/format and mypy clean. HEAD `2d52be6` after P8-1 additions and
+fixes (including P8-2 commit `9dae637`): **2608 passed, 3 skipped**, 91 % coverage, ruff
+and mypy clean. R-1 was a lifecycle test-fixture defect: seeded already-delivered cards had
+no `telegram_message_id`, so P8-2 rehydration correctly expired them as `undeliverable`.
+The fixture now sets `card_state="sent"` and attaches message ids; unsent-card behavior
+remains covered by the security integration tests. A clean temp copy without `.git`,
+`.venv`, `secrets/`, `config.yaml`, `data/` or logs reproduced the same working-copy
+result at the time, proving independence from local files. The flaky test found (F-1:
+console/file sink record comparisons racing on `ts`) was fixed by injecting `FixedClock`
+into `configure_logging` in the two monitoring tests.
+
+Reconnection and concurrency behaviour is covered at three levels; add to these rather
+than duplicating them:
+
+- **Studio health/reconnect/backoff** — `tests/unit/studio/test_health.py` (unreachable,
+  timeout, auth-terminal, backoff grows/resets on recovery, clean cancellation, stale
+  catalog), `tests/integration/studio/test_health_fake_studio.py`
+  (unreachable → recovery with redaction), `tests/unit/studio/test_api_client.py`
+  (429/502/503/504 retry budget, timeouts, 401/403/404/500), and
+  `test_client_fake_studio.py` (client reused across errors).
+- **Telegram poller retry** — `tests/unit/telegram/test_polling_backoff.py` drives PTB's
+  real `network_retry_loop` offline (indefinite network retry, 30 s backoff cap,
+  `RetryAfter`, `TimedOut`, `InvalidToken` abort) and our health `backoff`→`running`
+  recovery without raising from the error callback; `test_bot_errors.py` and
+  `test_bot_lifecycle.py` cover the wiring.
+- **Gateway restart/rehydration** — `tests/unit/mcp/test_gateway_restart.py`,
+  `tests/integration/mcp/test_gateway_server.py` (same-port rebind, blocking again),
+  `tests/e2e/mcp/test_gateway_lifecycle.py` (pending approval survives restart),
+  `tests/e2e/journey/test_journey_approvals.py` scenario 7,
+  `tests/e2e/journey/test_journey_closure.py` (rehydration fail-closed, no re-sent card),
+  `tests/integration/mcp/test_storage_backed_tools.py` (durable caps across restart).
+- **Concurrent waits, joiners and caps** — `tests/unit/mcp/test_tools.py`,
+  `tests/integration/core/test_approval_atomicity.py`,
+  `tests/integration/mcp/test_gateway_app.py` (concurrent calls; session-limit 429 while
+  a session is busy), `tests/e2e/mcp/test_gateway_approvals.py` (joiners, pending and
+  blocking caps), `tests/e2e/journey` scenarios.
+- **Cancellation** — `tests/unit/mcp/test_tools.py` cancels a blocked approval/question
+  and asserts the record stays `pending`, the `gateway.call.audited` row is
+  `failed`/`cancelled`, and the blocking-wait permit is released.
+- **Approval double-tap/replay** — `tests/unit/telegram/test_callbacks.py`,
+  `tests/unit/storage/test_approvals.py`, `tests/integration/core/test_approval_atomicity.py`,
+  `tests/integration/security/test_approval_service.py`,
+  `tests/integration/mcp/test_storage_backed_tools.py`,
+  `tests/e2e/mcp/test_gateway_approvals.py`,
+  `tests/e2e/journey/test_journey_closure.py::test_second_tap_and_repeated_calls_change_nothing_and_audit_once`.
+- **Real SQLite lock retry** — `tests/integration/core/test_concurrency_cancellation.py`
+  holds a real external `BEGIN IMMEDIATE` lock and uses an event-gated retry sleep
+  (no wall-clock race) to prove the single busy retry lands, and that a persistent lock
+  costs exactly one retry then surfaces typed retryable `storage_busy` and recovers.
+
+Secret-scan hygiene: synthetic credential shapes in tests are assembled from fragments
+(`"sk-unsloth-" + "s" * 32`) so the `docs/GIT_WORKFLOW.md` §8 working-tree scan has zero
+matches. The P8-1 gate command is `--cov=unsloth_remote`; module-scoped
+`--cov=unsloth_remote.<module>` hits a SQLAlchemy C-extension `InternalTraversal`
+TypeError on this Python 3.13.12 build and is not a supported gate invocation.
+
 ## Recording results
 
 After each milestone, update `docs/TEST_REPORT.md` with: tests added, criterion →

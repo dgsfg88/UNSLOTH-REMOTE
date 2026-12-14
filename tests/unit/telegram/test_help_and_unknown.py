@@ -132,7 +132,7 @@ async def test_the_hint_does_not_echo_the_command() -> None:
 
         @property
         def effective_message(self) -> Any:
-            message = type("M", (), {"text": "/zork sk-unsloth-Q7w8E9r0"})
+            message = type("M", (), {"text": "/zork " + "sk-unsloth-" + "Q7w8E9r0"})
             return message()
 
     context = FakeContext()

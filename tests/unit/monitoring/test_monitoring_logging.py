@@ -288,7 +288,7 @@ def test_the_file_sink_writes_the_same_lines(configure: object, tmp_path: Path) 
     """Console and file receive identical JSON lines (the file seam of §4.8.3)."""
     log_file = tmp_path / "app.jsonl"
     settings = build_settings(file=log_file)
-    setup, stream = configure(settings)  # type: ignore[operator]
+    setup, stream = configure(settings, now=FixedClock())  # type: ignore[operator]
     get_logger("main").info("app.started", msg="ready")
     setup_handlers = setup.handlers
     for handler in setup_handlers:

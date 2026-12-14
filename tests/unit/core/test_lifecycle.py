@@ -1010,8 +1010,14 @@ async def _seed_pending_approval_and_question(
             ttl_s=900,
             replay_window_s=300,
             max_joiners=8,
+            card_state="sent",
         )
         assert approval.record is not None
+        # These rows represent cards already delivered to Telegram before the restart;
+        # attach a message id (TM-87) so rehydration keeps them pending.
+        assert await database.approvals.attach_card(
+            approval.record.approval_id, telegram_message_id=7001
+        )
         question = await database.questions.create(
             question="Continue the old run?",
             options=None,
@@ -1021,7 +1027,9 @@ async def _seed_pending_approval_and_question(
             card_chars=40,
             now=clock.epoch(),
             ttl_s=900,
+            card_state="sent",
         )
+        assert await database.questions.attach_card(question.question_id, telegram_message_id=7002)
         return approval.record.approval_id, question.question_id
     finally:
         await database.aclose(checkpoint=False)

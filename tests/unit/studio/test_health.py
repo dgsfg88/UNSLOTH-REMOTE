@@ -456,7 +456,7 @@ async def test_a_failing_publisher_does_not_break_the_probe() -> None:
     _events, factory, _publish = _sink(clock)
 
     def exploding_publish(_event: Any) -> None:
-        raise RuntimeError("bus failure with secret sk-unsloth-should-not-leak")
+        raise RuntimeError("bus failure with secret " + "sk-unsloth-" + "should-not-leak")
 
     monitor, _client, _models, _clock = _monitor(
         clock=clock, events=factory, publish=exploding_publish

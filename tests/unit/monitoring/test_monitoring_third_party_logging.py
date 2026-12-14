@@ -20,7 +20,7 @@ from io import StringIO
 from pathlib import Path
 
 import pytest
-from monitoring_support import BOT_TOKEN, build_settings, parse_records
+from monitoring_support import BOT_TOKEN, FixedClock, build_settings, parse_records
 
 from unsloth_remote.monitoring.logging import (
     GUARDED_LOGGER_NAMES,
@@ -207,7 +207,7 @@ def test_guarded_records_are_valid_json_on_both_sinks(
 ) -> None:
     """A WARNING from a guarded logger follows the same JSON record shape."""
     log_file = tmp_path / "app.jsonl"
-    setup, stream = configure(build_settings(file=log_file))
+    setup, stream = configure(build_settings(file=log_file), now=FixedClock())
     logging.getLogger("httpcore").warning("connection failed for %s", _TOKEN_URL)
     _flush(setup)
 

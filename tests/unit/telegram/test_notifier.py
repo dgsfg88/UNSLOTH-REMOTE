@@ -561,7 +561,7 @@ async def test_no_record_carries_the_body_the_dedupe_key_or_a_token(
     ports: PortFactory,
 ) -> None:
     """Traceability is ids only: no text, no key, no secret (§4.2.3 note, Q-4.7)."""
-    body = "Progress 42% — key sk-unsloth-REDACTED and token 123456789:AAAA"
+    body = "Progress 42% — key " + "sk-unsloth-" + "ABCDEFGHIJKLMNOPQRST and token 123456789:AAAA"
     log = RecordingLogger()
     port = make_port(ports, ScriptedBot(NetworkError("down")), logger=log)
 

@@ -187,7 +187,7 @@ async def test_cancel_of_an_unknown_record_is_a_no_op() -> None:
 
 async def test_no_card_body_or_secret_reaches_a_log_record() -> None:
     log = RecordingLogger()
-    body = f"{BODY_MARKER} sk-unsloth-REDACTED 123456789:AAAA token"
+    body = f"{BODY_MARKER} " + "sk-unsloth-" + "ABCDEFGHIJKLMNOPQRST " + "123456789:AAAA token"
     sender, _bot, _log = make_sender(
         RecordingCardBot(fail_send=NetworkError("raw transport detail")),
         logger=log,

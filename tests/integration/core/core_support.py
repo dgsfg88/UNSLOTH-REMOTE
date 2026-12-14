@@ -100,6 +100,7 @@ def build_settings(
     log_message_bodies: bool = False,
     shutdown_grace_s: int = 10,
     journal_ttl_s: int = 86400,
+    busy_timeout_ms: int = 5000,
 ) -> Settings:
     """Build one valid, immutable settings snapshot rooted at ``tmp_path``.
 
@@ -118,6 +119,7 @@ def build_settings(
         log_message_bodies: ``gateway.log_message_bodies``.
         shutdown_grace_s: ``app.shutdown_grace_s`` (the drain budget).
         journal_ttl_s: ``events.journal_ttl_s`` (the startup prune bound).
+        busy_timeout_ms: ``database.busy_timeout_ms`` (schema floor is 500 ms).
 
     Returns:
         A frozen ``Settings`` tree whose directories all live under ``tmp_path``.
@@ -138,6 +140,7 @@ def build_settings(
             path=data_dir / "unsloth_remote.db",
             backup_on_start=False,
             integrity_check="quick",
+            busy_timeout_ms=busy_timeout_ms,
         ),
         telegram=TelegramSettings(
             enabled=False,

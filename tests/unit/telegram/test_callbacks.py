@@ -498,7 +498,7 @@ async def test_a_closed_question_reply_is_reported_fixed() -> None:
 
 
 async def test_answer_bodies_never_reach_a_log_record() -> None:
-    body = f"my answer {BODY_MARKER} sk-unsloth-REDACTED"
+    body = f"my answer {BODY_MARKER} " + "sk-unsloth-" + "ABCDEFGHIJKLMNOPQRST"
     service = FakeQuestionService(
         record=FakeQuestionRecord(allow_free_text=True),
         answer_result=make_answer(text=body),

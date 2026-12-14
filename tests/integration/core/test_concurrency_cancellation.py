@@ -8,7 +8,9 @@ is exercised here with the real objects (``ARCHITECTURE.md`` §1.4, §4.6.1).
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
+from typing import Any
 
 import pytest
 from core_support import (
@@ -19,9 +21,12 @@ from core_support import (
     event_tasks,
     make_runtime,
     notify_event,
+    open_database,
 )
 
 import unsloth_remote.lifecycle as lifecycle_module
+import unsloth_remote.storage.database as database_module
+from unsloth_remote.errors import UnslothRemoteError
 from unsloth_remote.events import EventFactory, SingleResolutionLatch
 from unsloth_remote.lifecycle import LifecycleStep, Runtime, RuntimePhase
 from unsloth_remote.monitoring.clock import ManualClock
@@ -212,3 +217,78 @@ async def test_a_runtime_survives_repeated_start_stop_cycles(tmp_path: Path) -> 
         await runtime.stop()
         assert runtime.phase is RuntimePhase.STOPPED
         assert event_tasks() == set()
+
+
+class _RetrySleepGate:
+    """Delegate to the real ``asyncio`` but gate the storage retry sleep.
+
+    ``Database.write`` calls ``asyncio.sleep`` (looked up on the storage module) once
+    between its two lock attempts. Replacing that module attribute lets a test hold a
+    real SQLite write lock until the first attempt has failed, release it, and then let
+    the single retry proceed — no wall-clock race.
+    """
+
+    def __init__(self, real: Any, *, wait_for_release: bool) -> None:
+        self._real = real
+        self._wait_for_release = wait_for_release
+        self.sleep_calls: list[float] = []
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    async def sleep(self, delay: float) -> None:
+        self.sleep_calls.append(delay)
+        self.entered.set()
+        if self._wait_for_release:
+            await self.release.wait()
+
+
+async def test_a_brief_external_write_lock_is_retried_once_and_the_write_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real SQLite lock: the first ``BEGIN IMMEDIATE`` is busy, the retry succeeds."""
+    settings = build_settings(tmp_path, busy_timeout_ms=500)
+    database = await open_database(settings, ManualClock(), SequenceIdGenerator(), cwd=tmp_path)
+    gate = _RetrySleepGate(asyncio, wait_for_release=True)
+    monkeypatch.setattr(database_module, "asyncio", gate)
+    raw = sqlite3.connect(str(database.path), isolation_level=None, timeout=5.0)
+    try:
+        raw.execute("BEGIN IMMEDIATE")
+        task = asyncio.create_task(database.settings_kv.set("lock.retry", 1, now=1))
+        await asyncio.wait_for(gate.entered.wait(), timeout=10.0)
+        raw.execute("ROLLBACK")
+        gate.release.set()
+        await asyncio.wait_for(task, timeout=10.0)
+
+        assert await database.settings_kv.get_all(prefix="lock.") == {"lock.retry": 1}
+        assert len(gate.sleep_calls) == 1
+    finally:
+        raw.close()
+        await database.aclose()
+
+
+async def test_a_lock_held_through_the_retry_surfaces_storage_busy_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A persistent external lock costs exactly one retry, then fails typed and retryable."""
+    settings = build_settings(tmp_path, busy_timeout_ms=500)
+    database = await open_database(settings, ManualClock(), SequenceIdGenerator(), cwd=tmp_path)
+    fast = _RetrySleepGate(asyncio, wait_for_release=False)
+    monkeypatch.setattr(database_module, "asyncio", fast)
+    raw = sqlite3.connect(str(database.path), isolation_level=None, timeout=5.0)
+    try:
+        raw.execute("BEGIN IMMEDIATE")
+        with pytest.raises(UnslothRemoteError) as raised:
+            await database.settings_kv.set("lock.blocked", 1, now=1)
+        assert raised.value.code == "storage_busy"
+        assert raised.value.retryable is True
+        assert len(fast.sleep_calls) == 1
+
+        raw.execute("ROLLBACK")
+        await database.settings_kv.set("lock.blocked", 2, now=2)
+        assert await database.settings_kv.get_all(prefix="lock.") == {"lock.blocked": 2}
+    finally:
+        raw.close()
+        await database.aclose()

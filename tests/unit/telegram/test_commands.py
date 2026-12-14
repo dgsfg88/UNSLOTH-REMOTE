@@ -95,7 +95,7 @@ async def test_status_reports_a_failing_probe_as_unavailable() -> None:
     """A probe error becomes one sentence, not a traceback or a wrong status."""
 
     def probe() -> HealthSnapshot:
-        raise RuntimeError("connection refused: sk-unsloth-secret")
+        raise RuntimeError("connection refused: " + "sk-unsloth-" + "secret")
 
     handler = make_status_handler(probe)
     context = FakeContext()

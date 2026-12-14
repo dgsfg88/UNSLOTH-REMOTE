@@ -23,6 +23,7 @@ from mcp.shared.exceptions import MCPError
 from mcp_support import (
     TOKEN,
     TOKEN_PREVIOUS,
+    FakeApprovalPort,
     FakeQuestionPort,
     captured_logs,
     gateway_app,
@@ -698,3 +699,40 @@ async def test_each_initialize_opens_a_session() -> None:
         second = await post(client, initialize_body(rid=9), headers=auth())
     assert first.headers["mcp-session-id"] != second.headers["mcp-session-id"]
     assert app.registry.count() == 2
+
+
+async def test_the_session_limit_answers_429_when_every_slot_is_busy() -> None:
+    """§3.2.4: a non-initialize request that cannot mint a slot gets 429 + Retry-After."""
+    approval = FakeApprovalPort(block_timeout_s=10.0)
+    settings = make_settings(max_sessions=1)
+    services = make_services(approval=approval, settings=settings)
+    runtime = make_runtime(settings=settings, services=services)
+    async with gateway_app(runtime=runtime, token=TOKEN) as (client, app):
+        first = await post(client, initialize_body(), headers=auth())
+        session_id = first.headers["mcp-session-id"]
+        blocked = asyncio.create_task(
+            post(
+                client,
+                call_body(
+                    "request_approval",
+                    {"action": "Do the thing", "summary": "Because.", "timeout_s": 120},
+                    rid=5,
+                ),
+                headers={**auth(), "Mcp-Session-Id": session_id},
+            )
+        )
+        await asyncio.wait_for(approval.presented_event.wait(), timeout=5.0)
+        refused = await post(
+            client,
+            tools_list_body(),
+            headers={**auth(), "Mcp-Session-Id": f"urms_{'f' * 32}"},
+        )
+        approval.decide(approval.last_approval_id())
+        resumed = await asyncio.wait_for(blocked, timeout=5.0)
+
+    assert refused.status_code == 429
+    assert refused.json() == {"error": "session_limit"}
+    assert refused.headers["retry-after"] == "5"
+    assert resumed.status_code == 200
+    assert resumed.json()["result"]["isError"] is False
+    assert app.registry.count() == 1

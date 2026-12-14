@@ -358,6 +358,75 @@ async def test_request_approval_joiner_beyond_the_cap_is_rate_limited() -> None:
     assert (await joiner).structured["status"] == "approved"
 
 
+async def test_cancelling_a_blocked_approval_leaves_it_pending_and_frees_the_slot() -> None:
+    """§3.11: a Studio Stop cancels the call; the record stays pending and the permit frees."""
+    approval = FakeApprovalPort(block=True, block_timeout_s=30.0)
+    audit = RecordingAudit()
+    settings = make_settings(max_concurrent_waits=1)
+    services = make_services(approval=approval, settings=settings)
+    runtime = make_runtime(settings=settings, services=services, audit=audit)
+
+    blocked = asyncio.create_task(call(runtime, "request_approval", _approval_args()))
+    await wait_for(lambda: len(approval.wait_calls) == 1)
+    approval_id = approval.last_approval_id()
+    blocked.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await blocked
+
+    await wait_for(lambda: runtime.state.counters.waits == 0)
+    stored = await approval.get(approval_id)
+    assert stored is not None and stored.state == "pending"
+    cancelled = [
+        row
+        for row in audit.rows("gateway.call.audited")
+        if row["outcome"] == "failed" and row["error_code"] == "cancelled"
+    ]
+    assert [row["tool"] for row in cancelled] == ["request_approval"]
+    assert len(approval.presented) == 1
+
+    # The permit is really free: another blocking approval is admitted and resolves.
+    retry = asyncio.create_task(
+        call(
+            runtime,
+            "request_approval",
+            _approval_args(action="Delete another run", summary="Frees 4 GB."),
+        )
+    )
+    await wait_for(lambda: len(approval.wait_calls) == 2)
+    approval.decide(approval.last_approval_id(), ApprovalState.approved)
+    result = await retry
+    assert result.structured["status"] == "approved"
+
+
+async def test_cancelling_a_blocked_question_leaves_it_pending_and_frees_the_slot() -> None:
+    """§3.11: the same cancellation contract for a blocked ``ask_user``."""
+    question = FakeQuestionPort(block=True, block_timeout_s=30.0)
+    audit = RecordingAudit()
+    settings = make_settings(max_concurrent_waits=1)
+    services = make_services(question=question, settings=settings)
+    runtime = make_runtime(settings=settings, services=services, audit=audit)
+
+    blocked = asyncio.create_task(
+        call(runtime, "ask_user", {"question": "Continue the run?", "timeout_s": 120})
+    )
+    await wait_for(lambda: len(question.wait_calls) == 1)
+    question_id = question.last_question_id()
+    blocked.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await blocked
+
+    await wait_for(lambda: runtime.state.counters.waits == 0)
+    stored = await question.get(question_id)
+    assert stored is not None and stored.state == "pending"
+    cancelled = [
+        row
+        for row in audit.rows("gateway.call.audited")
+        if row["outcome"] == "failed" and row["error_code"] == "cancelled"
+    ]
+    assert [row["tool"] for row in cancelled] == ["ask_user"]
+    assert len(question.presented) == 1
+
+
 async def test_request_approval_refuses_when_every_blocking_slot_is_taken() -> None:
     services = make_services()
     runtime = make_runtime(settings=make_settings(max_concurrent_waits=1), services=services)
