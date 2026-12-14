@@ -96,8 +96,9 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
 | P7-7 | ADR-004, INTERFACES and `media.workspace_roots` | architecture-engineer | done (Proposed) | commit `b85b1db`; error registry/guardrails `c2436f9` |
-| P7-7c | Security review of ADR-004 | security-engineer | in_progress | task in `docs/tasks/P7-7c-adr-review.md` |
-| P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | todo | P7-7c, P5-10 |
+| P7-7c | Security review of ADR-004 | security-engineer | done (CONDITIONS) | evidence `98b30e4`; C1/C2 block acceptance |
+| P7-7d | Apply ADR-004 conditions C1/C2/C5 (C3/C4/C6/C7 tracked) | architecture/media/security | in_progress | task in `docs/tasks/P7-7d-workspace-conditions.md` |
+| P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | todo | P7-7d, P5-10; conditions C3/C4/C6 |
 | P7-9 | Lifecycle wiring + e2e for workspace ingress | architecture-engineer + QA | todo | P7-8 |
 
 ## Phase 5 — Media (parallel workstream)
