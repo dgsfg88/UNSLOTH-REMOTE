@@ -67,7 +67,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration-engineer | done | 1664 tests; commit `ac54732` |
 | P4-4 | Jobs/training status read paths | unsloth-integration-engineer | todo | P4-1 |
 | P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |
-| P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | todo | P4-1..P4-4 |
+| P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | in_progress | P4-1..P4-3; task in `docs/tasks/P4-6.md` |
 | P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
 | P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | done | 245 MCP tests; commit `e7c1866` |
 | P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | done | same task/commit `e7c1866` |
@@ -89,7 +89,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | --- | --- | --- | --- | --- |
 | P7-1 | Telegram notification port | telegram-engineer | done | 288 Telegram tests; commit `44d5f83` |
 | P7-2 | Storage-backed approval/question services | security-engineer | done | 2225 tests; commit `b90997d`; CardSender seam, rehydration, audit |
-| P7-3 | Telegram approval cards, callbacks, `/approve` | telegram-engineer | todo | P7-2, P3-3 |
+| P7-3 | Telegram approval cards, callbacks, `/approve` | telegram-engineer | in_progress | P7-2, P3-1b/P3-2/P3-5; task in `docs/tasks/P7-3.md` |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | todo | P7-1..P7-3, P4-8/9 |
 | P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
 | P7-6 | Timeout/pending/restart/token-rotation tests | qa-engineer | todo | P7-2..P7-5 |
