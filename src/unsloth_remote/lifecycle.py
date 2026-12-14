@@ -330,6 +330,9 @@ _GATEWAY_AUDIT_EVENTS: Final[frozenset[str]] = frozenset(
 #: Rejecting `/`, `\`, whitespace and control characters keeps paths and bodies out.
 _AUDIT_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
+#: Exact lower-case SHA-256 hex digest shape (``sha256`` / ``args_digest`` columns).
+_SHA256_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}$")
+
 #: ``Runtime.gateway_state`` when ``gateway.enabled`` is false (not an error).
 GATEWAY_DISABLED: Final[str] = "disabled"
 
@@ -1313,6 +1316,20 @@ def _safe_latency_ms(value: object) -> int | None:
     return None
 
 
+def _safe_size_bytes(value: object) -> int | None:
+    """Return a bounded non-negative byte size, or ``None``.
+
+    Inputs: a raw ``size_bytes`` field from the gateway hook.
+    Outputs: the int when it is not a bool and lies in ``0..10**12``; ``None`` otherwise.
+    Failure modes: none.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 0 <= value <= 1_000_000_000_000:
+        return value
+    return None
+
+
 class _GatewayAuditSink:
     """Sync gateway audit hook that persists ids/enums only through a bounded queue.
 
@@ -1321,7 +1338,9 @@ class _GatewayAuditSink:
     (:class:`~unsloth_remote.security.audit.AuditExporter`) appends asynchronously.
     This adapter maps the four security events (``gateway.call.audited``,
     ``gateway.auth_failed``, ``gateway.token_rotated``, ``gateway.token_revoked``) to
-    :class:`~unsloth_remote.ports.AuditRecord` rows with ids, enums and digests only,
+    :class:`~unsloth_remote.ports.AuditRecord` rows with ids, enums and digests only
+    (including ``artifact_id``, ``send_id``, ``notification_id``, ``sha256`` and
+    ``size_bytes`` for artifact tools — never a path, filename or bytes),
     enqueues them on a bounded in-memory queue and lets one background task call
     ``writer.append``. The hook returns immediately and never raises, so a slow or
     failing sink can never break authentication or a tool call (B1a/B1b failure policy).
@@ -1533,7 +1552,7 @@ class _GatewayAuditSink:
                 approval_id=self._field(fields.get("approval_id")),
                 question_id=self._field(fields.get("question_id")),
                 notification_id=self._field(fields.get("notification_id")),
-                artifact_id=None,
+                artifact_id=self._field(fields.get("artifact_id")),
                 send_id=self._field(fields.get("send_id")),
                 decision=None,
                 decided_by=None,
@@ -1541,8 +1560,8 @@ class _GatewayAuditSink:
                 error_code=self._field(fields.get("error_code")),
                 latency_ms=_safe_latency_ms(fields.get("latency_ms")),
                 args_digest=self._field(fields.get("args_digest")),
-                sha256=None,
-                size_bytes=None,
+                sha256=self._digest(fields.get("sha256")),
+                size_bytes=_safe_size_bytes(fields.get("size_bytes")),
                 schema_version=schema_version,
             )
 
@@ -1612,6 +1631,13 @@ class _GatewayAuditSink:
         if safe is None:
             return None
         if self._redactor.text(safe, max_chars=256) != safe:
+            return None
+        return safe
+
+    def _digest(self, value: object) -> str | None:
+        """Return one lower-case 64-hex SHA-256 digest (after ``_field`` checks)."""
+        safe = self._field(value)
+        if safe is None or _SHA256_RE.fullmatch(safe) is None:
             return None
         return safe
 

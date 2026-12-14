@@ -1502,6 +1502,101 @@ async def test_gateway_audit_hook_persists_auth_call_rotation_and_revocation_row
         }
 
 
+async def test_gateway_audit_hook_persists_artifact_ids_digest_and_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``send_workspace_file`` rows carry artifact/send/notification ids, sha256, size."""
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    artifact_id = "art_" + "a" * 22
+    send_id = "snd_" + "3" * 16
+    notification_id = "ntf_" + "4" * 16
+    digest = "f" * 64
+    try:
+        hook = wiring.gateways[0].audit
+        hook(
+            "gateway.call.audited",
+            {
+                "tool": "send_workspace_file",
+                "token_id": token_id(GATEWAY_TOKEN),
+                "outcome": "ok",
+                "error_code": None,
+                "args_digest": "c" * 64,
+                "latency_ms": 7,
+                "artifact_id": artifact_id,
+                "send_id": send_id,
+                "notification_id": notification_id,
+                "sha256": digest,
+                "size_bytes": 2048,
+            },
+        )
+        hook(
+            "gateway.call.audited",
+            {
+                "tool": "send_file",
+                "token_id": token_id(GATEWAY_TOKEN),
+                "outcome": "rejected",
+                "error_code": "artifact_missing",
+                "args_digest": "d" * 64,
+                "latency_ms": 2,
+                "artifact_id": "/etc/passwd",
+                "send_id": "../secret",
+                "notification_id": GATEWAY_TOKEN,
+                "sha256": "not-a-digest",
+                "size_bytes": -1,
+            },
+        )
+        database = runtime.db
+        assert database is not None
+        rows = await wait_for_audit_rows(database, 2)
+        assert len(rows) == 2
+        valid = [row for row in rows if row.tool == "send_workspace_file"][0]
+        assert valid.artifact_id == artifact_id
+        assert valid.send_id == send_id
+        assert valid.notification_id == notification_id
+        assert valid.sha256 == digest
+        assert valid.size_bytes == 2048
+        assert valid.args_digest == "c" * 64
+        assert valid.latency_ms == 7
+        assert valid.outcome is Outcome.ok
+
+        rejected = [row for row in rows if row.tool == "send_file"][0]
+        assert rejected.outcome is Outcome.rejected
+        assert rejected.error_code == "artifact_missing"
+        assert rejected.artifact_id is None
+        assert rejected.send_id is None
+        assert rejected.notification_id is None
+        assert rejected.sha256 is None
+        assert rejected.size_bytes is None
+
+        blob = repr(rows)
+        for forbidden in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY, "/etc/passwd", "../secret"):
+            assert forbidden not in blob
+    finally:
+        await runtime.stop()
+
+    exported = tmp_path / "logs" / audit_file_name(START.date())
+    text = exported.read_text(encoding="utf-8")
+    for forbidden in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY, "/etc/passwd", "../secret"):
+        assert forbidden not in text
+    lines = [json.loads(line) for line in text.splitlines() if line]
+    valid_line = [line for line in lines if line["tool"] == "send_workspace_file"][0]
+    assert valid_line["artifact_id"] == artifact_id
+    assert valid_line["send_id"] == send_id
+    assert valid_line["notification_id"] == notification_id
+    assert valid_line["sha256"] == digest
+    assert valid_line["size_bytes"] == 2048
+    assert "filename" not in valid_line
+    assert "path" not in valid_line
+    rejected_line = [line for line in lines if line["tool"] == "send_file"][0]
+    assert rejected_line["artifact_id"] is None
+    assert rejected_line["send_id"] is None
+    assert rejected_line["notification_id"] is None
+    assert rejected_line["sha256"] is None
+    assert rejected_line["size_bytes"] is None
+
+
 async def test_gateway_audit_append_failure_never_breaks_the_hook_and_is_redacted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
