@@ -113,7 +113,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P7-4d | Update e2e MCP fakes/tests for storage-backed tools | qa-engineer | done | 106 e2e MCP tests; commit `aae09da` |
 | P7-4e | Expired approval fingerprint must not replay | architecture-engineer | done | 148 storage tests; commit `c907918` |
 | P7-4f | Durable pending/card counts + question expiry delivery | security-engineer | done | 218 security tests; commit `025991b` |
-| P7-4g | Use durable counts for gateway pending caps/card budget | unsloth-integration-engineer | in_progress | P7-4f, P7-4d; task in `docs/tasks/P7-4g-durable-caps.md` |
+| P7-4g | Use durable counts for gateway pending caps/card budget | unsloth-integration-engineer | done | 259 MCP tests; commit `dc7b64e` |
+| P7-4h | Update e2e fakery for durable count methods | qa-engineer | in_progress | P7-4g follow-up; `tests/e2e/mcp` |
 | P7-4b | Studio gateway registration helper + docs | devops-engineer | in_progress | P7-4a/c; task in `docs/tasks/P7-4b-register.md`; live chat call remains owner-run |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | blocked | split into P7-4a/P7-4b |
 | P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
