@@ -87,7 +87,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-2 | Security review and threat-model closure | security-engineer | done (PASS, 2 blockers) | 231 security tests; commit `9dae637`; B1/B2 open |
 | P8-2-B1a | Gateway audit hook lossless (auth/rotation/call) | unsloth-integration-engineer | done | 375 MCP tests; commit `f38e2b5` |
 | P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | done (wiring pending) | 265 security tests; commit `2efe8bc` |
-| P8-2-B1b/B2b | Wire AuditExporter and gateway audit into Runtime | architecture-engineer | in_progress | task in `docs/tasks/P8-2-B1b-B2b-wiring.md` |
+| P8-2-B1b/B2b | Wire AuditExporter and gateway audit into Runtime | architecture-engineer | done | 161 core tests; commit `dca2f04`; B1c producers remain |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-1/P8-2/P8-4 |
 | P8-6 | Acceptance audit against REQUIREMENTS_REVISED | orchestrator | todo | P8-1..P8-5 |
 
