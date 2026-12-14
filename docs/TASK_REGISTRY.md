@@ -92,7 +92,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P5-3 | Validators: magic bytes, sanitisation, ZIP safety, traversal | media-engineer | done | commit `411ef8c` |
 | P5-8 | ArtifactEgressPort + uploader seam + send_file | media-engineer | done | commit `411ef8c`; TelegramFileUploader + lifecycle wiring = P5-8b |
 | P5-8b | TelegramFileUploader over Bot API | telegram-engineer | done | 397 Telegram tests; commit `1654721` |
-| P5-8c | Wire MediaStore + MediaArtifactEgress into Runtime | architecture-engineer | in_progress | P5-8b, P7-4a; task in `docs/tasks/P5-8c-wiring.md` |
+| P5-8c | Wire MediaStore + MediaArtifactEgress into Runtime | architecture-engineer | done | 77 lifecycle tests; commit `5349bf9` |
 | P5-2 | Telegram downloader | media-engineer | todo | P5-1, P3-1 |
 | P5-4 | Images/vision gate | media-engineer | todo | P5-2, P5-3 |
 | P5-5 | Audio/voice/transcription | media-engineer | todo | P5-2, P5-3 |
