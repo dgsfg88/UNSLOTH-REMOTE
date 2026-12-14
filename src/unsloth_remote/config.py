@@ -428,6 +428,78 @@ def _same_path(first: Path, second: Path) -> bool:
     )
 
 
+def _is_same_or_ancestor(candidate: Path, protected: Path) -> bool:
+    """Report whether ``candidate`` equals or contains ``protected``.
+
+    Args:
+        candidate: path under test (a configured workspace root).
+        protected: path that must not be exposed (for example :meth:`Path.home`).
+
+    Returns:
+        ``True`` when ``candidate`` and ``protected`` resolve to the same location or
+        ``protected`` lies below ``candidate``. ``False`` when ``candidate`` is merely
+        *inside* ``protected`` (a descendant) or the paths are on different drives.
+
+    Failure modes: none; neither path needs to exist.
+    """
+    candidate_key = os.path.normcase(str(_resolved_path(candidate)))
+    protected_key = os.path.normcase(str(_resolved_path(protected)))
+    try:
+        common = os.path.commonpath([candidate_key, protected_key])
+    except ValueError:
+        return False
+    return common == candidate_key
+
+
+def _workspace_protected_paths() -> list[tuple[str, Path]]:
+    """Return the runtime paths a workspace root must not equal or contain (P7-7d C1).
+
+    Inputs: none. Reads :meth:`Path.home`, :func:`tempfile.gettempdir` and, on
+        Windows, ``SystemRoot``/``WINDIR``/``PUBLIC``.
+
+    Returns:
+        Ordered ``(label, path)`` pairs. Only the label is safe to show in a validation
+        error; a path value is never rendered.
+
+    Failure modes: propagates :class:`RuntimeError` from :meth:`Path.home` only when the
+        platform cannot determine a home directory; Pydantic converts that to a
+        configuration error. Reads environment variables but performs no filesystem I/O.
+    """
+    home = Path.home()
+    protected: list[tuple[str, Path]] = [
+        ("the user's home directory", home),
+        ("the Unsloth state directory", home / ".unsloth"),
+        ("the Studio state directory", home / ".unsloth" / "studio"),
+        ("the system temporary directory", Path(tempfile.gettempdir())),
+    ]
+    if os.name == "nt":
+        anchor = home.anchor or "C:\\"
+        system_root_value = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        system_root = Path(system_root_value) if system_root_value else Path(anchor) / "Windows"
+        public_value = os.environ.get("PUBLIC")
+        public = (
+            Path(public_value)
+            if public_value and Path(public_value).is_absolute()
+            else home.parent / "Public"
+        )
+        users_dir = public.parent if public.parent != public else Path(anchor) / "Users"
+        protected.extend(
+            [
+                ("the Windows directory", system_root),
+                ("the Windows temporary directory", system_root / "Temp"),
+                ("the shared Users directory", users_dir),
+                ("the shared Public directory", public),
+            ]
+        )
+        canonical_users = Path(anchor) / "Users"
+        if not _same_path(canonical_users, users_dir):
+            protected.append(("the shared Users directory", canonical_users))
+        canonical_public = canonical_users / "Public"
+        if not _same_path(canonical_public, public):
+            protected.append(("the shared Public directory", canonical_public))
+    return protected
+
+
 def _default_workspace_roots() -> list[Path]:
     """Return the generic workspace sandbox root, resolved at runtime.
 
@@ -455,8 +527,12 @@ def _validate_workspace_root(raw: Any, index: int) -> Path:
         ValueError: the entry is not a path, is empty, is ``.``, contains NUL or ``..``,
             is a UNC/device path, contains a Windows ADS/drive-relative colon, names a
             Windows device, has an unexpandable ``~``, expands to a relative path that
-            cannot be made absolute, is a filesystem/drive root, or is the user's home
-            directory itself. Messages name only the field index, never the path.
+            cannot be made absolute, is a filesystem/drive root, or equals/contains a
+            protected runtime path (home, ``~/.unsloth``, ``~/.unsloth/studio``, the
+            system temporary directory, and on Windows the Windows, Users and Public
+            directories). A root inside the Studio sandbox is allowed because only
+            equality or ancestorhood is rejected. Messages name only the field index
+            and a fixed label, never a path value.
     """
     field = f"media.workspace_roots[{index}]"
     if isinstance(raw, Path):
@@ -500,8 +576,9 @@ def _validate_workspace_root(raw: Any, index: int) -> Path:
     candidate = Path(os.path.abspath(str(expanded)))
     if candidate.parent == candidate:
         raise ValueError(f"{field} must not be a filesystem root or drive root")
-    if _same_path(candidate, Path.home()):
-        raise ValueError(f"{field} must not be the user's home directory itself")
+    for label, protected in _workspace_protected_paths():
+        if _is_same_or_ancestor(candidate, protected):
+            raise ValueError(f"{field} must not be {label} or an ancestor of it")
     return candidate
 
 
@@ -749,7 +826,10 @@ class MediaSettings(BaseModel):
     ``send_workspace_file`` may read from (ADR-004, task P7-7). Roots may live outside
     ``app.data_dir`` by design, are expanded/absolutised at load time, may be missing on
     disk (checked at tool time), and are never logged or echoed in validation errors.
-    An empty list disables workspace file ingress.
+    A root must not equal or contain the user's home directory, ``~/.unsloth``,
+    ``~/.unsloth/studio``, the system temporary directory or, on Windows, the Windows,
+    Users or Public directories; roots inside the Studio sandbox remain allowed. An
+    empty list disables workspace file ingress.
     """
 
     model_config = _FROZEN
@@ -1519,7 +1599,9 @@ def _check_workspace_roots(
             not known (protected even when the file does not exist yet).
 
     Returns:
-        ``None`` when every root is disjoint from every protected path.
+        ``None`` when every root is disjoint from every protected path. Emits one
+        non-fatal warning (no path values) when the roots differ from the default
+        sandbox, reminding the owner to use dedicated narrow directories.
 
     Raises:
         ConfigError: ``config_invalid`` naming ``media.workspace_roots`` when a root
@@ -1546,6 +1628,15 @@ def _check_workspace_roots(
                     "media.workspace_roots",
                     f"entry {index} must not overlap {label}",
                 )
+    default_roots = _default_workspace_roots()
+    if len(media.workspace_roots) != 1 or not _same_path(
+        media.workspace_roots[0], default_roots[0]
+    ):
+        _LOG.warning(
+            "config: media.workspace_roots uses owner-configured directories; "
+            "use dedicated narrow roots and never a project root with .env/.git "
+            "or an OS/system directory"
+        )
 
 
 def _check_media(

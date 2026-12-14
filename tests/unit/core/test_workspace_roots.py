@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -383,3 +384,144 @@ def test_root_containing_missing_config_file_is_rejected(tmp_path: Path) -> None
     assert excinfo.value.field == "media.workspace_roots"
     assert "config file" in str(excinfo.value)
     assert str(tmp_path) not in str(excinfo.value)
+
+
+# --------------------------------------------------------------------------- #
+# Broad-root guardrails (P7-7d C1)
+# --------------------------------------------------------------------------- #
+
+
+def _set_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
+    """Point ``Path.home()`` at ``home`` for a hermetic test."""
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+
+
+def test_default_sandbox_and_nested_descendants_are_allowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "profiles" / "owner"
+    _set_home(monkeypatch, home)
+    sandbox = home / ".unsloth" / "studio" / "sandbox"
+    nested = sandbox / "project" / "out"
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(sandbox), str(nested)])})
+
+    settings = load_settings(env=env)
+
+    assert settings.media.workspace_roots == [sandbox, nested]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "home",
+        "home_parent",
+        "unsloth_state",
+        "studio_state",
+        "system_temp",
+        "system_temp_parent",
+        "shared_ancestor",
+    ],
+)
+def test_home_studio_and_temp_roots_or_ancestors_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    home = tmp_path / "profiles" / "owner"
+    _set_home(monkeypatch, home)
+    fake_temp = tmp_path / "faketemp" / "system"
+    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(fake_temp))
+    candidates = {
+        "home": home,
+        "home_parent": home.parent,
+        "unsloth_state": home / ".unsloth",
+        "studio_state": home / ".unsloth" / "studio",
+        "system_temp": fake_temp,
+        "system_temp_parent": fake_temp.parent,
+        "shared_ancestor": tmp_path,
+    }
+    root = candidates[target]
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(root)])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert "workspace_roots" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows shared-directory guardrails")
+@pytest.mark.parametrize("target", ["windows_dir", "windows_temp", "users_dir", "public_dir"])
+def test_windows_system_roots_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    home = tmp_path / "profiles" / "owner"
+    _set_home(monkeypatch, home)
+    system_root = tmp_path / "win"
+    public = tmp_path / "profiles" / "Public"
+    monkeypatch.setenv("SystemRoot", str(system_root))
+    monkeypatch.setenv("WINDIR", str(system_root))
+    monkeypatch.setenv("PUBLIC", str(public))
+    candidates = {
+        "windows_dir": system_root,
+        "windows_temp": system_root / "Temp",
+        "users_dir": public.parent,
+        "public_dir": public,
+    }
+    root = candidates[target]
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(root)])})
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_settings(env=env)
+
+    assert excinfo.value.code == CONFIG_INVALID
+    assert "workspace_roots" in str(excinfo.value)
+    assert str(tmp_path) not in str(excinfo.value)
+
+
+def test_probe_paths_on_this_host_are_rejected(tmp_path: Path) -> None:
+    home = Path.home()
+    probes: list[Path] = [
+        home.parent,
+        home / ".unsloth",
+        home / ".unsloth" / "studio",
+        Path(tempfile.gettempdir()),
+    ]
+    if os.name == "nt":
+        system_root_value = (
+            os.environ.get("SystemRoot") or os.environ.get("WINDIR") or "C:\\Windows"
+        )
+        system_root = Path(system_root_value)
+        public_value = os.environ.get("PUBLIC")
+        public = Path(public_value) if public_value else home.parent / "Public"
+        probes.extend([system_root, system_root / "Temp", home.parent / "Public", public])
+    for root in probes:
+        env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(root)])})
+        with pytest.raises(ConfigError) as excinfo:
+            load_settings(env=env)
+        assert excinfo.value.code == CONFIG_INVALID
+        assert "workspace_roots" in str(excinfo.value)
+        assert str(root) not in str(excinfo.value)
+
+
+def test_custom_roots_emit_warning_without_path_values(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("DEBUG")
+    root = tmp_path / "custom-workspace"
+    env = base_env(tmp_path, **{WORKSPACE_ENV: json.dumps([str(root)])})
+
+    load_settings(env=env)
+
+    assert "media.workspace_roots uses owner-configured directories" in caplog.text
+    assert "custom-workspace" not in caplog.text
+
+
+def test_default_sandbox_emits_no_custom_root_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("WARNING")
+
+    load_settings(env=base_env(tmp_path))
+
+    assert "owner-configured directories" not in caplog.text
