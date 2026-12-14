@@ -36,6 +36,7 @@ from unsloth_remote.config import (
     DatabaseSettings,
     GatewaySettings,
     LoggingSettings,
+    SecuritySettings,
     Settings,
     TelegramSettings,
 )
@@ -330,6 +331,7 @@ async def test_startup_prunes_journal_rows_past_their_ttl(tmp_path: Path) -> Non
 async def test_main_entry_point_runs_the_real_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.chdir(tmp_path)
     settings = build_settings(tmp_path)
 
     async def _no_wait() -> None:
@@ -371,6 +373,10 @@ async def test_main_maps_a_failing_configuration_loader_to_exit_two(
 async def test_main_maps_a_real_startup_failure_to_exit_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # E-1: never let the default relative `secrets/secrets.env` resolve against the
+    # repository root (a developer's local file must not change the outcome). An
+    # isolated cwd and an absolute, absent secret file keep the test portable.
+    monkeypatch.chdir(tmp_path)
     blocked = tmp_path / "blocked"
     blocked.write_text("not a directory", encoding="utf-8")
     settings = Settings(
@@ -382,6 +388,7 @@ async def test_main_maps_a_real_startup_failure_to_exit_one(
         database=DatabaseSettings(path=blocked / "unsloth_remote.db", backup_on_start=False),
         gateway=GatewaySettings(enabled=False),
         logging=LoggingSettings(console=False, file=tmp_path / "logs" / "app.jsonl"),
+        security=SecuritySettings(secret_file=tmp_path / "secrets" / "secrets.env"),
         telegram=TelegramSettings(enabled=False),
     )
 
@@ -394,6 +401,11 @@ async def test_main_maps_a_real_startup_failure_to_exit_one(
     assert code == main_module.EXIT_STARTUP_FAILED == 1
     captured = capsys.readouterr()
     assert "startup failed (storage_unavailable)" in captured.err
+    # Only the fixed §4.4.2 sentence reaches stderr; stdout stays empty and no path or
+    # secret value is printed.
+    assert captured.out == ""
+    assert captured.err == "unsloth-remote: startup failed (storage_unavailable).\n"
+    assert str(tmp_path) not in captured.err
     records = read_jsonl(settings.logging.file)
     failures = [record for record in records if record.get("event") == "app.startup_failed"]
     assert failures

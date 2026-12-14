@@ -724,13 +724,6 @@ async def test_revoke_pending_expires_a_pending_question_and_a_stale_answer_chan
         assert len(h.cards.presented) == 1
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "P7-6 D-2: QuestionService.revoke does not resolve the latch, so a blocked "
-        "ask_user is not woken with 'expired' (owner: security-engineer)"
-    ),
-)
 async def test_revoke_pending_wakes_a_blocked_question_with_expired(tmp_path: Path) -> None:
     async with open_journey(tmp_path) as h:
         async with journey_session(h) as session:
