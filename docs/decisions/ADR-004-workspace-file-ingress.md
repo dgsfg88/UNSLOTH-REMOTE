@@ -1,9 +1,11 @@
 # ADR-004 — Workspace file ingress: a seventh gateway tool inside owner-configured roots
 
-- Status: **Proposed** (2026-12-14) — pending security review and `project-orchestrator`
-  acceptance.
+- Status: **Accepted** (2026-12-14) — accepted by `project-orchestrator` after the P7-7C
+  security review; conditions **C1, C2 and C5 are closed** (commit pointers below).
+  **C3, C4, C6 and C7 remain binding** before enabling `send_workspace_file` (P7-8/P7-9) or
+  release.
 - Deciders: `architecture-engineer` (proposal) → `security-engineer` (review) →
-  `project-orchestrator` (acceptance)
+  `project-orchestrator` (acceptance 2026-12-14)
 - Related: `docs/tasks/P7-7-workspace-contract.md`, `docs/tasks/P5-10-workspace-resolver.md`,
   `docs/INTERFACES.md` §1.1, §3.2.3, §3.2.4, §3.3.3, §3.4.3, §3.5, §3.7.7, §3.14.2,
   §3.16, §3.17, §4.4.2, §4.5.3, §4.5.5; ADR-002; `docs/REQUIREMENTS_REVISED.md`;
@@ -209,8 +211,9 @@ without touching the workspace again.
 
 ### 6. Tool set impact: six → seven
 
-This is a contract change recorded in `INTERFACES.md` §6 under **v1.1-proposed** (effective
-only after orchestrator acceptance). It touches:
+This is a contract change recorded in `INTERFACES.md` §6 under **v1.1** (accepted
+2026-12-14; `send_workspace_file` implemented by P7-8/P7-9, not available until P7-9). It
+touches:
 
 - §3.5 tool catalogue: row 7 added; tool allowlist becomes exactly seven names.
 - §3.7.7: new schema, description, result and error table.
@@ -258,8 +261,9 @@ only after orchestrator acceptance). It touches:
 
 - A token holder can now read files the owner placed under a configured root. Mitigation:
   narrow roots, default sandbox, read-only, regular files only, no traversal/links, rate limit
-  shared with `send_file`, audit without path. Security review must accept or tighten this
-  before the ADR moves from Proposed to Accepted.
+  shared with `send_file`, audit without path. The residual was accepted on 2026-12-14 with
+  conditions C1/C2/C5 (closed; see Review conditions) and remains bounded by C3/C4/C6/C7
+  before the tool is enabled or released.
 - One more tool competes for Studio's discovery/tool list and the global 120/min limit.
 - Hardlink and Windows short-name/network-filesystem edge cases remain documented residuals.
 
@@ -280,9 +284,10 @@ only after orchestrator acceptance). It touches:
 - `security-engineer`: cross-review the containment model and residual risks; update
   `docs/THREAT_MODEL.md`/`docs/SECURITY.md` if conditions are added.
 - `devops-engineer`: add `media.workspace_roots` to `config.example.yaml` and
-  `docs/CONFIGURATION.md` (owned paths outside P7-7).
-- `project-orchestrator`: accept or return conditions; only then flip status to Accepted and
-  freeze `INTERFACES.md` v1.1.
+  `docs/CONFIGURATION.md` (owned paths outside P7-7; C7).
+- `project-orchestrator`: accepted 2026-12-14; status is **Accepted** and
+  `INTERFACES.md` v1.1 is frozen as Accepted. C3/C4/C6/C7 remain binding before enabling
+  `send_workspace_file`/release.
 
 ## Compliance checks
 
@@ -292,23 +297,43 @@ only after orchestrator acceptance). It touches:
   `artifact_id`/`sha256`/`size_bytes` and `args_digest`.
 - Every error row in §3.7.7 must be present in `docs/INTERFACES.md` and covered by tests.
 - `errors.py`/`GATEWAY_CODES` includes the new codes as of P7-7b; config guardrails (max 16
-  roots, no filesystem/drive root, no home itself, no protected-path overlap) are enforced as
-  of P7-7b.
+  roots, no filesystem/drive root, protected runtime ancestors of home/Studio/temp/Windows
+  directories, no protected-path overlap) are enforced as of P7-7b and P7-7d (C1).
 
 ## Review conditions (P7-7C)
 
-ADR status remains **Proposed**. The security review returned CONDITIONS; tracking lives in
-`docs/tasks/P7-7d-workspace-conditions.md` and `docs/progress/P7-7C_ADR_REVIEW.md`.
+ADR status is **Accepted** (2026-12-14). The security review returned CONDITIONS; tracking
+lives in `docs/tasks/P7-7d-workspace-conditions.md` and `docs/progress/P7-7C_ADR_REVIEW.md`.
+C1, C2 and C5 are closed; C3, C4, C6 and C7 remain binding before enabling
+`send_workspace_file`/release.
 
-- **C1 (High) — applied in P7-7d** (`config.py`, `tests/unit/core/test_workspace_roots.py`):
-  roots equal to or ancestors of home, `~/.unsloth`, `~/.unsloth/studio`, the system
-  temporary directory and the Windows system/Users/Public directories are rejected; the
-  default sandbox and its descendants remain allowed; protected-path overlap is unchanged;
-  custom roots emit a path-free config warning.
-- **C2 (High) — open** (`media-engineer`): root existence/type/link checks in the resolver.
-- **C5 (Medium) — open** (`security-engineer`): accepted-residual documentation.
-- **C3/C4/C6 — open before `send_workspace_file` activation**; **C7 — wording/docs
-  follow-up.** C1/C2/C5 block acceptance, so the status stays **Proposed**.
+- **C1 (High) — CLOSED** (`config.py`, `tests/unit/core/test_workspace_roots.py`; commit
+  `68a4bc9` "fix(config): reject dangerous workspace root ancestors"): roots equal to or
+  ancestors of home, `~/.unsloth`, `~/.unsloth/studio`, the system temporary directory and
+  the Windows system/Users/Public directories are rejected; the default sandbox and its
+  descendants remain allowed; protected-path overlap is unchanged; custom roots emit a
+  path-free config warning.
+- **C2 (High) — CLOSED** (`media/workspace.py`, resolver tests; commit `2fad6fb`
+  "fix(media): reject unusable workspace roots before access"): a configured root is usable
+  only if it exists, is a directory and is not a symlink/junction/reparse point; no usable
+  root returns `workspace_root_not_configured` before touching the requested path; the root
+  is re-verified before open; components whose `.`/space-stripped form equals `..` (for
+  example `.. `) are rejected lexically.
+- **C5 (Medium) — CLOSED** (`docs/SECURITY.md`, `docs/THREAT_MODEL.md`; commit `76ff8fb`
+  "docs(security): accept workspace ingress residual and narrow-root policy"): accepted
+  residual (any file under a configured root can be sent to the owner's Telegram without
+  per-file approval), narrow-root policy, broad-root misconfiguration risk and hardlink
+  wording recorded.
+- **C3 (High) — OPEN, binding before enabling `send_workspace_file`** (integration + QA):
+  §3.7.7 error envelope/messages, caption scan before ingest, shared 10/min bucket, zero FS
+  on schema failure, tests.
+- **C4 (High) — OPEN, binding before enabling `send_workspace_file`** (architecture +
+  integration): audit rows for workspace ingest/send (`args_digest`, `artifact_id`,
+  `sha256`, `size_bytes`; never path/filename/bytes), under P8-2-B1.
+- **C6 (Medium) — OPEN, binding before release** (media + integration): memory bound ≤ 50
+  MiB/call with concurrency handling/test and documented whole-file read residual.
+- **C7 (Low) — OPEN, release hygiene** (architecture/devops): hardlink wording alignment and
+  `media.workspace_roots` entries in `config.example.yaml`/`docs/CONFIGURATION.md`.
 
 ## Change record
 
@@ -317,3 +342,4 @@ ADR status remains **Proposed**. The security review returned CONDITIONS; tracki
 | 2026-12-14 | Proposed under P7-7 (ADR-004). Adds the seventh gateway tool `send_workspace_file`, `media.workspace_roots`, server-side containment and the 14-code error contract; records the six → seven tool impact and rejects base64 ingress. Status **Proposed** pending security review and orchestrator acceptance. | `architecture-engineer` |
 | 2026-12-14 | **P7-7b implementation of shared pieces (still Proposed).** Added the 14 workspace/send codes to `errors.py` `ERROR_SPECS`/`GATEWAY_CODES` with ≤300-char messages and retryable flags, and added config guardrails to `media.workspace_roots` (max 16 roots; reject filesystem/drive root and the home directory itself; reject overlap with `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the config file after resolve without requiring existence). Missing non-overlapping directories remain allowed. | `architecture-engineer` |
 | 2026-12-14 | **P7-7d C1 applied (status remains Proposed).** `media.workspace_roots` rejects any root equal to or an ancestor of home, `~/.unsloth`, `~/.unsloth/studio`, the system temporary directory and the Windows system/Users/Public directories; default sandbox and nested sandbox roots remain allowed; symmetric protected-path overlap is unchanged; custom roots log a path-free warning. C2/C5 remain open. | `architecture-engineer` |
+| 2026-12-14 | **Accepted by `project-orchestrator` (status Proposed → Accepted).** P7-7C conditions C1 (commit `68a4bc9`), C2 (commit `2fad6fb`) and C5 (commit `76ff8fb`) are closed; `docs/INTERFACES.md` v1.1 is frozen as Accepted. C3/C4/C6/C7 remain binding before enabling `send_workspace_file` (P7-8/P7-9) or release; the tool is not available until P7-9. | `architecture-engineer` |

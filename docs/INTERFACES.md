@@ -1,11 +1,13 @@
 # Interfaces — Unsloth Remote
 
-Version: **v1.1-proposed** · Date: **2026-12-14** · Owner: `architecture-engineer`
-Task: **P7-7** (§3.5/§3.7.7/§3.14.2/§4.4.2/§4.5.3 change note **PROPOSED**) · Phase: 7
+Version: **v1.1 — ACCEPTED** · Date: **2026-12-14** · Owner: `architecture-engineer`
+Task: **P7-7** (§3.5/§3.7.7/§3.14.2/§4.4.2/§4.5.3 change note **ACCEPTED 2026-12-14**) · Phase: 7
 
 **Status: §3 FROZEN-1.2a — ACCEPTED (v1.0a = documentation-only escape fix in §3.10, no semantic
-change) · §4 FROZEN-2.0 — ACCEPTED by project-orchestrator 2026-12-12 · §5 OPEN · v1.1-proposed
-(P7-7) pending orchestrator approval.** §4 is no longer DRAFT: code
+change) · §4 FROZEN-2.0 — ACCEPTED by project-orchestrator 2026-12-12 · §5 OPEN · v1.1
+(P7-7, ADR-004) ACCEPTED by project-orchestrator 2026-12-14 (C1/C2/C5 closed; C3/C4/C6/C7
+remain binding before enabling `send_workspace_file`/release; tool implemented by P7-8/P7-9,
+not available until P7-9).** §4 is no longer DRAFT: code
 may be written against it, and a change now requires a change note in §6 plus orchestrator approval
 (AGENTS.md rule 9, TEAM.md "cross-area changes go through the orchestrator"). The freeze record, the
 diagram validation and the open items that remain for P1-6/Phase 2 are §4.9–§4.12.
@@ -32,11 +34,14 @@ changes (AGENTS.md rule 9, TEAM.md "cross-area changes go through the orchestrat
 > and the remaining cross-document defects are escalated, not silently changed (§4.12).
 > **§3 is byte-for-byte unchanged by this version.**
 >
-> **v1.1-proposed — P7-7 workspace file ingress (ADR-004, status Proposed).** Adds the seventh
-> gateway tool `send_workspace_file` (§3.5, §3.7.7), its error rows (§3.14.2, §4.4.2) and
-> `media.workspace_roots` (§4.5.3), and updates the six → seven tool references (§3.2.3,
-> §3.2.4, §3.3.3, §3.4.3, §3.16, §3.17). **Effective only after orchestrator acceptance**;
-> the frozen text is unchanged until then.
+> **v1.1 — P7-7 workspace file ingress (ADR-004, status Accepted 2026-12-14).** Adds the
+> seventh gateway tool `send_workspace_file` (§3.5, §3.7.7), its error rows (§3.14.2, §4.4.2)
+> and `media.workspace_roots` (§4.5.3), and updates the six → seven tool references (§3.2.3,
+> §3.2.4, §3.3.3, §3.4.3, §3.16, §3.17). **ACCEPTED 2026-12-14** after the P7-7C conditions
+> C1 (config broad-root guardrails), C2 (resolver root/link checks) and C5 (residual docs)
+> were closed; C3/C4/C6/C7 remain binding before enabling the tool/release. The
+> `send_workspace_file` contract is frozen; implementation is by P7-8/P7-9 and the tool is
+> **not available until P7-9** completes.
 
 ## 0. Document status and labels
 
@@ -53,8 +58,8 @@ Current section status:
 
 | Section | Status | Owner of freeze |
 | --- | --- | --- |
-| §3 Upstream MCP gateway (Studio → us) | **FROZEN-1.2a — ACCEPTED** by `project-orchestrator` 2026-12-12 (P1-7 conditions + L-6 applied; **1.2a = v1.0a documentation-only escape fix in §3.10, no semantic change**); **v1.1-proposed (P7-7, ADR-004) pending** | P1-8 |
-| §4 Shared core contracts (modules, ports, events, errors, config keys, schema) | **FROZEN-2.0 — ACCEPTED by project-orchestrator 2026-12-12** (all `Q-4.x` resolved; checklist §4.0; traceability §4.11; diagrams §4.10); **v1.1-proposed (P7-7) pending** | P1-5 |
+| §3 Upstream MCP gateway (Studio → us) | **FROZEN-1.2a — ACCEPTED** by `project-orchestrator` 2026-12-12 (P1-7 conditions + L-6 applied; **1.2a = v1.0a documentation-only escape fix in §3.10, no semantic change**); **v1.1 (P7-7, ADR-004) ACCEPTED 2026-12-14** (C1/C2/C5 closed; tool implemented by P7-8/P7-9, not available until P7-9) | P1-8 |
+| §4 Shared core contracts (modules, ports, events, errors, config keys, schema) | **FROZEN-2.0 — ACCEPTED by project-orchestrator 2026-12-12** (all `Q-4.x` resolved; checklist §4.0; traceability §4.11; diagrams §4.10); **v1.1 (P7-7, ADR-004) ACCEPTED 2026-12-14** | P1-5 |
 | §5 Open questions | **OPEN** — `O-1…O-11` open (named tests), `O-12`…`O-14` **closed** by their owners | named tests / `security-engineer` |
 
 Evidence base for everything below: `docs/MCP_TOOLS.md` (P1-3, referenced as **P1-3 §x**),
@@ -88,7 +93,7 @@ Explicitly refused, each for a reason that is recorded:
 | Refused capability | Reason |
 | --- | --- |
 | Shell / exec / "run command" | AGENTS.md rule 3; ADR-002 §8. |
-| Read/write arbitrary file or path | A model-supplied path is untrusted text. `send_file` takes an opaque artifact id resolved by the media layer; `send_workspace_file` (ADR-004, **proposed**) is read-only and accepts a path only after server-side containment inside the owner-configured `media.workspace_roots`. No write, delete, glob, directory listing or URL fetch (ADR-002 §3, REQUIREMENTS "no arbitrary paths"). |
+| Read/write arbitrary file or path | A model-supplied path is untrusted text. `send_file` takes an opaque artifact id resolved by the media layer; `send_workspace_file` (ADR-004, **accepted** 2026-12-14; implemented by P7-8/P7-9, available after P7-9) is read-only and accepts a path only after server-side containment inside the owner-configured `media.workspace_roots`. No write, delete, glob, directory listing or URL fetch (ADR-002 §3, REQUIREMENTS "no arbitrary paths"). |
 | Model load/unload/chat via MCP | Chat is the REST path; MCP is not a chat transport (ADR-002 §6, AGENTS.md "architecture constraints"). |
 | Training/job control | Studio owns its job runtime; we only read status over REST (P4-4). |
 | Scheduler / autonomous task creation | Removed from the product (REQUIREMENTS_REVISED "explicitly reduced"). |
@@ -372,9 +377,9 @@ same blast radius, and `docs/SECURITY.md` must document that rotating the Studio
 ### 3.5 Tool catalogue
 
 Exactly seven tools. The set is closed: adding one requires a new ADR (ADR-002 §3 lists the
-minimum; §1.1 lists what stays refused). **v1.1-proposed (P7-7, ADR-004, Proposed):** the
+minimum; §1.1 lists what stays refused). **v1.1 (P7-7, ADR-004, accepted 2026-12-14):** the
 seventh tool is `send_workspace_file`, a read-only ingress bounded to `media.workspace_roots`;
-effective only after orchestrator acceptance.
+the contract is frozen, implementation is by P7-8/P7-9 and the tool is not available until P7-9.
 
 Names are chosen from Studio's *known verb* vocabulary so that `permission_mode: "auto"`
 produces **no** Studio approval card for them (P1-3 §6.3): `notify`, `request`, `wait`,
@@ -390,7 +395,7 @@ that adds a second approval card and defeats the flow.
 | 4 | `ask_user` | free-text or multi-choice question | **medium** | yes | 60 s / 240 s | `question_id` | 10/min | `answered`, `pending`, `expired` |
 | 5 | `send_file` | deliver a stored artifact | **medium** | short (upload budget 60 s, else `queued`) | — / 60 s | `(artifact_id, chat_id)`, 600 s | 10/min | `delivered`, `queued` |
 | 6 | `get_status` | read-only gateway/Telegram/Studio snapshot | **low** | no (< 1 s) | — | pure read | 60/min | (always returns a snapshot) |
-| 7 | `send_workspace_file` | read a regular file inside a configured workspace root, ingest and send it (**v1.1-proposed**, ADR-004) | **medium** | short (upload budget 60 s, else `queued`) | — / 60 s | same as `send_file` after ingest: `(artifact_id, chat_id)`, 600 s | 10/min (shares `gateway.rate_limits.send_file`) | `delivered`, `queued` |
+| 7 | `send_workspace_file` | read a regular file inside a configured workspace root, ingest and send it (**v1.1**, ADR-004; implemented by P7-8/P7-9, available after P7-9) | **medium** | short (upload budget 60 s, else `queued`) | — / 60 s | same as `send_file` after ingest: `(artifact_id, chat_id)`, 600 s | 10/min (shares `gateway.rate_limits.send_file`) | `delivered`, `queued` |
 
 Global rate limit: **120 req/min** across all tools; **≤ 30 interactive cards per rolling hour**
 (M-2 — approvals **and** questions share the budget, the fatigue guard: `rate_limited` +
@@ -856,7 +861,7 @@ No secrets, no token ids, no chat ids, no counts that identify another user (sin
 product). It reports **pending counts only** — never a decision, never a decided record, so it
 cannot become the side channel that defeats the one-window rule (H-1).
 
-#### 3.7.7 `send_workspace_file` — medium risk, short block (**v1.1-proposed**, ADR-004)
+#### 3.7.7 `send_workspace_file` — medium risk, short block (**v1.1**, ADR-004; implemented by P7-8/P7-9, available after P7-9)
 
 > Description (frozen): "Send a local regular file that resides inside an owner-configured
 > workspace root to the owner's Telegram. Pass an absolute path, or a relative path only when
@@ -928,7 +933,7 @@ original filename are never returned, stored, logged or audited.
    outbound secret-shape scan, plain text, previews off. A secret-shaped caption refuses the
    whole call before ingestion.
 
-**Error object extension (v1.1-proposed).** For this tool `structuredContent.error` carries
+**Error object extension (v1.1).** For this tool `structuredContent.error` carries
 `code`, `message` (≤ 300 chars), `retryable`, `retry_after_s` (integer or `null`), optional
 `artifact_id` and `next_action` (a constant sentence, ≤ 300 chars, no path/token/body). No
 error message contains a path, token, chat id, body, stack trace or exception class.
@@ -1203,18 +1208,18 @@ Stable vocabulary; the model keys off `code`, humans read `message`:
 | `artifact_not_ready` | yes | still being written/validated | `Error: artifact is not ready; retry after <n>s.` |
 | `artifact_too_large` | no | over the egress cap | `Error: artifact is <n> bytes; the limit is <m>. Do not retry.` |
 | `artifact_checksum_mismatch` | no | digest mismatch on disk | `Error: artifact failed integrity check and was not sent. Report this to the owner.` |
-| `workspace_root_not_configured` | no | **v1.1-proposed**: `send_workspace_file` with no configured/usable root | `Error: no workspace root is configured or usable. Ask the owner to set media.workspace_roots; do not retry.` |
-| `workspace_path_not_found` | no | **v1.1-proposed**: candidate missing inside a root | `Error: the workspace file was not found. Check the path inside the configured root; do not retry.` |
-| `workspace_path_outside_root` | no | **v1.1-proposed**: lexical/containment violation (includes `..`, UNC/device, ADS, drive-relative) | `Error: the path is outside the configured workspace roots. Use only files inside them; do not retry.` |
-| `workspace_path_ambiguous` | no | **v1.1-proposed**: relative path with more than one root | `Error: a relative path is ambiguous with multiple workspace roots. Pass an absolute path; do not retry.` |
-| `workspace_path_not_regular` | no | **v1.1-proposed**: directory/device/special file | `Error: the workspace path is not a regular file. Pass a file, not a directory or device.` |
-| `workspace_path_symlink` | no | **v1.1-proposed**: symlink/junction/reparse point | `Error: the workspace path is a link or reparse point. Pass the real file path; do not retry.` |
-| `media_too_large` | no | **v1.1-proposed**: `send_workspace_file` file over `media.max_upload_bytes` (returned directly, not `artifact_too_large`) | `Error: the file is too large for media ingress. Use a smaller file; do not retry.` |
-| `media_type_rejected` | no | **v1.1-proposed**: magic-byte type not accepted | `Error: that file type is not accepted. Use a supported media type.` |
-| `media_quota_exceeded` | yes | **v1.1-proposed**: media quota full; `retry_after_s=60` | `Error: the media store quota is full. Retry after 60s or free space.` |
-| `media_disk_full` | yes | **v1.1-proposed**: staging write failed; `retry_after_s=60` | `Error: not enough disk space; nothing was stored. Retry after 60s.` |
-| `storage_busy` | yes | **v1.1-proposed**: media metadata write busy; `retry_after_s=5` | `Error: storage is busy. Retry after 5s.` |
-| `telegram_too_large` | no | **v1.1-proposed**: Telegram refused the upload size, artifact already ingested | `Error: the file exceeds Telegram's upload limit. Do not retry; tell the owner.` |
+| `workspace_root_not_configured` | no | **v1.1**: `send_workspace_file` with no configured/usable root | `Error: no workspace root is configured or usable. Ask the owner to set media.workspace_roots; do not retry.` |
+| `workspace_path_not_found` | no | **v1.1**: candidate missing inside a root | `Error: the workspace file was not found. Check the path inside the configured root; do not retry.` |
+| `workspace_path_outside_root` | no | **v1.1**: lexical/containment violation (includes `..`, UNC/device, ADS, drive-relative) | `Error: the path is outside the configured workspace roots. Use only files inside them; do not retry.` |
+| `workspace_path_ambiguous` | no | **v1.1**: relative path with more than one root | `Error: a relative path is ambiguous with multiple workspace roots. Pass an absolute path; do not retry.` |
+| `workspace_path_not_regular` | no | **v1.1**: directory/device/special file | `Error: the workspace path is not a regular file. Pass a file, not a directory or device.` |
+| `workspace_path_symlink` | no | **v1.1**: symlink/junction/reparse point | `Error: the workspace path is a link or reparse point. Pass the real file path; do not retry.` |
+| `media_too_large` | no | **v1.1**: `send_workspace_file` file over `media.max_upload_bytes` (returned directly, not `artifact_too_large`) | `Error: the file is too large for media ingress. Use a smaller file; do not retry.` |
+| `media_type_rejected` | no | **v1.1**: magic-byte type not accepted | `Error: that file type is not accepted. Use a supported media type.` |
+| `media_quota_exceeded` | yes | **v1.1**: media quota full; `retry_after_s=60` | `Error: the media store quota is full. Retry after 60s or free space.` |
+| `media_disk_full` | yes | **v1.1**: staging write failed; `retry_after_s=60` | `Error: not enough disk space; nothing was stored. Retry after 60s.` |
+| `storage_busy` | yes | **v1.1**: media metadata write busy; `retry_after_s=5` | `Error: storage is busy. Retry after 5s.` |
+| `telegram_too_large` | no | **v1.1**: Telegram refused the upload size, artifact already ingested | `Error: the file exceeds Telegram's upload limit. Do not retry; tell the owner.` |
 | `studio_unavailable` | yes | reserved: only if a future tool needs Studio. **No frozen tool requires Studio**, and `get_status` never errors | `Error: Studio is not reachable; this tool does not need Studio — check get_status.` |
 | `gateway_shutting_down` | yes | drain window | `Error: the gateway is restarting; retry in <n>s.` |
 | `internal` | yes (once) | unexpected failure | `Error: internal gateway error. Retry once; if it repeats, tell the owner.` |
@@ -1224,9 +1229,9 @@ upstream body in any message. The full error is in the audit log, the sentence i
 result. Studio surfaces whatever we return as the tool result text (P1-3 §5.3), so the sentence
 **is** the model's whole world.
 
-**v1.1-proposed (P7-7/P7-7b, ADR-004):** the codes marked `v1.1-proposed` above are added for
-`send_workspace_file` (§3.7.7); existing tools are unchanged. For that tool the error object
-additionally carries optional `artifact_id` and `next_action`, and `media_too_large` /
+**v1.1 (P7-7/P7-7b/P7-7d, ADR-004, accepted 2026-12-14):** the codes marked `v1.1` above are
+added for `send_workspace_file` (§3.7.7); existing tools are unchanged. For that tool the error
+object additionally carries optional `artifact_id` and `next_action`, and `media_too_large` /
 `media_type_rejected` / `media_quota_exceeded` / `media_disk_full` / `storage_busy` are returned
 directly rather than aliased through `artifact_*` / `internal`. The `errors.py` registry
 (`ERROR_SPECS`, `GATEWAY_CODES`) was updated with these codes in P7-7b.
@@ -1283,13 +1288,13 @@ a `MUST`.
 
 | Control | Requirement |
 | --- | --- |
-| Tool allowlist | exactly the seven names in §3.5 (`send_workspace_file` added by **v1.1-proposed**, ADR-004). Any other `tools/call name` → JSON-RPC `-32602` and an audit row with `outcome=rejected`. Adding a tool requires a new ADR. |
+| Tool allowlist | exactly the seven names in §3.5 (`send_workspace_file` added by **v1.1**, ADR-004). Any other `tools/call name` → JSON-RPC `-32602` and an audit row with `outcome=rejected`. Adding a tool requires a new ADR. |
 | Token | §3.4. Never logged, never in a tool result, never in `/healthz`. `token_id` (12 hex) only. |
 | Loopback | §3.4.2, including the IPv4-mapped IPv6 normalisation (M-4). Startup fails on a non-loopback host; no override flag exists. |
 | Body/size caps | §3.3.2, §3.7, §3.6.3 (per-field maxima **and** the 3500-char card budget). |
 | Rate limits | §3.5, §3.13: per tool + global **+ 30 approval cards/hour**. Discovery is exempt (H-4). |
 | Artifact ownership | resolved through the media store's owner-scoped lookup; the port takes `(artifact_id, owner_chat_id)` and returns a validated record or `None` — **no path in the signature**. |
-| Path safety | no tool accepts a path, filename, glob, URL or directory **except** `send_workspace_file` (v1.1-proposed, ADR-004), which is read-only and server-contained to `media.workspace_roots` (§3.7.7). A path-shaped string in `action`/`details` is data the **owner** reads, never something this process opens. A schema failure on `artifact_id` or `path` triggers **zero** filesystem access. The raw workspace path is never logged, audited, echoed in a result/error, or stored. |
+| Path safety | no tool accepts a path, filename, glob, URL or directory **except** `send_workspace_file` (v1.1, ADR-004; implemented by P7-8/P7-9, available after P7-9), which is read-only and server-contained to `media.workspace_roots` (§3.7.7). A path-shaped string in `action`/`details` is data the **owner** reads, never something this process opens. A schema failure on `artifact_id` or `path` triggers **zero** filesystem access. The raw workspace path is never logged, audited, echoed in a result/error, or stored. |
 | No shell / no model control | §1.1. Release check: `grep` finds exactly seven tool names and no `subprocess` under `mcp/**`. |
 | **Outbound secret-shape scan (B-2)** | before any Telegram send, scan `message`, `summary`, `details`, `question`, each option and `caption` for: `urg_[A-Za-z0-9_-]{20,}`; `sk-unsloth-[A-Za-z0-9_-]{20,}`; the Telegram bot-token shape `\d{6,12}:[A-Za-z0-9_-]{30,}`; `-----BEGIN [A-Z ]*PRIVATE KEY-----` (and the matching END); and a **configurable high-entropy guard** (`gateway.secret_scan_min_length`, default 32 chars, Shannon entropy ≥ `gateway.secret_scan_entropy_bits_per_char`, default 4.0, plus any `gateway.secret_scan_extra_patterns`). A match → `invalid_argument` + audit **`secret_shaped_content`**; nothing is sent and no body is stored. The scan is **not** a substitute for the redaction rules below: it protects the third-party cloud, redaction protects our logs. |
 | Untrusted text | sanitise (control characters stripped, NFC, length caps, markup escaped), **sentinel-neutralise (M-7)** on `message`, `summary`, `details`, `question`, options, `caption`, `reason`, `answer.text`, quote as data in results, never concatenate into SQL, a shell or a structured log line. |
@@ -1357,10 +1362,11 @@ default and is validated at startup.
 `telegram.owner_chat_id` and `telegram.owner_user_id` are consumed by §3.12 but owned by the
 Telegram module (P3-x); the gateway only reads them.
 
-**v1.1-proposed (P7-7, ADR-004):** `send_workspace_file` shares
+**v1.1 (P7-7, ADR-004, accepted 2026-12-14):** `send_workspace_file` shares
 `gateway.rate_limits.send_file` (10/min), `gateway.send_file_budget_s` (60 s) and
 `gateway.max_artifact_bytes`; no new gateway key is added. The only new configuration key is
-`media.workspace_roots` (§4.5.3).
+`media.workspace_roots` (§4.5.3); the tool is implemented by P7-8/P7-9 and is not available
+until P7-9.
 
 ### 3.18 Handler seam — how a tool call reaches Telegram (P4-9 implements)
 
@@ -2344,12 +2350,12 @@ change to §3.14.1 first; adding an application code is a change to §4.4.2. The
 | `telegram_rate_limited` | telegram | yes | `telegram` | "Telegram rate limit; retry after `<n>`s." | `telegram_unavailable` |
 | `telegram_conflict` | telegram | no | `telegram` | "Another bot instance is polling this token. Stop it." | — |
 | `telegram_payload_invalid` | telegram | no | `telegram` | "The message could not be rendered. This is a bug; report it." | — |
-| `telegram_too_large` | telegram | no | `media` | "The file exceeds Telegram's upload limit. Do not retry; tell the owner." (**v1.1-proposed**) | `telegram_too_large` |
-| `media_too_large` | media | no | `media` | "The file is `<n>` bytes; the limit is `<m>`." (**v1.1-proposed:** returned directly as `media_too_large`) | `media_too_large` |
-| `media_type_rejected` | media | no | `media` | "That file type is not accepted." (never echo the filename, MC-03; **v1.1-proposed** direct tool code) | `media_type_rejected` |
+| `telegram_too_large` | telegram | no | `media` | "The file exceeds Telegram's upload limit. Do not retry; tell the owner." (**v1.1**) | `telegram_too_large` |
+| `media_too_large` | media | no | `media` | "The file is `<n>` bytes; the limit is `<m>`." (**v1.1:** returned directly as `media_too_large`) | `media_too_large` |
+| `media_type_rejected` | media | no | `media` | "That file type is not accepted." (never echo the filename, MC-03; **v1.1** direct tool code) | `media_type_rejected` |
 | `media_quarantined` | media | no | `media` | "The file was rejected by validation." | — |
-| `media_quota_exceeded` | media | yes | `media` | "The media store is full; clean up and retry." (**v1.1-proposed** direct tool code) | `media_quota_exceeded` |
-| `media_disk_full` | media | yes | `media` | "Not enough disk space; nothing was stored." (**v1.1-proposed** direct tool code) | `media_disk_full` |
+| `media_quota_exceeded` | media | yes | `media` | "The media store is full; clean up and retry." (**v1.1** direct tool code) | `media_quota_exceeded` |
+| `media_disk_full` | media | yes | `media` | "Not enough disk space; nothing was stored." (**v1.1** direct tool code) | `media_disk_full` |
 | `workspace_root_not_configured` | media | no | `media` | "No workspace root is configured or usable. Ask the owner to set media.workspace_roots." | `workspace_root_not_configured` |
 | `workspace_path_not_found` | media | no | `media` | "The workspace file was not found inside the configured root." | `workspace_path_not_found` |
 | `workspace_path_outside_root` | media | no | `media` | "The path is outside the configured workspace roots." | `workspace_path_outside_root` |
@@ -2374,12 +2380,13 @@ change to §3.14.1 first; adding an application code is a change to §4.4.2. The
 `event_subscriber_failed` and `event_queue_overflow` are **counters and WARNINGs**, never
 exceptions to a caller (§4.3.3).
 
-**v1.1-proposed (P7-7/P7-7b, ADR-004):** the `workspace_*` rows and `telegram_too_large` are
-added to the application taxonomy, and `send_workspace_file` returns the `media_*` codes
-directly in `structuredContent.error.code` (the tool-level envelope additionally carries
-optional `artifact_id` and `next_action`; §3.7.7). `errors.py` (`ERROR_SPECS`, `GATEWAY_CODES`)
-now carries the 14 workspace/send rows and 27 tool codes (P7-7b); the guards on
-`media.workspace_roots` are enforced as of P7-7b (§4.5.3).
+**v1.1 (P7-7/P7-7b/P7-7d, ADR-004, accepted 2026-12-14):** the `workspace_*` rows and
+`telegram_too_large` are added to the application taxonomy, and `send_workspace_file` returns
+the `media_*` codes directly in `structuredContent.error.code` (the tool-level envelope
+additionally carries optional `artifact_id` and `next_action`; §3.7.7). `errors.py`
+(`ERROR_SPECS`, `GATEWAY_CODES`) now carries the 14 workspace/send rows and 27 tool codes
+(P7-7b); the guards on `media.workspace_roots` are enforced as of P7-7b and extended in
+P7-7d/C1 (§4.5.3); resolver root/link checks are enforced as of P7-7d/C2 (§3.7.7).
 
 #### 4.4.3 Correlation ids
 
@@ -2517,7 +2524,7 @@ persisted anywhere. The bound and its restart rule are §4.6.3.
 | `media.zip_max_total_uncompressed` | `209715200` | 1048576–1073741824 |
 | `media.zip_max_ratio` | `100` | 1–1000 |
 | `media.ffmpeg_path` | `null` | absolute path or `null` (auto-detect, optional) |
-| `media.workspace_roots` | `[Path.home() / ".unsloth" / "studio" / "sandbox"]` (generic sandbox, computed at runtime; no user path committed) | **v1.1-proposed (P7-7/P7-7b, ADR-004).** `list[Path]` after validation, **at most 16 entries**. String entries expand `~` and resolve to an absolute path; multiple roots allowed and order preserved; a missing directory is allowed (checked at tool time) as long as it does not overlap protected paths; an empty list disables `send_workspace_file` (`workspace_root_not_configured`). Rejected at config time: empty/whitespace entries, `.`, `..` components, NUL, UNC paths, device namespace paths, drive-relative paths (`C:foo`), ADS/extra colons, Windows device names, a filesystem/drive root, the user's home directory itself, and any root that equals, contains or is contained in `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the selected config file (overlap checked after resolve without requiring existence). Env override: JSON list in `UNSLOTH_REMOTE_MEDIA__WORKSPACE_ROOTS`. Restart required (not hot-reloadable). Never logged or echoed in a validation error. |
+| `media.workspace_roots` | `[Path.home() / ".unsloth" / "studio" / "sandbox"]` (generic sandbox, computed at runtime; no user path committed) | **v1.1 (P7-7/P7-7b/P7-7d, ADR-004, accepted 2026-12-14).** `list[Path]` after validation, **at most 16 entries**. String entries expand `~` and resolve to an absolute path; multiple roots allowed and order preserved; a missing directory is allowed (checked at tool time) as long as it does not overlap protected paths; an empty list disables `send_workspace_file` (`workspace_root_not_configured`). Rejected at config time: empty/whitespace entries, `.`, `..` components, NUL, UNC paths, device namespace paths, drive-relative paths (`C:foo`), ADS/extra colons, Windows device names, a filesystem/drive root, a root equal to or an ancestor of the user's home directory, `~/.unsloth`, `~/.unsloth/studio`, the system temporary directory or (on Windows) the Windows directory, `Windows\Temp`, the shared `Users` directory and `Users\Public` (the default Studio sandbox and its descendants remain allowed), and any root that equals, contains or is contained in `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the selected config file (overlap checked after resolve without requiring existence). Custom non-default roots emit a path-free config warning. Env override: JSON list in `UNSLOTH_REMOTE_MEDIA__WORKSPACE_ROOTS`. Restart required (not hot-reloadable). Never logged or echoed in a validation error. |
 
 **`security`**
 
@@ -3401,5 +3408,6 @@ Each has an exact test; none blocks writing the gateway, all block *closing* P4-
 | **v1.0c** | 2026-12-12 | **Documentation-only clarification of the P2-2 storage interpretations; §4 stays FROZEN-2.0 and ACCEPTED and §3 is byte-for-byte unchanged.** Four interpretations of text the frozen contract left open, recorded here (not as inline blocks) so P2-5, P6-2 and P7-x code against one reading. No field, column, type, nullability, index, trigger, default, endpoint, tool definition or test changed. (1) **§4.2.7 `SessionStore.reset`** — P2-2 archives the current `sessions` row (`state='archived'`) and reuses that row; storage never silently reactivates an archived row, and `GET`/`get_or_create` return it as archived. A genuinely new row for the same conversation is impossible under the frozen `ux_sessions_key UNIQUE (chat_id, thread_id)`; if P6-2 requires one, a generation column or a partial unique index on `state='active'` must come first as a §4.6.2 change note. (2) **§4.6.2 `notifications.attempts` and `media_sends.attempts`** — both count the initial queued attempt, so a reservation inserts `attempts = 1` and each failure or requeue adds 1; they are **not** retries-only counters (a value of 1 means one attempt has been made, not zero). (3) **§4.2.9/§4.8.4 `AuditRecord.schema_version`** — the field is caller-supplied and storage does not override it; P2-5/P2-7 must fill it from `Database.schema_version`. Every other table's `schema_version` is stamped by storage from the applied migration version. (4) **Audit retention** — `audit_logs` is append-only and permanent for the database's lifetime (`trg_audit_no_delete`/`trg_audit_no_update`/`trg_audit_export_once`, §4.6.2); `security.audit_retention_days` (30 d) governs only the tier-2 JSONL files, and `docs/ARCHITECTURE.md` §6.3 was corrected under its own v0.3 to remove the contradictory "purged daily" claim. Purging DB rows would require a §4 change note. | `architecture-engineer` |
 | **v1.0d** | 2026-12-12 | **Documentation-only clarification of the P2-3 event-bus interpretations; §4 stays FROZEN-2.0 and ACCEPTED and §3 is byte-for-byte unchanged.** Recorded here (not as an inline block), following the v1.0b/v1.0c precedent, so P4-9, P7-2 and QA code and test against one reading. (1) **§4.3.2 `gateway.health.changed` and `media.cleanup.deleted` carry `reason_code`, not `reason`.** The table's cells read `reason` and `reason (ttl, quota)`, while §4.3.3 forbids a `payload_json` key named exactly `reason` (and §4.6.4 forbids a reason *body* anywhere in the journal). The conflict is resolved in favour of the journal rule: both fields are `reason_code`, a **closed code** — `ttl` or `quota` for the cleanup row, a short health code for the health row — never a sentence, never free text. This is the only payload-field difference from the §4.3.2 cell text; **no other payload field changes**, `EVENT_NAMES` still has the frozen 38 names, and P2-3 `events/types.py` implements this reading (its tests assert that no payload declares any `FORBIDDEN_PAYLOAD_KEYS` name and that every payload serialises to body-free canonical JSON). (2) **The bus implementation lives in `events/bus.py`** (task P2-3), and consumers import it through the package (`unsloth_remote.events`) — **no import path changes**. Searched `docs/INTERFACES.md` and `docs/ARCHITECTURE.md` for `events/events.py`: **no match in either** (and none anywhere under `docs/`); `docs/ARCHITECTURE.md` already writes `events/bus` (overflow row, crash matrix, SR-15 row) and §4.2.7 names no implementation file for `EventBus`. Therefore **no reference was corrected and none was invented.** For completeness: the only `events/events.py` mention left in the tree is a docstring in `ports.py` (`EventBus`/`Subscription` "implemented by `events.events`"), which is code, outside a documentation-only note, and not changed here. (3) **`events/types.py` remains the payload owner** and `Event` remains in `ports.py` (v1.0b, unchanged). (4) Nothing else changed: no §3 clause, no frozen §4 field list beyond the two names above, no schema/table/column/index/trigger, no endpoint, no tool definition, no configuration key and no test. | `architecture-engineer` |
 | **v1.0e** | 2026-12-12 | **Documentation-only note on the P2-5 secret wiring; no contract change — §3 is byte-for-byte unchanged and §4 stays FROZEN-2.0 and ACCEPTED.** Two facts that §4.5.1 left as prose are now executable, so later phases can rely on one reading: (1) **the composition root P2-5 builds the `SecretFileProvider` itself** (`SecretFileProvider.from_environment` over one environment snapshot) and passes it to `load_settings(secret_provider=...)`, so `secrets/secrets.env` is a real source and `config`'s unloaded-file guard is never reached on the production path; (2) **`security.secrets.verify_effective_secrets` is the P2-5 entry point for the §1.4 step-3 check** (SR-06 pairwise distinctness over the merged tree); it is called once at startup and again per settings load, never as a hot-reload of a secret value (§4.5.5 stands: secrets never hot-reload). The composition root additionally **compares the provider's resolved `path` with the validated `security.secret_file`** and fails closed (`config_invalid`, before storage) on a mismatch or on an existing file no provider read, so a path that appears only in `config.yaml` cannot be silently ignored. No field, default, schema, endpoint, tool definition, configuration key or test changed. | `architecture-engineer` |
-| **v1.1-proposed** | 2026-12-14 | **P7-7 workspace file ingress (ADR-004, status Proposed) — PROPOSED, effective only after orchestrator acceptance.** (1) Tool set six → seven: `send_workspace_file(path, caption?, kind?)` added to §3.5 (risk medium, 10/min sharing `gateway.rate_limits.send_file`, short 60 s upload block) with full schema/description/result/path-containment rules/error table in new §3.7.7; `send_file` unchanged. (2) New error codes in §3.14.2 and §4.4.2: `workspace_root_not_configured`, `workspace_path_not_found`, `workspace_path_outside_root`, `workspace_path_ambiguous`, `workspace_path_not_regular`, `workspace_path_symlink`, `media_too_large`, `media_type_rejected`, `media_quota_exceeded`, `media_disk_full`, `storage_busy`, `telegram_too_large`; the `send_workspace_file` error object additionally carries optional `artifact_id` and `next_action`, every message/next_action ≤ 300 chars with no path/token/body. (3) New config key `media.workspace_roots` (§4.5.3): default `Path.home() / ".unsloth" / "studio" / "sandbox"` computed at runtime (no user path committed), multiple roots, `~` expansion + absolute, missing directory allowed, empty list disables ingress, lexical validation rejects `..`/empty/NUL/UNC/device/ADS/drive-relative; env JSON override; restart required (§4.5.5); never logged. (4) Six → seven tool references updated in §3.2.3 (`/healthz` `"tools": 7`), §3.2.4, §3.3.3, §3.4.3, §3.4.4 note, §3.16 tool allowlist/path safety/release grep, §3.17 note (no new gateway key), §3.19 TM-74/TM-82; §1.1 path non-goal and §2 untrusted-text list clarified. **Not accepted yet:** §3 and §4 status lines record this as pending. | `architecture-engineer` |
-| **v1.1-proposed-b** | 2026-12-14 | **P7-7b shared pieces (still Proposed; no freeze yet).** (1) `errors.py`: `ERROR_SPECS` now has 56 rows / 58 codes and `GATEWAY_CODES` has 27 codes; the 14 workspace/send codes of §3.7.7 are registered with ≤300-char messages and correct retryability (`media_quota_exceeded`, `media_disk_full`, `storage_busy`, `telegram_unavailable` retryable; others terminal), and `media_too_large`/`media_type_rejected`/`media_quota_exceeded`/`media_disk_full`/`storage_busy`/`telegram_too_large` map directly. §4.4.2 Model-code cells for `media_too_large` and `storage_busy` aligned. (2) `media.workspace_roots` guardrails (§4.5.3): at most 16 roots; reject filesystem/drive root and the user's home directory itself; reject any root equal to, containing or contained in `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the selected config file after resolve without requiring existence; missing non-overlapping directories still allowed. ADR-004 updated; security review still pending. | `architecture-engineer` |
+| **v1.1** | 2026-12-14 | **P7-7 workspace file ingress (ADR-004, Accepted 2026-12-14) — ACCEPTED.** (1) Tool set six → seven: `send_workspace_file(path, caption?, kind?)` added to §3.5 (risk medium, 10/min sharing `gateway.rate_limits.send_file`, short 60 s upload block) with full schema/description/result/path-containment rules/error table in new §3.7.7; `send_file` unchanged. (2) New error codes in §3.14.2 and §4.4.2: `workspace_root_not_configured`, `workspace_path_not_found`, `workspace_path_outside_root`, `workspace_path_ambiguous`, `workspace_path_not_regular`, `workspace_path_symlink`, `media_too_large`, `media_type_rejected`, `media_quota_exceeded`, `media_disk_full`, `storage_busy`, `telegram_too_large`; the `send_workspace_file` error object additionally carries optional `artifact_id` and `next_action`, every message/next_action ≤ 300 chars with no path/token/body. (3) New config key `media.workspace_roots` (§4.5.3): default `Path.home() / ".unsloth" / "studio" / "sandbox"` computed at runtime (no user path committed), multiple roots, `~` expansion + absolute, missing directory allowed, empty list disables ingress, lexical validation rejects `..`/empty/NUL/UNC/device/ADS/drive-relative; env JSON override; restart required (§4.5.5); never logged. (4) Six → seven tool references updated in §3.2.3 (`/healthz` `"tools": 7`), §3.2.4, §3.3.3, §3.4.3, §3.4.4 note, §3.16 tool allowlist/path safety/release grep, §3.17 note (no new gateway key), §3.19 TM-74/TM-82; §1.1 path non-goal and §2 untrusted-text list clarified. **Accepted 2026-12-14** by `project-orchestrator` after P7-7C conditions C1/C2/C5 were closed (see the v1.1-accepted entry below); C3/C4/C6/C7 remain binding before enabling `send_workspace_file`/release; §3 and §4 status lines record acceptance. | `architecture-engineer` |
+| **v1.1b** | 2026-12-14 | **P7-7b shared pieces (under v1.1; contract accepted 2026-12-14).** (1) `errors.py`: `ERROR_SPECS` now has 56 rows / 58 codes and `GATEWAY_CODES` has 27 codes; the 14 workspace/send codes of §3.7.7 are registered with ≤300-char messages and correct retryability (`media_quota_exceeded`, `media_disk_full`, `storage_busy`, `telegram_unavailable` retryable; others terminal), and `media_too_large`/`media_type_rejected`/`media_quota_exceeded`/`media_disk_full`/`storage_busy`/`telegram_too_large` map directly. §4.4.2 Model-code cells for `media_too_large` and `storage_busy` aligned. (2) `media.workspace_roots` guardrails (§4.5.3): at most 16 roots; reject filesystem/drive root and the user's home directory itself; reject any root equal to, containing or contained in `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the selected config file after resolve without requiring existence; missing non-overlapping directories still allowed. ADR-004 updated; the contract was accepted 2026-12-14 after C1/C2/C5 closed. | `architecture-engineer` |
+| **v1.1-accepted** | 2026-12-14 | **Formal acceptance of ADR-004 workspace ingress contract (v1.1 ACCEPTED).** ADR-004 status set **Accepted** on 2026-12-14 by `project-orchestrator` after the P7-7C security review conditions **C1** (config broad-root guardrails; commit `68a4bc9`), **C2** (resolver root/link checks; commit `2fad6fb`) and **C5** (accepted-residual documentation; commit `76ff8fb`) were closed. **C3/C4/C6/C7 remain binding** before enabling `send_workspace_file` or release. §3 and §4 v1.1 contract frozen; `send_workspace_file` is implemented by **P7-8** (tool handler/catalog) and **P7-9** (lifecycle wiring + e2e) and is **not available until P7-9** completes. References: ADR-004, `docs/tasks/P7-7d-workspace-conditions.md`, `docs/progress/P7-7C_ADR_REVIEW.md`. | `architecture-engineer` |
