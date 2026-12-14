@@ -669,6 +669,38 @@ anyway, and a truncated `approval_id` is useless.
 | Bind guard | refuse to start if the configured host is not loopback (same rule as `studio.base_url`, ADR-001) |
 | No MCP as chat transport | the gateway never proxies `/v1/chat/completions` (ADR-002 §6) |
 
+### 8.7 P7-4c behavior clarification — storage-backed approval/question records
+
+The tool schemas and result shapes above are unchanged. The implementation now uses the
+P7-2 storage-backed `ApprovalService` / `QuestionService` (SQLite) as the authoritative
+record store for `request_approval`, `wait_for_approval` and `ask_user`:
+
+- **Create/open** — the gateway sanitises, secret-scans, renders and measures the card
+  first, mints `apr_`/`qst_` before rendering, and calls the service's `open` with the
+  binding fields and UTC deadline (`now + gateway.approval_ttl_s` / `question_ttl_s`).
+  `created` blocks on the new record, `joined` blocks on the existing pending record
+  with no second card (joiners bounded by `max_joiners_per_approval`; beyond it
+  `rate_limited`), and `replayed` reports the terminal record inside the one window.
+- **Fail-closed card** — when the card cannot be delivered the service expires the row
+  as `undeliverable`; the tool returns the mapped `telegram_unavailable` /
+  `telegram_rejected` error and leaves no answerable state.
+- **Resume/wait** — `wait_for_approval` and `ask_user(question_id=…)` look the record
+  up through `service.get(id)`: unknown/out-of-window is `unknown_approval` /
+  `unknown_question` byte-identically, pending blocks through `service.wait(id,
+  deadline)` with the shutdown race preserved, and a terminal record returns the
+  stored decision/answer. Because the record lives in SQLite, a fresh gateway runtime
+  resolves a pending id after a restart.
+- **Delivery** — first/repeat reporting uses the service's persisted
+  `claim_delivery` mark (`delivery_count`/`delivered_at`), never process memory.
+- **Revocation** — pending rows are expired through the services'
+  `revoke(reason="token_rotated")`; `GatewayRuntime.revoke_pending()` is now async
+  (`await` it from lifecycle code).
+- **Process-local state** — `GatewayState` retains only volume controls (per-tool/global
+  request windows, rolling-hour card budget, blocking-wait permits, notification/send
+  dedupe caches and best-effort pending counters). Pending counters are closures for
+  the process only; exact pending-cap counts across restarts and out-of-band decisions
+  remain a security/lifecycle follow-up because the services expose no count method.
+
 ---
 
 ## 9. Optional Studio MCP server inventory — **BLOCKED (MCP off)**

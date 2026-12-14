@@ -8,21 +8,124 @@ The bundle is deliberately **one object**: a handler cannot reach a Telegram cli
 a model, a database or the filesystem from here — only the five communication seams
 and the owner chat id. That is the structural half of "no shell, no model control, no
 arbitrary path" (§1.1, §3.16), and it is why the tool tests can run with fakes only.
+
+Task P7-4c adds two structural backend protocols (:class:`ApprovalBackend` and
+:class:`QuestionBackend`). They extend the frozen ``ApprovalPort``/``QuestionPort``
+methods (``present``/``wait``/``cancel``) with the record-keeping methods the P7-2
+services expose (``open``/``get``/``claim_delivery``/``revoke``), so the gateway tool
+layer talks to the storage-backed ``ApprovalService``/``QuestionService`` as the
+authoritative record store without depending on their concrete classes. The protocols
+are structural: the real services satisfy them without an explicit base class, and
+the unit-suite fakes implement the same surface.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
 
 from unsloth_remote.ports import (
     ApprovalPort,
     ArtifactEgressPort,
+    DeliveryStatus,
     NotificationPort,
     QuestionPort,
     StatusPort,
 )
 
-__all__ = ["GatewayServices"]
+if TYPE_CHECKING:  # pragma: no cover - typing only; the services are injected at runtime
+    from unsloth_remote.security.approvals import ApprovalDraft, ApprovalOpened
+    from unsloth_remote.security.questions import QuestionDraft, QuestionOpened
+    from unsloth_remote.storage import ApprovalRecord, QuestionRecord
+
+__all__ = ["ApprovalBackend", "GatewayServices", "QuestionBackend"]
+
+
+class ApprovalBackend(ApprovalPort, Protocol):
+    """The approval service slice the gateway tools rely on (P7-2, §3.9, §3.7.2).
+
+    ``ApprovalService`` satisfies this structurally. The frozen ``present``/``wait``/
+    ``cancel`` methods are inherited from :class:`~unsloth_remote.ports.ApprovalPort`;
+    the four additional methods are the record-keeping operations of P7-2.
+    """
+
+    async def open(self, draft: ApprovalDraft) -> ApprovalOpened:
+        """Create, join or replay the record for one exact action and present its card.
+
+        Inputs: the sanitised, rendered draft (id minted before rendering).
+        Outputs: the :class:`~unsloth_remote.security.approvals.ApprovalOpened` outcome.
+        Failure modes: ``rate_limited`` when the joiner cap is reached; ``invalid_argument``
+        for an over-budget card; mapped storage/audit errors.
+        """
+        ...
+
+    async def get(self, approval_id: str) -> ApprovalRecord | None:
+        """Return the resolvable record (``pending`` or terminal inside the window).
+
+        Inputs: the ``apr_`` id from an untrusted caller.
+        Outputs: the stored row, or ``None`` for unknown/closed/out-of-window ids.
+        Failure modes: mapped storage errors only.
+        """
+        ...
+
+    async def claim_delivery(self, approval_id: str) -> DeliveryStatus:
+        """Mark this report as the first delivery at most once.
+
+        Inputs: the record id. Outputs: ``first`` or ``repeat``.
+        Failure modes: ``unknown_approval`` when the id does not exist.
+        """
+        ...
+
+    async def revoke(self, *, reason: str = "token_rotated") -> int:
+        """Expire every pending approval with an explicit reason (H-3).
+
+        Inputs: the frozen expiry reason. Outputs: how many rows were expired.
+        Failure modes: ``ValueError`` for a reason outside the closed enum.
+        """
+        ...
+
+
+class QuestionBackend(QuestionPort, Protocol):
+    """The question service slice the gateway tools rely on (P7-2, §3.10, §3.7.4).
+
+    ``QuestionService`` satisfies this structurally. The frozen ``present``/``wait``/
+    ``cancel`` methods are inherited from :class:`~unsloth_remote.ports.QuestionPort`.
+    """
+
+    async def open(self, draft: QuestionDraft) -> QuestionOpened:
+        """Store a new pending question and present its card.
+
+        Inputs: the sanitised, rendered draft (id minted before rendering).
+        Outputs: the :class:`~unsloth_remote.security.questions.QuestionOpened` outcome.
+        Failure modes: ``invalid_argument`` for an over-budget card; mapped storage/audit
+        errors.
+        """
+        ...
+
+    async def get(self, question_id: str) -> QuestionRecord | None:
+        """Return the resolvable record (``pending`` or terminal inside the window).
+
+        Inputs: the ``qst_`` id from an untrusted caller.
+        Outputs: the stored row, or ``None`` for unknown/closed/out-of-window ids.
+        Failure modes: mapped storage errors only.
+        """
+        ...
+
+    async def claim_delivery(self, question_id: str) -> DeliveryStatus:
+        """Mark this report as the first delivery of the answer at most once.
+
+        Inputs: the record id. Outputs: ``first`` or ``repeat``.
+        Failure modes: ``unknown_question`` when the id does not exist.
+        """
+        ...
+
+    async def revoke(self, *, reason: str = "token_rotated") -> int:
+        """Expire every pending question with an explicit reason (H-3).
+
+        Inputs: the frozen expiry reason. Outputs: how many rows were expired.
+        Failure modes: ``ValueError`` for a reason outside the closed enum.
+        """
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,9 +138,9 @@ class GatewayServices:
             so routing is a configuration value, never an argument (``task_id`` is a
             display hint and is explicitly **not** a routing key, §3.12).
         notification: ``notify_user`` transport (``telegram/notifier.py``, P7-1).
-        approval: ``request_approval``/``wait_for_approval`` transport
-            (``telegram/cards.py`` + the approval service of P7-2).
-        question: ``ask_user`` transport.
+        approval: ``request_approval``/``wait_for_approval`` backend
+            (``security.approvals.ApprovalService``, P7-2).
+        question: ``ask_user`` backend (``security.questions.QuestionService``, P7-2).
         artifact: ``send_file`` egress (``media/egress.py``, P5-8).
         status: ``get_status`` snapshot (``mcp/status.py`` by default).
 
@@ -48,7 +151,7 @@ class GatewayServices:
 
     owner_chat_id: int
     notification: NotificationPort
-    approval: ApprovalPort
-    question: QuestionPort
+    approval: ApprovalBackend
+    question: QuestionBackend
     artifact: ArtifactEgressPort
     status: StatusPort

@@ -291,8 +291,8 @@ async def test_request_approval_replays_a_decision_inside_the_window() -> None:
 
 
 async def test_request_approval_creates_a_new_card_after_the_window() -> None:
-    services = make_services()
     clock = make_clock()
+    services = make_services(clock=clock)
     runtime = make_runtime(
         settings=make_settings(approval_ttl_s=60, approval_replay_window_s=300),
         services=services,
@@ -306,8 +306,8 @@ async def test_request_approval_creates_a_new_card_after_the_window() -> None:
 
 
 async def test_request_approval_creates_a_new_card_after_expiry() -> None:
-    services = make_services(approval=FakeApprovalPort(block=False))
     clock = make_clock()
+    services = make_services(approval=FakeApprovalPort(block=False, clock=clock), clock=clock)
     runtime = make_runtime(
         settings=make_settings(approval_ttl_s=60), services=services, clock=clock
     )
@@ -336,12 +336,15 @@ async def test_request_approval_joiners_share_one_card_and_one_decision() -> Non
     assert results[0].structured["delivery"] == "first"
     assert results[1].structured["delivery"] == "repeat"
     assert results[1].structured["replay"] is True
-    assert runtime.state.approvals[approval_id].join_count == 1
+    stored = await services.approval.get(approval_id)  # type: ignore[attr-defined]
+    assert stored is not None
+    assert stored.join_count == 1
 
 
 async def test_request_approval_joiner_beyond_the_cap_is_rate_limited() -> None:
-    services = make_services()
-    runtime = make_runtime(settings=make_settings(max_joiners_per_approval=1), services=services)
+    settings = make_settings(max_joiners_per_approval=1)
+    services = make_services(settings=settings)
+    runtime = make_runtime(settings=settings, services=services)
     creator = asyncio.create_task(call(runtime, "request_approval", _approval_args()))
     await wait_for(lambda: bool(services.approval.presented))
     joiner = asyncio.create_task(call(runtime, "request_approval", _approval_args()))
@@ -406,7 +409,9 @@ async def test_request_approval_fails_closed_when_the_card_cannot_be_delivered()
     result = await call(runtime, "request_approval", _approval_args())
     assert _error_code(result) == "telegram_unavailable"
     assert result.structured["error"]["retryable"] is True
-    record = next(iter(runtime.state.approvals.values()))
+    approval_id = services.approval.presented[-1].approval_id  # type: ignore[attr-defined]
+    record = await services.approval.get(approval_id)  # type: ignore[attr-defined]
+    assert record is not None
     assert record.state == "expired"
     assert record.expired_reason == "undeliverable"
     assert runtime.state.counters.approvals == 0
@@ -508,8 +513,8 @@ async def test_wait_for_approval_returns_pending_at_its_budget() -> None:
 
 
 async def test_wait_for_approval_answers_unknown_after_the_window() -> None:
-    services = make_services()
     clock = make_clock()
+    services = make_services(clock=clock)
     runtime = make_runtime(
         settings=make_settings(approval_replay_window_s=300), services=services, clock=clock
     )
@@ -596,22 +601,24 @@ async def test_ask_user_returns_a_choice_answer_with_its_index() -> None:
 async def test_ask_user_defaults_allow_free_text_from_the_options() -> None:
     services = make_services(question=FakeQuestionPort(block=False))
     runtime = make_runtime(services=services)
-    await call(runtime, "ask_user", {"question": "Free text?"})
-    await call(runtime, "ask_user", {"question": "Choose?", "options": ["a", "b"]})
-    record = list(runtime.state.questions.values())
-    assert record[0].allow_free_text is True
-    assert record[1].allow_free_text is False
+    free = await call(runtime, "ask_user", {"question": "Free text?"})
+    choice = await call(runtime, "ask_user", {"question": "Choose?", "options": ["a", "b"]})
+    free_record = await services.question.get(str(free.structured["question_id"]))  # type: ignore[attr-defined]
+    choice_record = await services.question.get(str(choice.structured["question_id"]))  # type: ignore[attr-defined]
+    assert free_record is not None and free_record.allow_free_text is True
+    assert choice_record is not None and choice_record.allow_free_text is False
 
 
 async def test_ask_user_with_explicit_allow_free_text_wins() -> None:
     services = make_services(question=FakeQuestionPort(block=False))
     runtime = make_runtime(services=services)
-    await call(
+    result = await call(
         runtime,
         "ask_user",
         {"question": "Choose or type?", "options": ["a", "b"], "allow_free_text": True},
     )
-    assert list(runtime.state.questions.values())[0].allow_free_text is True
+    record = await services.question.get(str(result.structured["question_id"]))  # type: ignore[attr-defined]
+    assert record is not None and record.allow_free_text is True
 
 
 async def test_ask_user_returns_pending_and_resumes_by_question_id() -> None:
@@ -630,8 +637,8 @@ async def test_ask_user_returns_pending_and_resumes_by_question_id() -> None:
 
 
 async def test_ask_user_reports_expired_inside_the_window_and_unknown_after_it() -> None:
-    services = make_services(question=FakeQuestionPort(block=False))
     clock = make_clock()
+    services = make_services(question=FakeQuestionPort(block=False, clock=clock), clock=clock)
     runtime = make_runtime(
         settings=make_settings(question_ttl_s=60, approval_replay_window_s=300),
         services=services,
@@ -923,7 +930,9 @@ async def test_a_blocked_call_returns_pending_when_shutdown_begins() -> None:
     assert result.is_error is False
     assert result.structured["status"] == "pending"
     assert runtime.state.counters.waits == 0
-    record = next(iter(runtime.state.approvals.values()))
+    approval_id = str(result.structured["approval_id"])
+    record = await services.approval.get(approval_id)  # type: ignore[attr-defined]
+    assert record is not None
     assert record.state == "pending"  # the record survives; only the call ended
 
 
@@ -932,7 +941,7 @@ async def test_revoke_pending_expires_records_and_reports_expired() -> None:
     runtime = make_runtime(services=services)
     created = await call(runtime, "request_approval", _approval_args())
     assert created.structured["status"] == "pending"
-    assert runtime.revoke_pending() == 1
+    assert await runtime.revoke_pending() == 1
     result = await call(
         runtime, "wait_for_approval", {"approval_id": created.structured["approval_id"]}
     )

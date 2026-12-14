@@ -10,11 +10,12 @@ Module map (``docs/INTERFACES.md`` §4.1.1 ``mcp`` row, owner
 ``mcp.text``                  sanitising, sentinel neutralisation (M-7), the
                               outbound secret-shape scan (B-2), canonical
                               fingerprinting and card rendering (§3.6.3).
-``mcp.state``                 approval/question records, the one window rule
-                              (H-1), joiners (L-6) and the idempotency windows.
+``mcp.state``                 process-local volume controls: rate windows, card
+                              budget, wait permits and pending counters (§3.13).
 ``mcp.limits``                sliding windows, the rolling-hour card budget and
                               the blocking-wait gate (§3.13).
-``mcp.services``              the injected five-port bundle (§3.18).
+``mcp.services``              the injected five-port bundle and the structural
+                              approval/question backend protocols (§3.18).
 ``mcp.gateway_auth``          constant-time bearer check, rotation and the
                               emergency revocation mode (§3.4).
 ``mcp.gateway_tools``         the six tool implementations and the §3.14.2 error
@@ -63,9 +64,9 @@ from .gateway_tools import (
     ToolResult,
     UnknownToolError,
 )
-from .services import GatewayServices
+from .services import ApprovalBackend, GatewayServices, QuestionBackend
 from .sessions import SessionLimitError, SessionRegistry
-from .state import ApprovalRecord, GatewayState, QuestionRecord
+from .state import GatewayState
 from .status import GatewayStatusProvider
 
 __all__ = [
@@ -75,7 +76,7 @@ __all__ = [
     "MCP_PATH",
     "TOOL_NAMES",
     "TOOLS",
-    "ApprovalRecord",
+    "ApprovalBackend",
     "GatewayApp",
     "GatewayArgumentError",
     "GatewayMCPServer",
@@ -85,7 +86,7 @@ __all__ = [
     "GatewayState",
     "GatewayStatusProvider",
     "GatewayTokenAuthority",
-    "QuestionRecord",
+    "QuestionBackend",
     "SecretShapedError",
     "SessionLimitError",
     "SessionRegistry",

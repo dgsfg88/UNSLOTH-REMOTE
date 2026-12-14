@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import re
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
@@ -24,15 +27,15 @@ import httpx2
 from pydantic import SecretStr
 
 from unsloth_remote.config import GatewaySettings
+from unsloth_remote.errors import UnslothRemoteError
 from unsloth_remote.mcp.gateway_auth import TOKEN_PREFIX, GatewayTokenAuthority
 from unsloth_remote.mcp.gateway_server import GatewayApp, GatewayServer
 from unsloth_remote.mcp.gateway_tools import GatewayRuntime
-from unsloth_remote.mcp.services import GatewayServices
+from unsloth_remote.mcp.services import ApprovalBackend, GatewayServices, QuestionBackend
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
 from unsloth_remote.ports import (
     Answer,
-    ApprovalPort,
     ApprovalRequest,
     ApprovalState,
     ArtifactEgressPort,
@@ -47,11 +50,18 @@ from unsloth_remote.ports import (
     NotificationPort,
     NotifyReceipt,
     NotifyRequest,
-    QuestionPort,
     QuestionRequest,
     SendReceipt,
     StatusPort,
 )
+from unsloth_remote.security import (
+    ApprovalDraft,
+    ApprovalOpened,
+    QuestionDraft,
+    QuestionOpened,
+)
+from unsloth_remote.storage import ApprovalRecord as ApprovalRow
+from unsloth_remote.storage import QuestionRecord as QuestionRow
 
 __all__ = [
     "FAKE_NOW",
@@ -156,8 +166,26 @@ class FakeNotificationPort(NotificationPort):
         )
 
 
-class FakeApprovalPort(ApprovalPort):
-    """Records approval cards, blocks on a per-id event and resolves on demand."""
+def _epoch_seconds(clock: ManualClock) -> int:
+    """Return the frozen clock's current instant as epoch seconds."""
+    return int(clock.now().timestamp())
+
+
+def _instant(epoch: int | None) -> datetime:
+    """Convert stored epoch seconds back to an aware UTC datetime."""
+    assert epoch is not None
+    return datetime.fromtimestamp(int(epoch), UTC)
+
+
+class FakeApprovalPort(ApprovalBackend):
+    """In-memory storage-backed approval service fake (P7-4c backend protocol).
+
+    It mirrors the observable contract of ``ApprovalService``: fingerprint reuse
+    (created/joined/replayed), one card per record, fail-closed card delivery, the
+    one-window rule, the joiner cap and persisted first/repeat delivery marks. The
+    record rows are the same ``storage.records.ApprovalRecord`` carriers the real
+    service returns.
+    """
 
     def __init__(
         self,
@@ -167,45 +195,203 @@ class FakeApprovalPort(ApprovalPort):
         present_raises: bool = False,
         block: bool = True,
         block_timeout_s: float = 2.0,
+        clock: ManualClock | None = None,
+        settings: GatewaySettings | None = None,
     ) -> None:
         self.presented: list[ApprovalRequest] = []
         self.wait_calls: list[tuple[str, float]] = []
         self.cancelled: list[tuple[str, str]] = []
         #: Set on the first ``present`` so a test can await a card instead of polling.
         self.presented_event = asyncio.Event()
-        self._decisions: dict[str, Decision] = {}
-        self._events: dict[str, Any] = {}
+        self._records: dict[str, ApprovalRow] = {}
+        self._by_fingerprint: dict[str, str] = {}
+        self._events: dict[str, asyncio.Event] = {}
+        self._clock = clock if clock is not None else ManualClock(FAKE_NOW)
+        self._max_joiners = settings.max_joiners_per_approval if settings is not None else 8
+        self._replay_window_s = settings.approval_replay_window_s if settings is not None else 300
         self._present_ok = present_ok
         self._present_error = present_error
         self._present_raises = present_raises
         self._block = block
         self._block_timeout_s = block_timeout_s
 
+    async def open(self, draft: ApprovalDraft) -> ApprovalOpened:
+        """Create, join or replay one approval and present the card once."""
+        now = _epoch_seconds(self._clock)
+        existing_id = self._by_fingerprint.get(draft.action_fingerprint)
+        if existing_id is not None:
+            existing = self._records.get(existing_id)
+            if existing is not None:
+                existing = self._expire_if_due(existing, now)
+                if existing.state == "pending":
+                    if existing.join_count + 1 > self._max_joiners:
+                        raise UnslothRemoteError(
+                            "rate_limited",
+                            message="joiner cap reached",
+                            retry_after_s=30,
+                        )
+                    updated = replace(existing, join_count=existing.join_count + 1)
+                    self._records[existing_id] = updated
+                    return ApprovalOpened(
+                        record=updated,
+                        outcome="joined",
+                        card=CardReceipt(
+                            ok=True,
+                            telegram_message_id=updated.telegram_message_id,
+                            error_code=None,
+                        ),
+                        resolvable_until=None,
+                    )
+                if existing.state in {"approved", "denied"} and self._in_window(existing, now):
+                    return ApprovalOpened(
+                        record=existing,
+                        outcome="replayed",
+                        card=CardReceipt(
+                            ok=True,
+                            telegram_message_id=existing.telegram_message_id,
+                            error_code=None,
+                        ),
+                        resolvable_until=self._resolvable_until(existing),
+                    )
+        row = ApprovalRow(
+            approval_id=draft.approval_id,
+            action_fingerprint=draft.action_fingerprint,
+            action=draft.action,
+            summary=draft.summary,
+            details=draft.details,
+            risk=draft.risk.value,
+            task_id=draft.task_id,
+            mcp_session_id=draft.origin.mcp_session_id,
+            owner_chat_id=draft.owner_chat_id,
+            card_sha256=draft.card_sha256,
+            card_chars=len(draft.card_text),
+            card_state="sent",
+            telegram_message_id=None,
+            state="pending",
+            created_at=now,
+            expires_at=int(draft.expires_at.timestamp()),
+            terminal_at=None,
+            decided_at=None,
+            decided_by=None,
+            reason=None,
+            expired_reason=None,
+            delivered_at=None,
+            delivery_count=0,
+            join_count=0,
+            closed_at=None,
+            schema_version=1,
+        )
+        self._records[row.approval_id] = row
+        self._by_fingerprint[draft.action_fingerprint] = row.approval_id
+        request = ApprovalRequest(
+            approval_id=draft.approval_id,
+            owner_chat_id=draft.owner_chat_id,
+            card_text=draft.card_text,
+            card_sha256=draft.card_sha256,
+            action_fingerprint=draft.action_fingerprint,
+            risk=draft.risk,
+            expires_at=draft.expires_at,
+            origin=draft.origin,
+        )
+        receipt = await self._send_card(request)
+        if receipt.ok:
+            if receipt.telegram_message_id is not None:
+                row = replace(row, telegram_message_id=receipt.telegram_message_id)
+        else:
+            row = replace(
+                row,
+                card_state="failed",
+                state="expired",
+                expired_reason="undeliverable",
+                terminal_at=now,
+            )
+        self._records[row.approval_id] = row
+        return ApprovalOpened(
+            record=row,
+            outcome="created",
+            card=receipt,
+            resolvable_until=self._resolvable_until(row),
+        )
+
     async def present(self, req: ApprovalRequest) -> CardReceipt:
-        """Record the card and return the scripted receipt (never raises by contract)."""
+        """Record the card and return the scripted receipt (frozen port method)."""
+        return await self._send_card(req)
+
+    async def _send_card(self, req: ApprovalRequest) -> CardReceipt:
+        """Record one card attempt and return a fail-closed receipt."""
         self.presented.append(req)
         self.presented_event.set()
         if self._present_raises:
-            raise RuntimeError("card transport exploded")
+            return CardReceipt(
+                ok=False, telegram_message_id=None, error_code="telegram_unavailable"
+            )
         if not self._present_ok:
             return CardReceipt(ok=False, telegram_message_id=None, error_code=self._present_error)
         return CardReceipt(
             ok=True, telegram_message_id=5_000 + len(self.presented), error_code=None
         )
 
+    async def get(self, approval_id: str) -> ApprovalRow | None:
+        """Return the resolvable record, expiring lazily and applying the one window."""
+        row = self._records.get(approval_id)
+        if row is None:
+            return None
+        now = _epoch_seconds(self._clock)
+        row = self._expire_if_due(row, now)
+        if row.state == "pending":
+            return row
+        if self._in_window(row, now):
+            return row
+        return None
+
     async def wait(self, approval_id: str, deadline: float) -> Decision | None:
-        """Block until :meth:`decide` is called, or return the scripted state."""
+        """Block until :meth:`decide` is called, or return the stored decision."""
         self.wait_calls.append((approval_id, deadline))
-        if not self._block:
-            return self._decisions.get(approval_id)
-        event = self._events.setdefault(approval_id, asyncio.Event())
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(event.wait(), self._block_timeout_s)
-        return self._decisions.get(approval_id)
+        row = await self.get(approval_id)
+        if row is None:
+            raise UnslothRemoteError("unknown_approval", message="unknown approval id")
+        if row.state == "pending" and self._block:
+            event = self._events.setdefault(approval_id, asyncio.Event())
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), self._block_timeout_s)
+            row = await self.get(approval_id)
+            if row is None:
+                raise UnslothRemoteError("unknown_approval", message="unknown approval id")
+        if row.state == "pending":
+            return None
+        return await self._decision_for(row)
+
+    async def claim_delivery(self, approval_id: str) -> DeliveryStatus:
+        """Mark the persisted first report at most once."""
+        row = self._records.get(approval_id)
+        if row is None:
+            raise UnslothRemoteError("unknown_approval", message="unknown approval id")
+        now = _epoch_seconds(self._clock)
+        if row.delivered_at is None:
+            updated = replace(row, delivered_at=now, delivery_count=row.delivery_count + 1)
+            self._records[approval_id] = updated
+            return DeliveryStatus.first
+        updated = replace(row, delivery_count=row.delivery_count + 1)
+        self._records[approval_id] = updated
+        return DeliveryStatus.repeat
 
     async def cancel(self, record_id: str, reason: str) -> None:
         """Record the withdrawal request."""
         self.cancelled.append((record_id, reason))
+
+    async def revoke(self, *, reason: str = "token_rotated") -> int:
+        """Expire every pending approval and wake every waiter."""
+        now = _epoch_seconds(self._clock)
+        expired = 0
+        for approval_id, row in list(self._records.items()):
+            if row.state != "pending":
+                continue
+            self._records[approval_id] = replace(
+                row, state="expired", expired_reason=reason, terminal_at=now
+            )
+            self._events.setdefault(approval_id, asyncio.Event()).set()
+            expired += 1
+        return expired
 
     def decide(
         self,
@@ -215,13 +401,26 @@ class FakeApprovalPort(ApprovalPort):
         decided_by: int = OWNER_USER_ID,
         reason: str | None = None,
     ) -> None:
-        """Resolve ``approval_id`` with one decision and wake every waiter."""
-        self._decisions[approval_id] = Decision(
-            state=state,
-            decided_at=FAKE_NOW,
+        """Apply the first decision to ``approval_id`` and wake every waiter."""
+        row = self._records.get(approval_id)
+        if row is None:
+            return
+        now = _epoch_seconds(self._clock)
+        if row.state != "pending":
+            return
+        if row.expires_at <= now:
+            self._records[approval_id] = replace(
+                row, state="expired", expired_reason="timeout", terminal_at=row.expires_at
+            )
+            self._events.setdefault(approval_id, asyncio.Event()).set()
+            return
+        self._records[approval_id] = replace(
+            row,
+            state=state.value,
+            decided_at=now,
+            terminal_at=now,
             decided_by=decided_by,
             reason=reason,
-            delivery=DeliveryStatus.first,
         )
         self._events.setdefault(approval_id, asyncio.Event()).set()
 
@@ -229,9 +428,50 @@ class FakeApprovalPort(ApprovalPort):
         """Return the id of the most recent card. Failure modes: ``IndexError`` if none."""
         return self.presented[-1].approval_id
 
+    async def _decision_for(self, row: ApprovalRow) -> Decision:
+        """Claim the delivery mark and build the frozen ``Decision`` carrier."""
+        delivery = await self.claim_delivery(row.approval_id)
+        decided_epoch = row.decided_at or row.terminal_at or row.expires_at
+        return Decision(
+            state=ApprovalState(row.state),
+            decided_at=_instant(decided_epoch),
+            decided_by=row.decided_by or 0,
+            reason=row.reason,
+            delivery=delivery,
+        )
 
-class FakeQuestionPort(QuestionPort):
-    """Records question cards, blocks on a per-id event and resolves on demand."""
+    def _expire_if_due(self, row: ApprovalRow, now: int) -> ApprovalRow:
+        """Expire a pending row whose deadline passed, storing the transition."""
+        if row.state == "pending" and row.expires_at <= now:
+            row = replace(
+                row,
+                state="expired",
+                expired_reason="timeout",
+                terminal_at=row.expires_at,
+            )
+            self._records[row.approval_id] = row
+        return row
+
+    def _in_window(self, row: ApprovalRow, now: int) -> bool:
+        """Apply the one-window rule to a terminal row."""
+        if row.state not in {"approved", "denied", "expired"} or row.terminal_at is None:
+            return False
+        return row.terminal_at + self._replay_window_s >= now
+
+    def _resolvable_until(self, row: ApprovalRow) -> datetime | None:
+        """Return ``terminal_at + replay_window_s`` or ``None`` while pending."""
+        if row.state == "pending" or row.terminal_at is None:
+            return None
+        return _instant(row.terminal_at + self._replay_window_s)
+
+
+class FakeQuestionPort(QuestionBackend):
+    """In-memory storage-backed question service fake (P7-4c backend protocol).
+
+    It mirrors the observable contract of ``QuestionService``: a new row and card per
+    question, first-answer-wins, lazy expiry, the one-window rule and persisted
+    first/repeat delivery marks, using ``storage.records.QuestionRecord`` rows.
+    """
 
     def __init__(
         self,
@@ -240,19 +480,89 @@ class FakeQuestionPort(QuestionPort):
         present_error: str | None = None,
         block: bool = True,
         block_timeout_s: float = 2.0,
+        clock: ManualClock | None = None,
+        settings: GatewaySettings | None = None,
     ) -> None:
         self.presented: list[QuestionRequest] = []
         self.wait_calls: list[tuple[str, float]] = []
         self.cancelled: list[tuple[str, str]] = []
-        self._answers: dict[str, Answer] = {}
-        self._events: dict[str, Any] = {}
+        self._records: dict[str, QuestionRow] = {}
+        self._events: dict[str, asyncio.Event] = {}
+        self._clock = clock if clock is not None else ManualClock(FAKE_NOW)
+        self._replay_window_s = settings.approval_replay_window_s if settings is not None else 300
         self._present_ok = present_ok
         self._present_error = present_error
         self._block = block
         self._block_timeout_s = block_timeout_s
 
+    async def open(self, draft: QuestionDraft) -> QuestionOpened:
+        """Store a new pending question and present its card once."""
+        now = _epoch_seconds(self._clock)
+        options = draft.options
+        row = QuestionRow(
+            question_id=draft.question_id,
+            question=draft.question,
+            question_sha256=hashlib.sha256(draft.question.encode("utf-8")).hexdigest(),
+            question_chars=len(draft.question),
+            options_json=(
+                None
+                if options is None
+                else json.dumps(list(options), separators=(",", ":"), ensure_ascii=False)
+            ),
+            allow_free_text=draft.allow_free_text,
+            owner_chat_id=draft.owner_chat_id,
+            mcp_session_id=draft.origin.mcp_session_id,
+            task_id=draft.task_id,
+            card_sha256=draft.card_sha256,
+            card_chars=len(draft.card_text),
+            card_state="sent",
+            telegram_message_id=None,
+            state="pending",
+            answer_text=None,
+            answer_choice_index=None,
+            answer_choice_text=None,
+            answered_at=None,
+            expires_at=int(draft.expires_at.timestamp()),
+            terminal_at=None,
+            closed_at=None,
+            decided_by=None,
+            expired_reason=None,
+            delivered_at=None,
+            delivery_count=0,
+            created_at=now,
+            schema_version=1,
+        )
+        self._records[row.question_id] = row
+        request = QuestionRequest(
+            question_id=draft.question_id,
+            owner_chat_id=draft.owner_chat_id,
+            card_text=draft.card_text,
+            card_sha256=draft.card_sha256,
+            option_count=len(options or ()),
+            expires_at=draft.expires_at,
+            origin=draft.origin,
+        )
+        receipt = await self._send_card(request)
+        if receipt.ok:
+            if receipt.telegram_message_id is not None:
+                row = replace(row, telegram_message_id=receipt.telegram_message_id)
+        else:
+            row = replace(
+                row,
+                card_state="failed",
+                state="expired",
+                expired_reason="undeliverable",
+                terminal_at=now,
+            )
+        self._records[row.question_id] = row
+        return QuestionOpened(record=row, card=receipt)
+
     async def present(self, req: QuestionRequest) -> CardReceipt:
-        """Record the card and return the scripted receipt."""
+        """Record the card and return the scripted receipt (frozen port method)."""
+        return await self._send_card(req)
+
+    async def _send_card(self, req: QuestionRequest) -> CardReceipt:
+        """Record one card attempt and return a fail-closed receipt."""
         self.presented.append(req)
         if not self._present_ok:
             return CardReceipt(ok=False, telegram_message_id=None, error_code=self._present_error)
@@ -260,21 +570,72 @@ class FakeQuestionPort(QuestionPort):
             ok=True, telegram_message_id=9_000 + len(self.presented), error_code=None
         )
 
-    async def wait(self, question_id: str, deadline: float) -> Answer | None:
-        """Block until :meth:`answer` is called, or return the scripted state."""
-        import asyncio
+    async def get(self, question_id: str) -> QuestionRow | None:
+        """Return the resolvable record, expiring lazily and applying the one window."""
+        row = self._records.get(question_id)
+        if row is None:
+            return None
+        now = _epoch_seconds(self._clock)
+        row = self._expire_if_due(row, now)
+        if row.state == "pending":
+            return row
+        if self._in_window(row, now):
+            return row
+        return None
 
+    async def wait(self, question_id: str, deadline: float) -> Answer | None:
+        """Block until :meth:`answer` is called, or return the stored answer."""
         self.wait_calls.append((question_id, deadline))
-        if not self._block:
-            return self._answers.get(question_id)
-        event = self._events.setdefault(question_id, asyncio.Event())
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(event.wait(), self._block_timeout_s)
-        return self._answers.get(question_id)
+        row = await self.get(question_id)
+        if row is None:
+            raise UnslothRemoteError("unknown_question", message="unknown question id")
+        if row.state == "pending" and self._block:
+            event = self._events.setdefault(question_id, asyncio.Event())
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(event.wait(), self._block_timeout_s)
+            row = await self.get(question_id)
+            if row is None:
+                raise UnslothRemoteError("unknown_question", message="unknown question id")
+        if row.state == "pending":
+            return None
+        if row.state != "answered":
+            if row.state == "expired" and row.expired_reason == "timeout":
+                if row.delivered_at is None:
+                    await self.claim_delivery(question_id)
+            return None
+        return await self._answer_for(row)
+
+    async def claim_delivery(self, question_id: str) -> DeliveryStatus:
+        """Mark the persisted first report at most once."""
+        row = self._records.get(question_id)
+        if row is None:
+            raise UnslothRemoteError("unknown_question", message="unknown question id")
+        now = _epoch_seconds(self._clock)
+        if row.delivered_at is None:
+            updated = replace(row, delivered_at=now, delivery_count=row.delivery_count + 1)
+            self._records[question_id] = updated
+            return DeliveryStatus.first
+        updated = replace(row, delivery_count=row.delivery_count + 1)
+        self._records[question_id] = updated
+        return DeliveryStatus.repeat
 
     async def cancel(self, record_id: str, reason: str) -> None:
         """Record the withdrawal request."""
         self.cancelled.append((record_id, reason))
+
+    async def revoke(self, *, reason: str = "token_rotated") -> int:
+        """Expire every pending question and wake every waiter."""
+        now = _epoch_seconds(self._clock)
+        expired = 0
+        for question_id, row in list(self._records.items()):
+            if row.state != "pending":
+                continue
+            self._records[question_id] = replace(
+                row, state="expired", expired_reason=reason, terminal_at=now
+            )
+            self._events.setdefault(question_id, asyncio.Event()).set()
+            expired += 1
+        return expired
 
     def answer(
         self,
@@ -284,21 +645,61 @@ class FakeQuestionPort(QuestionPort):
         choice_index: int | None = None,
         choice_text: str | None = None,
     ) -> None:
-        """Resolve ``question_id`` with one answer and wake every waiter."""
-        import asyncio
-
-        self._answers[question_id] = Answer(
-            text=text,
-            choice_index=choice_index,
-            choice_text=choice_text,
-            answered_at=FAKE_NOW,
-            delivery=DeliveryStatus.first,
+        """Apply the first answer to ``question_id`` and wake every waiter."""
+        row = self._records.get(question_id)
+        if row is None:
+            return
+        now = _epoch_seconds(self._clock)
+        if row.state != "pending":
+            return
+        if row.expires_at is not None and row.expires_at <= now:
+            self._records[question_id] = replace(
+                row, state="expired", expired_reason="timeout", terminal_at=row.expires_at
+            )
+            self._events.setdefault(question_id, asyncio.Event()).set()
+            return
+        self._records[question_id] = replace(
+            row,
+            state="answered",
+            answer_text=text or None,
+            answer_choice_index=choice_index,
+            answer_choice_text=choice_text,
+            answered_at=now,
+            terminal_at=now,
+            decided_by=OWNER_USER_ID,
         )
         self._events.setdefault(question_id, asyncio.Event()).set()
 
     def last_question_id(self) -> str:
         """Return the id of the most recent card. Failure modes: ``IndexError``."""
         return self.presented[-1].question_id
+
+    async def _answer_for(self, row: QuestionRow) -> Answer:
+        """Claim the delivery mark and build the frozen ``Answer`` carrier."""
+        delivery = await self.claim_delivery(row.question_id)
+        answered_epoch = row.answered_at or row.terminal_at or row.expires_at or row.created_at
+        return Answer(
+            text=row.answer_text or "",
+            choice_index=row.answer_choice_index,
+            choice_text=row.answer_choice_text,
+            answered_at=_instant(answered_epoch),
+            delivery=delivery,
+        )
+
+    def _expire_if_due(self, row: QuestionRow, now: int) -> QuestionRow:
+        """Expire a pending row whose deadline passed, storing the transition."""
+        if row.state == "pending" and row.expires_at is not None and row.expires_at <= now:
+            row = replace(
+                row, state="expired", expired_reason="timeout", terminal_at=row.expires_at
+            )
+            self._records[row.question_id] = row
+        return row
+
+    def _in_window(self, row: QuestionRow, now: int) -> bool:
+        """Apply the one-window rule to a terminal row."""
+        if row.state not in {"answered", "expired"} or row.terminal_at is None:
+            return False
+        return row.terminal_at + self._replay_window_s >= now
 
 
 class FakeArtifactPort(ArtifactEgressPort):
@@ -377,18 +778,22 @@ def status_snapshot() -> GatewayStatus:
     )
 
 
-def make_services(**overrides: Any) -> GatewayServices:
+def make_services(
+    *, settings: GatewaySettings | None = None, clock: ManualClock | None = None, **overrides: Any
+) -> GatewayServices:
     """Build a :class:`GatewayServices` bundle from the fakes.
 
-    Inputs: any field overrides (``notification``, ``approval``, ``question``,
-    ``artifact``, ``status``, ``owner_chat_id``).
+    Inputs: optional ``settings``/``clock`` for the default approval/question fakes
+    (so their one-window/joiner-cap behaviour matches the runtime settings), plus any
+    field overrides (``notification``, ``approval``, ``question``, ``artifact``,
+    ``status``, ``owner_chat_id``).
     Outputs: the bundle. Failure modes: none.
     """
     base: dict[str, Any] = {
         "owner_chat_id": OWNER_CHAT_ID,
         "notification": FakeNotificationPort(),
-        "approval": FakeApprovalPort(),
-        "question": FakeQuestionPort(),
+        "approval": FakeApprovalPort(clock=clock, settings=settings),
+        "question": FakeQuestionPort(clock=clock, settings=settings),
         "artifact": FakeArtifactPort(),
         "status": FakeStatusPort(),
     }

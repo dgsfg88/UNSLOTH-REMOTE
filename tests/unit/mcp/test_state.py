@@ -1,4 +1,11 @@
-"""Volume controls, one-window resolvability and record transitions (§3.9-§3.13)."""
+"""Process-local volume controls of the gateway (P7-4c, §3.13).
+
+Approval/question record transitions now live in the storage-backed
+``ApprovalService``/``QuestionService`` and are covered by the security integration
+suite and the MCP storage-backed tool tests; ``GatewayState`` owns only the
+non-persistent rate windows, the rolling-hour card budget, the wait permit and the
+pending counters.
+"""
 
 from __future__ import annotations
 
@@ -13,12 +20,7 @@ from unsloth_remote.mcp.limits import (
     PendingCounters,
     RateWindow,
 )
-from unsloth_remote.mcp.state import (
-    EXPIRED_TIMEOUT,
-    EXPIRED_TOKEN_ROTATED,
-    GatewayState,
-)
-from unsloth_remote.ports import ApprovalState, RiskLevel
+from unsloth_remote.mcp.state import GatewayState
 
 # --------------------------------------------------------------------------- #
 # Rate windows, card budget, concurrency gate
@@ -113,175 +115,8 @@ def test_effective_wait_keeps_the_frozen_margin(
     assert _effective_wait(timeout_s, margin_s) == expected
 
 
-# --------------------------------------------------------------------------- #
-# Approval records: first decision wins, one window, delivery marking
-# --------------------------------------------------------------------------- #
-
-
-def _state(**overrides: object) -> GatewayState:
-    return GatewayState(make_settings(**overrides), make_clock())
-
-
-def _pending(state: GatewayState, fingerprint: str = "f" * 64):
-    return state.create_approval(
-        approval_id="apr_0000000000000001",
-        action="Delete 3 old checkpoints",
-        summary="Frees 12 GB.",
-        details=None,
-        risk=RiskLevel.high,
-        fingerprint=fingerprint,
-        card_sha256="c" * 64,
-        task_id="train-run-7",
-        mcp_session_id="urms_" + "a" * 32,
-    )
-
-
-def test_create_approval_counts_and_indexes_by_fingerprint() -> None:
-    state = _state()
-    record = _pending(state)
-    assert record.pending is True
-    assert state.counters.approvals == 1
-    assert state.approval(record.approval_id) is record
-    assert state.approval_by_fingerprint("f" * 64) is record
-    assert state.approval("apr_ffffffffffffffff") is None
-
-
-def test_first_decision_wins_and_later_ones_change_nothing() -> None:
-    state = _state()
-    record = _pending(state)
-    assert state.decide_approval(record, state="approved", decided_by=7, reason=None) is True
-    assert state.decide_approval(record, state="denied", decided_by=7, reason=None) is False
-    assert record.state == "approved"
-    assert state.counters.approvals == 0
-
-
-def test_expiry_is_monotonic_and_counts_once() -> None:
-    state = _state()
-    record = _pending(state)
-    assert state.expire_record(record, reason=EXPIRED_TIMEOUT) is True
-    assert state.expire_record(record, reason=EXPIRED_TOKEN_ROTATED) is False
-    assert record.state == "expired"
-    assert record.expired_reason == EXPIRED_TIMEOUT
-    assert state.counters.approvals == 0
-
-
-def test_a_record_past_its_ttl_expires_lazily_on_read() -> None:
-    clock = make_clock()
-    state = GatewayState(make_settings(approval_ttl_s=60), clock)
-    record = _pending(state)
-    clock.advance(61)
-    assert state.approval(record.approval_id) is record
-    assert record.state == "expired"
-    assert record.expired_reason == EXPIRED_TIMEOUT
-
-
-def test_resolvable_state_applies_the_one_window_rule() -> None:
-    clock = make_clock()
-    state = GatewayState(make_settings(approval_ttl_s=60, approval_replay_window_s=300), clock)
-    record = _pending(state)
-    assert state.resolvable_state(record) == "pending"
-    state.decide_approval(record, state="approved", decided_by=7, reason=None)
-    assert state.resolvable_state(record) == "approved"
-    assert state.resolvable_until(record) is not None
-    clock.advance(299)
-    assert state.resolvable_state(record) == "approved"
-    clock.advance(2)
-    # Past the window: byte-identical to an unknown id (H-1).
-    assert state.resolvable_state(record) is None
-
-
-def test_expired_records_stay_reportable_inside_their_window() -> None:
-    clock = make_clock()
-    state = GatewayState(make_settings(approval_ttl_s=60), clock)
-    record = _pending(state)
-    clock.advance(61)
-    assert state.resolvable_state(record) == "expired"
-    clock.advance(301)
-    assert state.resolvable_state(record) is None
-
-
-def test_claim_delivery_marks_the_first_report_only() -> None:
-    state = _state()
-    record = _pending(state)
-    state.decide_approval(record, state="approved", decided_by=7, reason=None)
-    assert state.claim_delivery(record) is True
-    assert state.claim_delivery(record) is False
-    assert record.delivery_count == 2
-    assert record.delivered_at is not None
-
-
-def test_joiners_increment_within_the_cap() -> None:
-    state = _state(max_joiners_per_approval=2)
-    record = _pending(state)
-    assert state.join_approval(record) is True
-    assert state.join_approval(record) is True
-    assert state.join_approval(record) is False
-    assert record.join_count == 2
-
-
-def test_revocation_expires_every_pending_record() -> None:
-    state = _state()
-    approval = _pending(state)
-    question = state.create_question(
-        question_id="qst_0000000000000001",
-        question="Keep run 6 or run 7?",
-        options=("run-6", "run-7"),
-        allow_free_text=False,
-        card_sha256="c" * 64,
-        task_id=None,
-        mcp_session_id=None,
-    )
-    assert state.revoke_all() == 2
-    assert approval.state == "expired"
-    assert approval.expired_reason == EXPIRED_TOKEN_ROTATED
-    assert question.state == "expired"
-    assert state.counters.pending_total() == 0
-
-
-# --------------------------------------------------------------------------- #
-# Question records
-# --------------------------------------------------------------------------- #
-
-
-def test_first_answer_wins_and_blocks_a_second_one() -> None:
-    state = _state()
-    record = state.create_question(
-        question_id="qst_0000000000000002",
-        question="Which checkpoint should I keep?",
-        options=("run-6", "run-7"),
-        allow_free_text=False,
-        card_sha256="c" * 64,
-        task_id=None,
-        mcp_session_id=None,
-    )
-    assert state.answer_question(record, text=None, choice_index=1, choice_text="run-7") is True
-    assert state.answer_question(record, text="run-6", choice_index=0, choice_text="run-6") is False
-    assert record.answer_choice == 1
-    assert record.answer_choice_text == "run-7"
-    assert state.counters.questions == 0
-
-
-def test_question_expiry_is_lazy_and_monotonic() -> None:
-    clock = make_clock()
-    state = GatewayState(make_settings(question_ttl_s=60), clock)
-    record = state.create_question(
-        question_id="qst_0000000000000003",
-        question="Continue?",
-        options=(),
-        allow_free_text=True,
-        card_sha256="c" * 64,
-        task_id=None,
-        mcp_session_id=None,
-    )
-    clock.advance(61)
-    assert state.question(record.question_id) is record
-    assert record.state == "expired"
-    assert record.expired_reason == EXPIRED_TIMEOUT
-    assert state.answer_question(record, text="yes", choice_index=None, choice_text=None) is False
-
-
 def test_wait_permits_are_counted_and_released() -> None:
-    state = _state(max_concurrent_waits=1)
+    state = GatewayState(make_settings(max_concurrent_waits=1), make_clock())
     assert state.begin_wait() is True
     assert state.begin_wait() is False
     assert state.counters.waits == 1
@@ -289,12 +124,3 @@ def test_wait_permits_are_counted_and_released() -> None:
     state.end_wait()
     assert state.counters.waits == 0
     assert state.begin_wait() is True
-
-
-def test_decided_record_keeps_its_risk_enum() -> None:
-    state = _state()
-    record = _pending(state)
-    assert isinstance(record.risk, RiskLevel)
-    assert record.risk is RiskLevel.high
-    state.decide_approval(record, state=ApprovalState.denied.value, decided_by=1, reason=None)
-    assert record.decided is True

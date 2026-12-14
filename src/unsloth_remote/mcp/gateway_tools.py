@@ -26,6 +26,11 @@ Contract points that are load-bearing, and where each is implemented:
 * **Joiners (L-6)** — a concurrent call reusing a pending fingerprint joins the same
   record (no second card) up to ``max_joiners_per_approval``; beyond it,
   ``rate_limited``.
+* **Storage authority (P7-4c)** — approval and question records, fingerprint reuse,
+  the one-window rule, first decision/answer, revocation and delivery marks all live
+  in ``ApprovalService``/``QuestionService`` over SQLite; this layer builds the
+  sanitised draft, calls ``open``/``get``/``wait``/``claim_delivery``/``revoke`` and
+  keeps only process-local volume controls in :class:`GatewayState`.
 * **No oracle** — every error is a §3.14.2 sentence of at most 300 characters with no
   token, path, exception class, stack trace or upstream body.
 """
@@ -38,14 +43,15 @@ import hashlib
 import re
 from collections.abc import Awaitable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, TypeVar
 
 from unsloth_remote.config import GatewaySettings
 from unsloth_remote.errors import (
     GATEWAY_CODES,
     ToolError,
+    UnslothRemoteError,
     error_for,
     gateway_code_for,
     to_tool_error,
@@ -54,9 +60,6 @@ from unsloth_remote.monitoring.clock import SystemClock
 from unsloth_remote.monitoring.ids import SystemIdGenerator
 from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
 from unsloth_remote.ports import (
-    Answer,
-    ApprovalRequest,
-    ApprovalState,
     Clock,
     Decision,
     DeliveryStatus,
@@ -67,20 +70,20 @@ from unsloth_remote.ports import (
     NotifyReceipt,
     NotifyRequest,
     Origin,
-    QuestionRequest,
     RiskLevel,
 )
+from unsloth_remote.security import (
+    ApprovalDraft,
+    ApprovalOpened,
+    QuestionDraft,
+    QuestionOpened,
+)
+from unsloth_remote.storage import ApprovalRecord as ApprovalRow
+from unsloth_remote.storage import QuestionRecord as QuestionRow
 
 from . import catalog, text
 from .services import GatewayServices
-from .state import (
-    EXPIRED_TIMEOUT,
-    EXPIRED_TOKEN_ROTATED,
-    EXPIRED_UNDELIVERABLE,
-    ApprovalRecord,
-    GatewayState,
-    QuestionRecord,
-)
+from .state import GatewayState
 
 __all__ = [
     "ANSWER_TEXT_MAX",
@@ -527,12 +530,17 @@ class GatewayRuntime:
         self._audit = audit
         self._log = logger if logger is not None else _LOG
         self._shutdown = asyncio.Event()
+        #: Pending ids this process counted in ``state.counters`` (volume hints only).
+        self._counted_approvals: set[str] = set()
+        self._counted_questions: set[str] = set()
+        #: Last observed join_count per approval id, for the audit row (L-6).
+        self._join_counts: dict[str, int] = {}
 
     # -- lifecycle ---------------------------------------------------------- #
 
     @property
     def state(self) -> GatewayState:
-        """The record/limit store, for counters and tests. Never raises."""
+        """The volume-control store, for counters and tests. Never raises."""
         return self._state
 
     @property
@@ -551,14 +559,23 @@ class GatewayRuntime:
         """Clear the shutdown flag (tests and a hot restart). Never raises."""
         self._shutdown.clear()
 
-    def revoke_pending(self) -> int:
-        """Expire every pending record (emergency token revocation, H-3).
+    async def revoke_pending(self, *, reason: str = "token_rotated") -> int:
+        """Expire every pending approval and question through the services (H-3).
 
-        Inputs: none. Outputs: how many records were expired.
-        Failure modes: none; the record is closed before any card edit is attempted, so
-        a port failure cannot undo the revocation.
+        Inputs: the frozen expiry reason (``token_rotated`` or ``undeliverable``).
+        Outputs: how many records were expired.
+        Failure modes: propagates mapped service/storage errors; a service expires its
+        rows and wakes blocked waiters before returning, so a failure cannot leave an
+        answerable decision behind. Call sites must ``await`` this method (see
+        ``docs/MCP_TOOLS.md`` §8.7).
         """
-        return self._state.revoke_all()
+        expired = await self._services.approval.revoke(reason=reason)
+        expired += await self._services.question.revoke(reason=reason)
+        self._state.counters.approvals = 0
+        self._state.counters.questions = 0
+        self._counted_approvals.clear()
+        self._counted_questions.clear()
+        return expired
 
     # -- dispatch ----------------------------------------------------------- #
 
@@ -763,23 +780,6 @@ class GatewayRuntime:
         )
         wait_s = _effective_wait(timeout_s, self._settings.pending_margin_s)
 
-        existing = self._state.approval_by_fingerprint(fingerprint)
-        if existing is not None:
-            state = self._state.resolvable_state(existing)
-            if state == "pending":
-                # Take the blocking permit before joining, so a refused call never
-                # touches the existing record and never sends a second card.
-                with self._waiting():
-                    if not self._state.join_approval(existing):
-                        raise ToolFailure("rate_limited", retry_after_s=_JOINER_RETRY_S)
-                    return await self._block_on_approval(
-                        existing, wait_s, timeout_clamped=clamped, replay=True
-                    )
-            if state in {"approved", "denied"}:
-                return self._approval_result(existing, replay=True, timeout_clamped=clamped)
-            # `expired` (any age) or out of window: the old decision is history, not a
-            # reusable grant, so a new record and a new card are created below.
-
         approval_id = self._ids.new(IdKind.APPROVAL)
         card = text.render_approval_card(
             action=action,
@@ -802,58 +802,92 @@ class GatewayRuntime:
                 f"reduce to fit {self._settings.card_max_chars} characters; "
                 "the card is never truncated",
             )
+        draft = ApprovalDraft(
+            approval_id=approval_id,
+            owner_chat_id=self._services.owner_chat_id,
+            action=action,
+            summary=summary,
+            details=details,
+            risk=RiskLevel(risk),
+            action_fingerprint=fingerprint,
+            card_text=card,
+            card_sha256=text.card_sha256(card),
+            expires_at=self._clock.now() + timedelta(seconds=self._settings.approval_ttl_s),
+            origin=_with_task(_origin, task_id),
+            task_id=task_id,
+        )
         # The permit is taken *before* the record exists and before the card is sent: a
-        # call that cannot block must not leave an answerable card behind (§3.13).
+        # call that cannot block must not leave an answerable card behind (§3.13). The
+        # storage-backed service is authoritative for creation/join/replay, the card
+        # receipt and the one-window rule; a failed card fails closed inside the service.
         with self._waiting():
             self._enforce_pending_cap()
             self._enforce_card_budget()
-            record = self._state.create_approval(
-                approval_id=approval_id,
-                action=action,
-                summary=summary,
-                details=details,
-                risk=RiskLevel(risk),
-                fingerprint=fingerprint,
-                card_sha256=text.card_sha256(card),
-                task_id=task_id,
-                mcp_session_id=_origin.mcp_session_id,
-            )
-            await self._present_approval(record, card_text=card, origin=_origin)
-            return await self._block_on_approval(
-                record, wait_s, timeout_clamped=clamped, replay=False
+            opened = await self._open_approval(draft)
+            record = opened.record
+            self._remember_join_count(record)
+            if not opened.card.ok:
+                raise ToolFailure(_mapped_code(opened.card.error_code))
+            replay = opened.outcome != "created"
+            if record.state == "pending":
+                if opened.outcome == "created":
+                    self._note_approval_created(record.approval_id)
+                return await self._block_on_approval(
+                    record, wait_s, timeout_clamped=clamped, replay=replay
+                )
+            return await self._terminal_approval_result(
+                record.approval_id, record, replay=replay, timeout_clamped=clamped
             )
 
-    async def _present_approval(
-        self, record: ApprovalRecord, *, card_text: str, origin: Origin
-    ) -> None:
-        """Send the approval card once; fail closed when it cannot be delivered.
+    async def _open_approval(self, draft: ApprovalDraft) -> ApprovalOpened:
+        """Open (create/join/replay) one approval through the storage-backed service.
 
-        Inputs: the pending record, the exact rendered card text and the call origin.
-        Outputs: ``None``. Failure modes: raises :class:`ToolFailure`
-        (``telegram_unavailable``/``telegram_rejected``) after expiring the record, so
-        no answerable state survives a card that never arrived (§3.9, SR-25).
+        Failure modes: :class:`ToolFailure` for a mapped service error (for example
+        ``rate_limited`` at the joiner cap); propagates cancellation.
         """
-        request = ApprovalRequest(
-            approval_id=record.approval_id,
-            owner_chat_id=self._services.owner_chat_id,
-            card_text=card_text,
-            card_sha256=record.card_sha256,
-            action_fingerprint=record.action_fingerprint,
-            risk=record.risk,
-            expires_at=record.expires_at,
-            origin=origin,
-        )
         try:
-            receipt = await self._services.approval.present(request)
-        except asyncio.CancelledError:
-            self._state.expire_record(record, reason=EXPIRED_UNDELIVERABLE)
-            raise
-        except Exception:
-            self._state.expire_record(record, reason=EXPIRED_UNDELIVERABLE)
-            raise ToolFailure("telegram_unavailable", retry_after_s=2) from None
-        if not receipt.ok:
-            self._state.expire_record(record, reason=EXPIRED_UNDELIVERABLE)
-            raise ToolFailure(_mapped_code(receipt.error_code))
+            return await self._services.approval.open(draft)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+
+    async def _open_question(self, draft: QuestionDraft) -> QuestionOpened:
+        """Open one question through the storage-backed service.
+
+        Failure modes: :class:`ToolFailure` for a mapped service error; propagates
+        cancellation.
+        """
+        try:
+            return await self._services.question.open(draft)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+
+    async def _get_approval(self, approval_id: str) -> ApprovalRow | None:
+        """Look one approval up through the service (resolvability window enforced)."""
+        try:
+            return await self._services.approval.get(approval_id)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+
+    async def _get_question(self, question_id: str) -> QuestionRow | None:
+        """Look one question up through the service (resolvability window enforced)."""
+        try:
+            return await self._services.question.get(question_id)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+
+    async def _claim_approval(self, approval_id: str) -> DeliveryStatus:
+        """Claim the persisted first/repeat delivery mark of one approval."""
+        try:
+            return await self._services.approval.claim_delivery(approval_id)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+
+    async def _claim_question(self, question_id: str) -> DeliveryStatus:
+        """Claim the persisted first/repeat delivery mark of one question."""
+        try:
+            return await self._services.question.claim_delivery(question_id)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
 
     async def _wait_for_approval(self, args: _Args, *, _origin: Origin) -> ToolResult:
         """``wait_for_approval``: resume a pending approval, read-only (§3.7.3)."""
@@ -864,13 +898,11 @@ class GatewayRuntime:
             default=self._settings.block_default_s,
             maximum=self._settings.block_max_s,
         )
-        record = self._state.approval(approval_id)
+        record = await self._get_approval(approval_id)
         if record is None:
             raise ToolFailure("unknown_approval")
-        status = self._state.resolvable_state(record)
-        if status is None:
-            raise ToolFailure("unknown_approval")
-        if status == "pending":
+        self._remember_join_count(record)
+        if record.state == "pending":
             with self._waiting():
                 return await self._block_on_approval(
                     record,
@@ -878,11 +910,28 @@ class GatewayRuntime:
                     timeout_clamped=clamped,
                     replay=True,
                 )
-        return self._approval_result(record, replay=True, timeout_clamped=clamped)
+        return await self._terminal_approval_result(
+            approval_id, record, replay=True, timeout_clamped=clamped
+        )
+
+    async def _terminal_approval_result(
+        self,
+        approval_id: str,
+        record: ApprovalRow,
+        *,
+        replay: bool,
+        timeout_clamped: bool,
+    ) -> ToolResult:
+        """Claim the persisted delivery mark and build a terminal approval result."""
+        delivery = await self._claim_approval(approval_id)
+        self._note_approval_terminal(approval_id)
+        return self._approval_result(
+            record, delivery=delivery, replay=replay, timeout_clamped=timeout_clamped
+        )
 
     async def _block_on_approval(
         self,
-        record: ApprovalRecord,
+        record: ApprovalRow,
         wait_s: float,
         *,
         timeout_clamped: bool,
@@ -893,77 +942,76 @@ class GatewayRuntime:
         Inputs: the record, the wall-clock budget, the clamp flag and whether this call
         joined/re-used an existing record.
         Outputs: an ``approved``/``denied``/``expired`` result, or ``pending`` with the
-        id when the budget ran out.
+        id when the budget ran out or shutdown began.
         Failure modes: propagates :class:`asyncio.CancelledError` (the record stays
         pending — ``aborted`` in §3.11). The caller holds the blocking permit for the
         whole call, so there is no acquire here and no lock across the wait.
         """
+        approval_id = record.approval_id
         deadline = self._clock.monotonic() + wait_s
         started = self._clock.monotonic()
-        decision = await self._race(self._services.approval.wait(record.approval_id, deadline))
+        decision: Decision | None
+        try:
+            decision = await self._race(self._services.approval.wait(approval_id, deadline))
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
         waited = max(0.0, self._clock.monotonic() - started)
 
-        if decision is not None:
-            self._apply_decision(record, decision)
-        status = self._state.resolvable_state(record)
-        if status is None:
+        current = await self._get_approval(approval_id)
+        if current is None:
+            self._note_approval_terminal(approval_id)
             raise ToolFailure("unknown_approval")
-        if status == "pending":
+        self._remember_join_count(current)
+        if current.state == "pending":
             return self._pending_approval_result(
-                record, replay=replay, timeout_clamped=timeout_clamped, waited_s=waited
+                current, replay=replay, timeout_clamped=timeout_clamped, waited_s=waited
             )
-        return self._approval_result(record, replay=replay, timeout_clamped=timeout_clamped)
-
-    def _apply_decision(self, record: ApprovalRecord, decision: Decision) -> None:
-        """Write the owner's decision into the record; the first decision wins.
-
-        Inputs: the record and the port's :class:`~unsloth_remote.ports.Decision`.
-        Outputs: ``None``.
-        Failure modes: none. A decision that arrives after the record was already
-        decided or revoked changes nothing (double-click safety, §3.9 transition 2).
-        """
-        if decision.state in {ApprovalState.approved, ApprovalState.denied}:
-            self._state.decide_approval(
-                record,
-                state=decision.state.value,
-                decided_by=decision.decided_by,
-                reason=self._optional_text(decision.reason, max_chars=_REASON_MAX),
-            )
-        elif decision.state is ApprovalState.expired:
-            if record.expires_at <= self._clock.now():
-                self._state.expire_record(record, reason=EXPIRED_TIMEOUT)
-            else:
-                self._state.expire_record(record, reason=EXPIRED_TOKEN_ROTATED)
+        # The service's wait claims the delivery mark on the returned Decision; a
+        # terminal row observed after a shutdown race was never claimed there.
+        delivery = (
+            decision.delivery if decision is not None else await self._claim_approval(approval_id)
+        )
+        self._note_approval_terminal(approval_id)
+        return self._approval_result(
+            current, delivery=delivery, replay=replay, timeout_clamped=timeout_clamped
+        )
 
     def _approval_result(
-        self, record: ApprovalRecord, *, replay: bool, timeout_clamped: bool
+        self,
+        record: ApprovalRow,
+        *,
+        delivery: DeliveryStatus,
+        replay: bool,
+        timeout_clamped: bool,
     ) -> ToolResult:
         """Build a terminal (approved/denied/expired) approval result (§3.7.2)."""
-        first = self._state.claim_delivery(record)
-        delivery = DeliveryStatus.first.value if first else DeliveryStatus.repeat.value
+        first = delivery is DeliveryStatus.first
+        delivery_value = delivery.value if isinstance(delivery, DeliveryStatus) else str(delivery)
         structured = self._approval_structured(
-            record, replay=replay, delivery=delivery, timeout_clamped=timeout_clamped
+            record, replay=replay, delivery=delivery_value, timeout_clamped=timeout_clamped
         )
         status = record.state
+        decided_at = _dt(record.decided_at)
         if status == "approved":
             text_out = f"Approved. approval_id {record.approval_id}"
-            text_out += f"; decided {_iso(record.decided_at)}." if record.decided_at else "."
+            text_out += f"; decided {_iso(decided_at)}." if decided_at else "."
             if not first:
                 text_out += " Already reported; do not perform the action twice."
         elif status == "denied":
             text_out = f"Denied. approval_id {record.approval_id}"
-            text_out += f"; decided {_iso(record.decided_at)}." if record.decided_at else "."
+            text_out += f"; decided {_iso(decided_at)}." if decided_at else "."
             if not first:
                 text_out += " Already reported; do not perform the action twice."
         else:
             text_out = (
-                f"Expired. approval_id {record.approval_id}; expires_at {_iso(record.expires_at)}."
+                f"Expired. approval_id {record.approval_id}; "
+                f"expires_at {_iso(_dt(record.expires_at))}."
             )
         return ToolResult(text=text_out, structured=structured)
 
     def _pending_approval_result(
         self,
-        record: ApprovalRecord,
+        record: ApprovalRow,
         *,
         replay: bool,
         timeout_clamped: bool,
@@ -989,7 +1037,7 @@ class GatewayRuntime:
 
     def _approval_structured(
         self,
-        record: ApprovalRecord,
+        record: ApprovalRow,
         *,
         replay: bool,
         delivery: str,
@@ -999,10 +1047,12 @@ class GatewayRuntime:
         return {
             "status": record.state,
             "approval_id": record.approval_id,
-            "expires_at": _iso(record.expires_at),
-            "decided_at": _iso_or_none(record.decided_at),
-            "resolvable_until": _iso_or_none(self._state.resolvable_until(record)),
-            "reason": record.reason,
+            "expires_at": _iso(_dt(record.expires_at)),
+            "decided_at": _iso_or_none(_dt(record.decided_at)),
+            "resolvable_until": _iso_or_none(
+                self._resolvable_until(record.state, record.terminal_at)
+            ),
+            "reason": self._optional_text(record.reason, max_chars=_REASON_MAX),
             "delivery": delivery,
             "replay": replay,
             "timeout_clamped": timeout_clamped,
@@ -1043,18 +1093,17 @@ class GatewayRuntime:
         wait_s = _effective_wait(timeout_s, self._settings.pending_margin_s)
 
         if resume_id is not None:
-            existing = self._state.question(resume_id)
+            existing = await self._get_question(resume_id)
             if existing is None:
                 raise ToolFailure("unknown_question")
-            state = self._state.resolvable_state(existing)
-            if state is None:
-                raise ToolFailure("unknown_question")
-            if state == "pending":
+            if existing.state == "pending":
                 with self._waiting():
                     return await self._block_on_question(
                         existing, wait_s, timeout_clamped=clamped, replay=True
                     )
-            return self._question_result(existing, replay=True, timeout_clamped=clamped)
+            return await self._terminal_question_result(
+                resume_id, existing, replay=True, timeout_clamped=clamped
+            )
 
         question_id = self._ids.new(IdKind.QUESTION)
         card = text.render_question_card(
@@ -1072,141 +1121,142 @@ class GatewayRuntime:
                 f"reduce to fit {self._settings.card_max_chars} characters; "
                 "options are never truncated",
             )
+        draft = QuestionDraft(
+            question_id=question_id,
+            owner_chat_id=self._services.owner_chat_id,
+            question=question,
+            options=options if options else None,
+            allow_free_text=allow_free_text,
+            card_text=card,
+            card_sha256=text.card_sha256(card),
+            expires_at=self._clock.now() + timedelta(seconds=self._settings.question_ttl_s),
+            origin=_with_task(_origin, task_id),
+            task_id=task_id,
+        )
         # The permit is taken before the record exists and before the card is sent: a
         # call that cannot block must not leave an answerable card behind (§3.13).
         with self._waiting():
             self._enforce_pending_cap(questions=True)
             self._enforce_card_budget()
-            record = self._state.create_question(
-                question_id=question_id,
-                question=question,
-                options=options,
-                allow_free_text=allow_free_text,
-                card_sha256=text.card_sha256(card),
-                task_id=task_id,
-                mcp_session_id=_origin.mcp_session_id,
-            )
-            await self._present_question(record, card_text=card, origin=_origin)
+            opened = await self._open_question(draft)
+            if not opened.card.ok:
+                raise ToolFailure(_mapped_code(opened.card.error_code))
+            self._note_question_created(opened.record.question_id)
             return await self._block_on_question(
-                record, wait_s, timeout_clamped=clamped, replay=False
+                opened.record, wait_s, timeout_clamped=clamped, replay=False
             )
 
-    async def _present_question(
-        self, record: QuestionRecord, *, card_text: str, origin: Origin
-    ) -> None:
-        """Send the question card once; fail closed when it cannot be delivered."""
-        request = QuestionRequest(
-            question_id=record.question_id,
-            owner_chat_id=self._services.owner_chat_id,
-            card_text=card_text,
-            card_sha256=record.card_sha256,
-            option_count=len(record.options),
-            expires_at=record.expires_at,
-            origin=origin,
+    async def _terminal_question_result(
+        self,
+        question_id: str,
+        record: QuestionRow,
+        *,
+        replay: bool,
+        timeout_clamped: bool,
+    ) -> ToolResult:
+        """Claim the persisted delivery mark and build a terminal question result."""
+        delivery = await self._claim_question(question_id)
+        self._note_question_terminal(question_id)
+        return self._question_result(
+            record, delivery=delivery, replay=replay, timeout_clamped=timeout_clamped
         )
-        try:
-            receipt = await self._services.question.present(request)
-        except asyncio.CancelledError:
-            self._state.expire_question(record, reason=EXPIRED_UNDELIVERABLE)
-            raise
-        except Exception:
-            self._state.expire_question(record, reason=EXPIRED_UNDELIVERABLE)
-            raise ToolFailure("telegram_unavailable", retry_after_s=2) from None
-        if not receipt.ok:
-            self._state.expire_question(record, reason=EXPIRED_UNDELIVERABLE)
-            raise ToolFailure(_mapped_code(receipt.error_code))
 
     async def _block_on_question(
         self,
-        record: QuestionRecord,
+        record: QuestionRow,
         wait_s: float,
         *,
         timeout_clamped: bool,
         replay: bool,
     ) -> ToolResult:
         """Block on one question until an answer or the wait budget ends."""
+        question_id = record.question_id
         deadline = self._clock.monotonic() + wait_s
         started = self._clock.monotonic()
-        answer = await self._race(self._services.question.wait(record.question_id, deadline))
+        answer = None
+        try:
+            answer = await self._race(self._services.question.wait(question_id, deadline))
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
         waited = max(0.0, self._clock.monotonic() - started)
 
-        if answer is not None:
-            self._apply_answer(record, answer)
-        status = self._state.resolvable_state(record)
-        if status is None:
+        current = await self._get_question(question_id)
+        if current is None:
+            self._note_question_terminal(question_id)
             raise ToolFailure("unknown_question")
-        if status == "pending":
+        if current.state == "pending":
             structured = self._question_structured(
-                record, replay=replay, delivery="first", timeout_clamped=timeout_clamped
+                current, replay=replay, delivery="first", timeout_clamped=timeout_clamped
             )
             structured["waited_s"] = int(waited)
             return ToolResult(
                 text=(
-                    f"Pending. question_id {record.question_id}; the owner has not "
+                    f"Pending. question_id {current.question_id}; the owner has not "
                     "answered. Call ask_user with this question_id."
                 ),
                 structured=structured,
             )
-        return self._question_result(record, replay=replay, timeout_clamped=timeout_clamped)
-
-    def _apply_answer(self, record: QuestionRecord, answer: Answer) -> None:
-        """Write the owner's answer into the record; the first answer wins (§3.10)."""
-        raw_text = answer.text if isinstance(answer.text, str) else None
-        clean = (
-            text.sanitise(text.strip_sentinels(raw_text), max_chars=ANSWER_TEXT_MAX)
-            if raw_text
-            else None
+        delivery = (
+            answer.delivery if answer is not None else await self._claim_question(question_id)
         )
-        self._state.answer_question(
-            record,
-            text=clean or None,
-            choice_index=answer.choice_index,
-            choice_text=self._optional_text(answer.choice_text, max_chars=_OPTION_MAX),
+        self._note_question_terminal(question_id)
+        return self._question_result(
+            current, delivery=delivery, replay=replay, timeout_clamped=timeout_clamped
         )
 
     def _question_result(
-        self, record: QuestionRecord, *, replay: bool, timeout_clamped: bool
+        self,
+        record: QuestionRow,
+        *,
+        delivery: DeliveryStatus,
+        replay: bool,
+        timeout_clamped: bool,
     ) -> ToolResult:
         """Build an ``answered``/``expired`` question result (§3.7.4)."""
-        first = self._state.claim_delivery(record)
-        delivery = DeliveryStatus.first.value if first else DeliveryStatus.repeat.value
+        first = delivery is DeliveryStatus.first
+        delivery_value = delivery.value if isinstance(delivery, DeliveryStatus) else str(delivery)
         structured = self._question_structured(
-            record, replay=replay, delivery=delivery, timeout_clamped=timeout_clamped
+            record, replay=replay, delivery=delivery_value, timeout_clamped=timeout_clamped
         )
+        answer_text, choice_index, choice_text = self._answer_fields(record)
         if record.state == "answered":
-            if record.answer_choice is not None:
-                choice = record.answer_choice_text or f"option {record.answer_choice + 1}"
+            if choice_index is not None:
+                choice = choice_text or f"option {choice_index + 1}"
                 text_out = (
                     f"Answered. question_id {record.question_id}; the owner chose "
-                    f"{record.answer_choice + 1}: {_quote(choice)}."
+                    f"{choice_index + 1}: {_quote(choice)}."
                 )
             else:
+                quoted_text = answer_text or ""
                 text_out = (
                     f"Answered. question_id {record.question_id}; the owner replied: "
-                    f"{_quote(record.answer_text or '')}"
+                    f"{_quote(quoted_text)}"
                 )
-                if record.answer_text and len(record.answer_text) > _ANSWER_QUOTE:
+                if answer_text and len(answer_text) > _ANSWER_QUOTE:
                     text_out += " (truncated; full text in answer.text)"
                 text_out += "."
         else:
             text_out = f"Expired. question_id {record.question_id}; ask again."
+        if not first and record.state == "answered":
+            text_out += " Already reported; do not act twice."
         return ToolResult(text=text_out, structured=structured)
 
     def _question_structured(
         self,
-        record: QuestionRecord,
+        record: QuestionRow,
         *,
         replay: bool,
         delivery: str,
         timeout_clamped: bool,
     ) -> dict[str, Any]:
         """Assemble the ``structuredContent`` object of §3.7.4."""
+        answer_text, choice_index, choice_text = self._answer_fields(record)
         answered = record.state == "answered"
         answer = (
             {
-                "text": record.answer_text,
-                "choice_index": record.answer_choice,
-                "choice_text": record.answer_choice_text,
+                "text": answer_text,
+                "choice_index": choice_index,
+                "choice_text": choice_text,
             }
             if answered
             else None
@@ -1215,13 +1265,34 @@ class GatewayRuntime:
             "status": record.state,
             "question_id": record.question_id,
             "answer": answer,
-            "answered_at": _iso_or_none(record.answered_at),
-            "expires_at": _iso(record.expires_at),
-            "resolvable_until": _iso_or_none(self._state.resolvable_until(record)),
+            "answered_at": _iso_or_none(_dt(record.answered_at)),
+            "expires_at": _iso(_dt(record.expires_at)),
+            "resolvable_until": _iso_or_none(
+                self._resolvable_until(record.state, record.terminal_at)
+            ),
             "delivery": delivery,
             "replay": replay,
             "timeout_clamped": timeout_clamped,
         }
+
+    def _answer_fields(self, record: QuestionRow) -> tuple[str | None, int | None, str | None]:
+        """Return the sanitised owner answer fields read from the stored row."""
+        raw_text = record.answer_text
+        clean_text = (
+            text.sanitise(text.strip_sentinels(raw_text), max_chars=ANSWER_TEXT_MAX) or None
+            if raw_text
+            else None
+        )
+        choice_text = self._optional_text(record.answer_choice_text, max_chars=_OPTION_MAX)
+        return clean_text, record.answer_choice_index, choice_text
+
+    def _resolvable_until(self, state: str, terminal_at: int | None) -> datetime | None:
+        """Return ``terminal_at + approval_replay_window_s`` or ``None`` while pending."""
+        if state == "pending" or terminal_at is None:
+            return None
+        return datetime.fromtimestamp(
+            terminal_at + int(self._settings.approval_replay_window_s), UTC
+        )
 
     async def _send_file(self, args: _Args, *, _origin: Origin) -> ToolResult:
         """``send_file``: deliver one already-stored artifact (§3.7.5)."""
@@ -1418,6 +1489,34 @@ class GatewayRuntime:
                 continue
         return tuple(compiled)
 
+    def _remember_join_count(self, record: ApprovalRow) -> None:
+        """Cache the observed ``join_count`` for the audit row (L-6)."""
+        self._join_counts[record.approval_id] = int(record.join_count)
+
+    def _note_approval_created(self, approval_id: str) -> None:
+        """Count a newly created pending approval in the process-local volume hint."""
+        if approval_id not in self._counted_approvals:
+            self._counted_approvals.add(approval_id)
+            self._state.counters.approvals += 1
+
+    def _note_approval_terminal(self, approval_id: str) -> None:
+        """Release the pending-approval volume hint once the record is terminal."""
+        if approval_id in self._counted_approvals:
+            self._counted_approvals.discard(approval_id)
+            self._state.counters.approvals = max(0, self._state.counters.approvals - 1)
+
+    def _note_question_created(self, question_id: str) -> None:
+        """Count a newly created pending question in the process-local volume hint."""
+        if question_id not in self._counted_questions:
+            self._counted_questions.add(question_id)
+            self._state.counters.questions += 1
+
+    def _note_question_terminal(self, question_id: str) -> None:
+        """Release the pending-question volume hint once the record is terminal."""
+        if question_id in self._counted_questions:
+            self._counted_questions.discard(question_id)
+            self._state.counters.questions = max(0, self._state.counters.questions - 1)
+
     def _enforce_pending_cap(self, *, questions: bool = False) -> None:
         """Refuse a new record when the pending cap of §3.13 is reached."""
         counters = self._state.counters
@@ -1479,9 +1578,7 @@ class GatewayRuntime:
         approval_id = result.structured.get("approval_id")
         if isinstance(approval_id, str):
             refs["approval_id"] = approval_id
-            record = self._state.approvals.get(approval_id)
-            if record is not None:
-                refs["join_count"] = record.join_count
+            refs["join_count"] = self._join_counts.get(approval_id, 0)
         for key in ("question_id", "notification_id", "send_id"):
             value = result.structured.get(key)
             if isinstance(value, str):
@@ -1554,6 +1651,31 @@ def _effective_wait(timeout_s: int, margin_s: int) -> float:
     """
     clamped = min(240, max(5, int(timeout_s)))
     return float(max(2, clamped - int(margin_s)))
+
+
+def _with_task(origin: Origin, task_id: str | None) -> Origin:
+    """Return ``origin`` with the model's ``task_id`` display hint attached."""
+    if origin.task_id == task_id:
+        return origin
+    return replace(origin, task_id=task_id)
+
+
+def _tool_failure_for(exc: UnslothRemoteError) -> ToolFailure:
+    """Map a service/storage application error onto the frozen §3.14.2 failure."""
+    code = _mapped_code(exc.code)
+    retry_after_s = exc.retry_after_s
+    if code == "rate_limited" and retry_after_s is None:
+        retry_after_s = _JOINER_RETRY_S
+    return ToolFailure(
+        code,
+        retry_after_s=retry_after_s,
+        field_name=exc.field if code == "invalid_argument" else None,
+    )
+
+
+def _dt(epoch: int | None) -> datetime | None:
+    """Convert stored epoch seconds to an aware UTC datetime (``None`` passes through)."""
+    return None if epoch is None else datetime.fromtimestamp(int(epoch), UTC)
 
 
 def _mapped_code(error_code: str | None) -> str:
