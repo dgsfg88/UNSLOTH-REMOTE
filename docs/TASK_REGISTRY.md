@@ -90,6 +90,14 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-1/P8-2/P8-4 |
 | P8-6 | Acceptance audit against REQUIREMENTS_REVISED | orchestrator | todo | P8-1..P8-5 |
 
+## Workspace file ingress (new capability)
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P7-7 | ADR-004, INTERFACES and `media.workspace_roots` | architecture-engineer | in_progress | task in `docs/tasks/P7-7-workspace-contract.md` |
+| P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | todo | P7-7, P5-10 |
+| P7-9 | Lifecycle wiring + e2e for workspace ingress | architecture-engineer + QA | todo | P7-8 |
+
 ## Phase 5 — Media (parallel workstream)
 
 | ID | Task | Owner | Status | Evidence / depends on |
@@ -99,6 +107,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P5-8 | ArtifactEgressPort + uploader seam + send_file | media-engineer | done | commit `411ef8c`; TelegramFileUploader + lifecycle wiring = P5-8b |
 | P5-8b | TelegramFileUploader over Bot API | telegram-engineer | done | 397 Telegram tests; commit `1654721` |
 | P5-8c | Wire MediaStore + MediaArtifactEgress into Runtime | architecture-engineer | done | 77 lifecycle tests; commit `5349bf9` |
+| P5-10 | Workspace file resolver/ingest helper | media-engineer | done | 109 media tests; commit `6fc74c7`; roots config in P7-7 |
 | P5-2 | Telegram downloader | media-engineer | todo | P5-1, P3-1 |
 | P5-4 | Images/vision gate | media-engineer | todo | P5-2, P5-3 |
 | P5-5 | Audio/voice/transcription | media-engineer | todo | P5-2, P5-3 |
