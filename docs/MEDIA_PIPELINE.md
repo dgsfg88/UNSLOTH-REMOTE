@@ -1,8 +1,9 @@
 # Media Pipeline — Storage, Validation and Artifact Egress
 
-Status: **P5-1 / P5-3 / P5-8 foundation implemented**. P5-2 (Telegram
-downloader) and P5-4..P5-7 (image/audio/video/documents processing) are not
-implemented yet; see "Unsupported and optional" below for the exact boundary.
+Status: **P5-1 / P5-3 / P5-8 foundation and P5-10 workspace resolver
+implemented**. P5-2 (Telegram downloader) and P5-4..P5-7 (image/audio/video/
+documents processing) are not implemented yet; see "Unsupported and optional"
+below for the exact boundary.
 Normative controls: `docs/SECURITY.md` §8 (MC-01…MC-20), `docs/INTERFACES.md`
 §4.2.5/§4.2.9, §3.7.5 and `docs/THREAT_MODEL.md` TM-54…TM-61/MT-01…MT-18.
 
@@ -15,6 +16,7 @@ Normative controls: `docs/SECURITY.md` §8 (MC-01…MC-20), `docs/INTERFACES.md`
 | `src/unsloth_remote/media/storage.py` | Directory layout, private temp creation, containment checks, atomic commit, streaming hash/copy, usage accounting. |
 | `src/unsloth_remote/media/store.py` | `FileMediaStore` (`ports.MediaStore`) and `OpenEgressHandle` (`ports.EgressHandle`); metadata via the storage `media_files` repository. |
 | `src/unsloth_remote/media/egress.py` | `MediaArtifactEgress` (`ports.ArtifactEgressPort`), dedupe/reuse through `media_sends`, injected `TelegramFileUploader`. |
+| `src/unsloth_remote/media/workspace.py` | `WorkspaceFileIngress` (P5-10): safe resolver/ingest over configured workspace roots for the future `send_workspace_file` tool. |
 
 Media imports only `config`, `monitoring`, `storage`, `errors` and `ports`
 (§4.1.2). It **never imports `telegram`**; the upload seam is the injected
@@ -222,6 +224,115 @@ from the gateway (`mcp/tools`) to the uploader unchanged; no caption text is
 stored, logged or put in an event. `kind` is never derived from a model hint;
 `SendReceipt.kind` is the stored kind.
 
+## 6a. Workspace file ingress (`WorkspaceFileIngress`, P5-10)
+
+`WorkspaceFileIngress(roots: Sequence[Path], store: FileMediaStore,
+settings: Settings, owner_chat_id: int)` resolves one file from an
+owner-configured workspace root and stores it as an outgoing artifact
+(`direction="egress"`) through `FileMediaStore.save_artifact`. It has **no
+config dependency**: the caller passes `settings.media.workspace_roots` (P7-7)
+explicitly. No MCP tool or lifecycle wiring is included in this module.
+
+### Roots model and resolution
+
+- Roots are expanded (`~`), required to be absolute and free of `..`, and
+  compared case-insensitively via `os.path.normcase` + `os.path.commonpath`.
+  An empty root list fails at ingest with `workspace_root_not_configured`.
+- A **relative** path is accepted only when exactly one root is configured;
+  otherwise `workspace_path_ambiguous` (including two roots that contain the
+  same file). It is joined to the single root and containment-verified.
+- An **absolute** path is accepted only inside a configured root. With nested
+  roots the most specific (longest) root is selected deterministically. Missing
+  root directories are checked at ingest time (`workspace_path_not_found`).
+- Syntax is validated **before any filesystem call** (MC-05): empty, NUL,
+  control characters, UNC (`\\`, `//`) and device namespaces (`\\?\`, `\\.\`),
+  alternate data streams (`:` outside an absolute Windows drive prefix),
+  drive-relative forms (`C:foo`), `..` components, Windows reserved device
+  names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`, including `.ext`
+  forms) and root-relative Windows paths are refused with
+  `workspace_path_outside_root`. A Windows drive path on POSIX is also
+  refused.
+- Every component **below** the configured root is checked with `lstat` for
+  symlink/junction/reparse points (`workspace_path_symlink`); the target is
+  additionally re-checked with `realpath` containment. A root that is itself a
+  symlink is owner-configured and resolved by `realpath`; components beneath
+  it may not be links.
+- The target must be a regular file (`workspace_path_not_regular` for
+  directories, devices, FIFOs/sockets, hard links with `st_nlink > 1`, or a
+  file whose length changes between `lstat`/`fstat`/read).
+
+### Single-descriptor read, validation and limits
+
+1. `lstat` the target, then open **once** with
+   `O_RDONLY | O_BINARY | O_NOFOLLOW` (where available).
+2. `fstat` the same descriptor: re-check type/reparse, compare `st_dev`/
+   `st_ino` with the `lstat`, re-check `st_nlink` and the size cap.
+3. Read the bytes once in 64 KiB chunks with a hard cap, aborting immediately
+   when exceeded; a length disagreement with `fstat` is refused.
+4. Detect MIME with the existing magic-byte validator
+   (`detect_mime_bytes(..., settings=settings.media, size_limit=cap)`), so the
+   normal allowlist, denied extensions, ZIP/OOXML central-directory checks and
+   text/JSON rules apply unchanged.
+5. Call `store.save_artifact(bytes, owner_chat_id=..., direction="egress",
+   declared_name=..., declared_mime=...)`, which revalidates, stages, hashes,
+   enforces `media.quota_bytes` and commits atomically. `declared_name` defaults
+   to the target basename and remains display metadata only; `declared_mime` is
+   stored as untrusted metadata.
+
+Effective workspace byte cap:
+`min(media.max_upload_bytes, gateway.max_artifact_bytes,
+TELEGRAM_BOT_API_UPLOAD_LIMIT_BYTES)` (`effective_limit_bytes()`), so a file
+that could never be sent is refused early with `media_too_large`. Text/JSON
+files are additionally bounded by `media.max_text_bytes`; ZIP/OOXML by the
+MC-08 limits; stored size by `media.quota_bytes`.
+
+### Error codes
+
+| Code | Meaning |
+| --- | --- |
+| `workspace_root_not_configured` | No roots passed to the resolver. |
+| `workspace_path_ambiguous` | Relative path supplied with zero or more than one root. |
+| `workspace_path_outside_root` | Illegal path shape (syntax list above) or a path outside every configured root (lexical or `realpath`). |
+| `workspace_path_symlink` | A component below the root, or the target, is a symlink, junction or reparse point. |
+| `workspace_path_not_found` | Target (or its root) is missing or unreadable. |
+| `workspace_path_not_regular` | Directory, device, FIFO/socket, hard-linked file, or file changed during the read. |
+| `media_too_large` | Above the effective workspace cap or `media.max_text_bytes`. |
+| `media_type_rejected` / `media_quarantined` | Magic-byte validator refusal (unknown/executable/HTML/SVG/denied extension/corrupt container). |
+| `media_quota_exceeded` / `media_disk_full` | Raised by `save_artifact` from the store pipeline. |
+
+All error messages, `user_message` and `context` are fixed strings with **no
+path, filename or body**. The only success log is `media.workspace_ingested`
+(`artifact_id`, `size_bytes`, `detected_mime`); rejections are not logged with
+path data. No shell, subprocess or archive extraction is used.
+
+### Tool/lifecycle seam (not wired here)
+
+A future `send_workspace_file` tool needs, outside `media/**`:
+
+1. `config.py` (P7-7): `media.workspace_roots: list[Path]` (already validated,
+   absolute, no `..`).
+2. `mcp/services.py`: a new field on `GatewayServices` (e.g. a structural
+   `WorkspaceIngressPort` protocol exposing `async ingest(path, *,
+   declared_name=None, declared_mime=None) -> MediaRecord`) alongside the
+   existing `owner_chat_id`, `artifact`, etc.; `WorkspaceFileIngress`
+   satisfies it structurally.
+3. `lifecycle.py` `_start_gateway()` (where `GatewayServices(...)` is built):
+   construct one `WorkspaceFileIngress(roots=settings.media.workspace_roots,
+   store=self._media_store, settings=self._settings,
+   owner_chat_id=self._owner_chat_id())` and pass it in; the tool then calls
+   `ingest` followed by `services.artifact.send(record.artifact_id,
+   services.owner_chat_id, caption, deadline_s)` (same egress path as
+   `send_file`, sharing dedupe/rate limits/audit).
+4. `errors.py`/INTERFACES §3.14.2 error registry rows for the new
+   `workspace_*` codes (owned by architecture/security; until added,
+   `UnslothRemoteError` accepts the codes but renders the generic fallback
+   `user_message`). The tool layer owns `retryable`/`retry_after_s` mapping.
+
+Residual: the `lstat`→open TOCTOU window is bounded by `O_NOFOLLOW`, the
+`st_dev`/`st_ino` match and the size re-check (same accepted risk as MC-05 /
+AR-1). Hard-link detection depends on `st_nlink`; filesystems that do not
+report it reliably rely on the owner-only workspace ACL (MC-17).
+
 ## 7. Cleanup and retention (`FileMediaStore.sweep(now)`)
 
 Order:
@@ -261,14 +372,25 @@ artifact files and temp files in `deleted`/`freed_bytes`.
 - `media.storage`: `MediaLayout`, `resolve_contained`, `create_private_temp`,
   `atomic_copy_into_place`, `hash_stream`, `iter_regular_files`,
   `directory_usage`, `validate_artifact_id`, `is_link_or_reparse`.
+- `WorkspaceFileIngress(roots, store, settings, owner_chat_id)`
+  - `async ingest(path, *, declared_name=None, declared_mime=None) -> MediaRecord`;
+  - helper: `effective_limit_bytes()`.
 
 Error codes emitted by media: `media_too_large`, `media_type_rejected`,
 `media_quarantined`, `media_quota_exceeded`, `media_disk_full`,
 `artifact_missing`, `artifact_not_ready`, `artifact_too_large`,
-`artifact_checksum_mismatch`, `invalid_argument`.
+`artifact_checksum_mismatch`, `invalid_argument`,
+`workspace_root_not_configured`, `workspace_path_not_found`,
+`workspace_path_outside_root`, `workspace_path_ambiguous`,
+`workspace_path_not_regular`, `workspace_path_symlink`.
 
 ## 9. Unsupported, conditional and known limitations
 
+- **Workspace resolver has no MCP tool or lifecycle wiring yet (P5-10).**
+  `WorkspaceFileIngress` is implemented and tested with explicit roots; the
+  seventh `send_workspace_file` tool, `GatewayServices` field, lifecycle
+  construction, `media.workspace_roots` config (P7-7) and INTERFACES/error
+  registry rows are owned by other paths and listed in §6a.
 - **No image processing / vision (P5-4).** No decoding, resizing, thumbnailing,
   EXIF stripping or navigation of Studio vision capabilities. PNG/GIF header
   pixel caps are enforced, but pixel content is never decoded. Animated GIFs are
@@ -347,10 +469,20 @@ Suites:
   dedupe same `send_id`/one upload, failed retry reuses `send_id`, Telegram
   rejection/exception receipts, no-repository path, disallowed stored MIME,
   upload-limit combination, media does not import telegram/execute input.
+- `tests/unit/media/test_workspace.py` — P5-10 resolver: absolute/relative
+  paths, multiple/nested/missing roots, ambiguity, traversal/outside root,
+  illegal shapes (NUL, UNC/device, ADS, drive-relative, reserved device
+  names), missing/directory, symlink file/directory, Windows junction,
+  hardlink, oversize upload and gateway cap, magic-byte MIME (wrong magic,
+  PE, denied extension, corrupt PNG), untrusted declared metadata, quota,
+  single descriptor with `O_NOFOLLOW`, no path/body in logs or errors, SHA/size.
 - `tests/integration/media/test_media_integration.py` — SQLite repository +
   `FileMediaStore` + `MediaArtifactEgress` + fake uploader end-to-end,
   dedupe surviving database reopen, ZIP bomb leaves no rows/files, owner
   isolation, TTL with reference hold.
+- `tests/integration/media/test_workspace_integration.py` — workspace ingest →
+  egress send end-to-end with fake uploader, owner scoping, bytes/filename/MIME
+  round-trip.
 
 Commands and recorded results are in the task report / `docs/TASK_REGISTRY.md`
 (updated by the orchestrator).

@@ -21,6 +21,12 @@ __all__ = [
     "media_quota_exceeded",
     "media_too_large",
     "media_type_rejected",
+    "workspace_path_ambiguous",
+    "workspace_path_not_found",
+    "workspace_path_not_regular",
+    "workspace_path_outside_root",
+    "workspace_path_symlink",
+    "workspace_root_not_configured",
 ]
 
 
@@ -90,4 +96,52 @@ def invalid_artifact_id() -> UnslothRemoteError:
         message="artifact_id does not match the frozen schema",
         field="artifact_id",
         context={"constraint": "must be an art_ identifier"},
+    )
+
+
+def workspace_root_not_configured() -> UnslothRemoteError:
+    """Build the terminal ``workspace_root_not_configured`` error (P5-10)."""
+    return UnslothRemoteError(
+        "workspace_root_not_configured",
+        message="no workspace roots are configured",
+    )
+
+
+def workspace_path_not_found() -> UnslothRemoteError:
+    """Build the terminal ``workspace_path_not_found`` error (never echoes a path)."""
+    return UnslothRemoteError(
+        "workspace_path_not_found",
+        message="workspace file is missing or unreadable",
+    )
+
+
+def workspace_path_outside_root() -> UnslothRemoteError:
+    """Build the terminal ``workspace_path_outside_root`` error (never echoes a path)."""
+    return UnslothRemoteError(
+        "workspace_path_outside_root",
+        message="workspace path is outside the configured roots or not permitted",
+    )
+
+
+def workspace_path_ambiguous() -> UnslothRemoteError:
+    """Build the terminal ``workspace_path_ambiguous`` error for relative multi-root paths."""
+    return UnslothRemoteError(
+        "workspace_path_ambiguous",
+        message="relative workspace path needs exactly one configured root",
+    )
+
+
+def workspace_path_not_regular() -> UnslothRemoteError:
+    """Build the terminal ``workspace_path_not_regular`` error (directory/device/hardlink)."""
+    return UnslothRemoteError(
+        "workspace_path_not_regular",
+        message="workspace path is not a single-link regular file",
+    )
+
+
+def workspace_path_symlink() -> UnslothRemoteError:
+    """Build the terminal ``workspace_path_symlink`` error for a symlink/junction/reparse point."""
+    return UnslothRemoteError(
+        "workspace_path_symlink",
+        message="workspace path traverses or names a symlink, junction or reparse point",
     )

@@ -14,6 +14,9 @@ Public surface:
   sanitisation and central-directory-only ZIP safety.
 * :mod:`unsloth_remote.media.storage` — layout, atomic writes, containment and
   hashing primitives.
+* :class:`~unsloth_remote.media.workspace.WorkspaceFileIngress` — safe
+  workspace-root resolver/ingest helper for the future ``send_workspace_file``
+  tool (P5-10).
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from unsloth_remote.media.validators import (
     sanitize_filename,
     validate_egress_mime,
 )
+from unsloth_remote.media.workspace import WorkspaceFileIngress
 
 __all__ = [
     "ALLOWED_INGEST_MIME",
@@ -52,6 +56,7 @@ __all__ = [
     "FileMediaStore",
     "MediaArtifactEgress",
     "OpenEgressHandle",
+    "WorkspaceFileIngress",
     "ZipInspection",
     "detect_media_type",
     "detect_mime_bytes",
