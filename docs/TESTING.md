@@ -137,6 +137,22 @@ is marked `slow` because it naturally waits out the real 2 s minimum wait budget
 Live Studio registration/chat remains an owner-run step (P7-4b); results are
 recorded in `docs/TEST_REPORT.md` (P7-5 section).
 
+## Closure suites (P7-6)
+
+`tests/e2e/journey/test_journey_closure.py` drives the real loopback gateway/storage
+services for pending fallback + resume, expiry-window audits (both wait and resume
+paths), restart/rehydration, live revocation and double-tap safety.
+`tests/e2e/mcp/test_gateway_rotation.py` proves the previous token's grace window and
+the `401` at/after it, `rotation_grace_s = 0`, audit ids and snapshot isolation on the
+real listener. `tests/integration/core/test_rotation_closure.py` starts the real
+`Runtime` over SQLite with only the Telegram transport faked for startup emergency
+revocation. Two strict-xfail sentinels record production defects **P7-6 D-1**
+(startup revocation writes no per-record expiry audit rows) and **D-2**
+(`QuestionService.revoke` does not wake a blocked `ask_user` latch); remove the
+markers when the owners fix them. New slow tests (`pending_fallback`,
+`expiry_observed_by_blocking_wait`) wait out the real 2 s minimum budget and carry
+`@pytest.mark.slow`.
+
 ## Coverage policy
 
 - Coverage is evidence, not a goal: do not chase 100 % (`docs/tasks/P2-6.md`).

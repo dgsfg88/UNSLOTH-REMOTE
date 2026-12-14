@@ -574,3 +574,161 @@ well under a second (real listener startup included).
 - `tests/e2e/journey/test_journey_approvals.py` (new)
 - `docs/TEST_REPORT.md` (this P7-5 section)
 - `docs/TESTING.md` (journey suite evidence section)
+
+---
+
+# Test Report — P7-6 Timeout, pending, restart and token-rotation closure
+
+- Date: 2026-12-14
+- Task: P7-6 (`docs/tasks/P7-6-closure.md`)
+- Owner: `qa-engineer`
+- Scope: close the remaining Phase 7 failure-path obligations at **lifecycle/server**
+  level (pending fallback, expiry window, restart/rehydration, token rotation/revocation
+  and no double execution) once, reusing existing coverage with citations.
+- New tests: 13 (`11 passed`, `2 strict xfailed` defect sentinels) across
+  `tests/e2e/journey/test_journey_closure.py` (8), `tests/e2e/mcp/test_gateway_rotation.py`
+  (3) and `tests/integration/core/test_rotation_closure.py` (2).
+- No `src/**`, existing test, other doc, `pyproject.toml` or `.opencode/**` edit.
+  No real Telegram/Studio/credential/network; the gateway tokens are the P4-10 fixtures
+  assembled from the `urg_` prefix constant.
+
+## Verdict
+
+All P7-6 obligations are executable at the lifecycle/server level. **Two production
+defects were found and reported below as strict-xfail tests**; the rest of the task gate
+is green. One **pre-existing environment-dependent failure** in an existing core test is
+recorded as E-1 (reproduced standalone, unrelated to the P7-6 changes).
+
+## Coverage table — new vs already proven
+
+| Required case | New P7-6 tests | Already proven (cited) |
+| --- | --- | --- |
+| 1. Pending fallback: budget ends → `pending` + id; resume via `wait_for_approval` / `ask_user(question_id)` on the same record; no second card; decision/answer once | `test_journey_closure.py::test_pending_fallback_resumes_approval_and_question_on_the_same_record` (real 2 s budgets on both kinds, real SQLite, real listener; one card each; `delivery: first` then `repeat`; one request + one decided/answered audit each) | `test_journey_approvals.py::test_scenario_6_short_timeout_pending_then_expiry_then_new_card` (budget-end pending path); `tests/e2e/mcp/test_gateway_approvals.py::test_request_approval_returns_pending_at_the_budget_and_resumes`, `test_ask_user_pending_then_resumes_with_the_question_id` (server listener + fake ports); `tests/integration/mcp/test_storage_backed_tools.py::test_a_new_runtime_over_the_same_database_resolves_pending_ids` |
+| 2. Expiry window: lazy timeout via blocking wait and via `get` + `claim_delivery` writes exactly one audit (P7-5b); past `terminal_at + approval_replay_window_s` → `unknown_*`; identical request after expiry → new id/card (P7-4e) | `test_journey_closure.py::test_expiry_window_audits_once_turns_unknown_and_allows_a_new_card` (both kinds, lazy resume path, exactly one expired audit, `unknown_*` byte-identical to stranger after window, fresh id/card after expiry); `test_expiry_observed_by_blocking_wait_audits_once_for_both_kinds` (real blocked waits, one expiry audit each, repeats quiet) | `tests/integration/security/test_approval_service.py::test_expiry_observed_by_blocking_wait_audits_exactly_once`, `test_expiry_observed_by_get_and_claim_delivery_audits_exactly_once`; `tests/integration/security/test_question_service.py::test_expiry_is_lazy_and_audited_once_on_first_claim`, `test_an_expired_question_becomes_unknown_after_the_window`; `tests/e2e/journey/test_journey_approvals.py::test_scenario_6_...` (P7-4e fresh id/card inside window); `tests/e2e/mcp/test_gateway_approvals.py::test_an_expired_approval_is_reported_then_forgotten_after_the_window`, `test_a_question_expires_then_becomes_unknown` |
+| 3. Restart/rehydration: pending approval survives gateway/runtime restart over same SQLite; no card re-sent; decision before/while new runtime waits delivered; due rows expired and unsent cards fail closed; durable counts survive (P7-4f/g) | `test_journey_closure.py::test_restart_rehydration_fails_closed_due_and_unsent_cards_without_resend` (approval + question survive; one answer before the new wait, one decision while it waits; due `timeout` rows and `failed`-card `undeliverable` rows failed closed by rehydrate; zero second-runtime cards; durable `pending_count`/`created_since` visible while process counters are 0) | `test_journey_approvals.py::test_scenario_7_restart_resumes_pending_approval_without_resent_card`; `tests/integration/mcp/test_storage_backed_tools.py::test_a_new_runtime_over_the_same_database_resolves_pending_ids`, `test_pending_caps_count_durable_rows_after_a_restart`, `test_out_of_band_decision_and_restart_do_not_reset_the_card_budget`; `tests/integration/security/test_approval_service.py::test_a_pending_decision_survives_a_restart`, `test_a_decision_made_before_the_restart_is_readable_after_it`, `test_rehydrate_expires_due_and_undeliverable_rows`, `test_durable_counts_are_visible_to_a_fresh_service_after_restart`; `tests/integration/security/test_question_service.py::test_a_pending_question_survives_a_restart`, `test_an_answer_made_before_the_restart_is_readable_after_it`, `test_durable_counts_are_visible_to_a_fresh_service_after_restart` |
+| 4a. Token rotation: `gateway.token_previous` accepted inside `rotation_grace_s`, rejected after (server-level); old token uniform `401`; ids not values | `test_gateway_rotation.py::test_previous_token_is_accepted_inside_grace_and_rejected_after_it` (real listener + real HTTP; accepted at 599 s, rejected at 600 s with `{"error":"unauthorized"}` identical to wrong/missing; audit hook fields carry `token_id`, logs/output carry no token value); `test_zero_grace_never_accepts_the_previous_generation` (server-level grace 0) | `tests/e2e/mcp/test_gateway_transport.py::test_the_current_token_is_accepted_and_rotates_with_a_grace_window`, `test_a_hot_rotation_accepts_both_generations_then_drops_the_old_one`, `test_missing_malformed_wrong_and_retired_tokens_share_one_401_body`, `test_a_401_is_audited_by_token_id_and_never_by_value`, `test_a_wrong_scheme_on_the_real_listener_is_a_byte_identical_401`; `tests/unit/mcp/test_auth.py::test_rotation_grace_zero_revokes_immediately`, `test_rotate_demotes_the_old_token_and_audits_ids_only`, `test_failure_audit_reports_the_presented_id_and_no_secret` |
+| 4b. `rotation_grace_s = 0`: startup expires every pending approval/question with `token_rotated`; wakes blocked callers with `expired`; audits once; no card remains answerable | `test_rotation_closure.py::test_startup_with_zero_grace_expires_both_kinds_and_old_cards_cannot_answer` (real `Runtime` over SQLite; both kinds expired before `telegram` step; stale `decide`/`answer` change nothing); `test_journey_closure.py::test_revoke_pending_wakes_a_blocked_approval_and_a_stale_tap_changes_nothing` (live approval wake, one expiry audit, stale tap rejected); `test_revoke_pending_expires_a_pending_question_and_a_stale_answer_changes_nothing`; **strict xfail** `test_startup_emergency_revocation_audits_each_expired_record_once` (D-1); **strict xfail** `test_revoke_pending_wakes_a_blocked_question_with_expired` (D-2) | `tests/integration/core/test_lifecycle_flow.py::test_revocation_at_startup_expires_pending_records_before_events` (approval only, before events); `tests/integration/mcp/test_storage_backed_tools.py::test_revoke_pending_expires_records_through_the_services` (live revoke counts/counters); `tests/integration/security/test_approval_service.py::test_revocation_expires_pending_records_and_wakes_waiters`, `test_revoked_expiry_is_not_re_audited_on_first_delivery`; `tests/integration/security/test_question_service.py::test_revocation_expires_a_pending_question`; `tests/unit/storage/test_backup_and_reconcile.py::test_revocation_mode_expires_everything_pending` |
+| 4c. Second runtime over rotated secret file sees new token while first keeps snapshot (§4.5.5) | `test_gateway_rotation.py::test_two_listener_snapshots_do_not_hot_reload_each_other` (two real listeners from two `Settings` snapshots: new token rejected on first, old token rejected on second, each byte-identical 401) | `tests/unit/core/test_lifecycle.py::test_a_rotated_secret_needs_a_new_runtime`, `test_build_secret_provider_reads_the_file_again` (real secret file/provider; first snapshot unchanged, distinct providers) |
+| 5. No double execution: second tap/decision acknowledged without change; one audit row per transition; repeated calls no duplicate card/notification | `test_journey_closure.py::test_second_tap_and_repeated_calls_change_nothing_and_audit_once` (double decide + double answer keep the first outcome; exactly one decided/answered + one `callback_rejected`; replay/resume returns the same record; one card each; deduped notify sends once) | `tests/integration/security/test_approval_service.py::test_second_decision_is_ignored_and_changes_nothing`, `test_denied_decision_is_reported_and_audited`; `tests/integration/security/test_question_service.py::test_first_answer_wins_and_later_answers_are_discarded`; `tests/integration/mcp/test_storage_backed_tools.py::test_open_joined_and_replayed_use_the_same_storage_record`, `test_joiner_cap_returns_rate_limited_and_leaves_the_record_untouched`; `tests/e2e/journey/test_journey_approvals.py::test_scenario_2_...`, `test_scenario_3_...`; `tests/e2e/journey/test_journey_messaging.py::test_scenario_1_...`, `test_scenario_5_...`; `tests/e2e/mcp/test_gateway_approvals.py::test_a_double_click_changes_nothing_and_is_reported_as_a_repeat`, `test_a_stale_answer_changes_nothing_because_the_first_answer_wins`, `test_a_repeated_request_replays_the_same_record_without_a_second_card` |
+
+## Commands and results (exact)
+
+```text
+.\.venv\Scripts\python.exe -m pytest tests/e2e -q
+124 passed, 1 xfailed in 41.51s
+# XFAIL test_revoke_pending_wakes_a_blocked_question_with_expired (D-2)
+
+.\.venv\Scripts\python.exe -m pytest tests/integration/core tests/integration/security -q
+1 failed, 126 passed, 1 xfailed in 13.60s
+# failed: tests/integration/core/test_lifecycle_flow.py::test_main_maps_a_real_startup_failure_to_exit_one (E-1, pre-existing)
+# xfailed: tests/integration/core/test_rotation_closure.py::test_startup_emergency_revocation_audits_each_expired_record_once (D-1)
+
+.\.venv\Scripts\python.exe -m pytest tests/integration/core tests/integration/security -q --deselect tests/integration/core/test_lifecycle_flow.py::test_main_maps_a_real_startup_failure_to_exit_one
+126 passed, 1 deselected, 1 xfailed in 13.65s
+
+.\.venv\Scripts\python.exe -m pytest tests/e2e/journey/test_journey_closure.py tests/e2e/mcp/test_gateway_rotation.py tests/integration/core/test_rotation_closure.py -q
+XFAIL tests/e2e/journey/test_journey_closure.py::test_revoke_pending_wakes_a_blocked_question_with_expired - P7-6 D-2
+XFAIL tests/integration/core/test_rotation_closure.py::test_startup_emergency_revocation_audits_each_expired_record_once - P7-6 D-1
+11 passed, 2 xfailed in 9.24s
+
+.\.venv\Scripts\python.exe -m ruff check tests/e2e tests/integration
+All checks passed!
+
+.\.venv\Scripts\python.exe -m ruff format --check tests/e2e tests/integration
+44 files already formatted
+```
+
+New slow tests (~2 s each, marked `@pytest.mark.slow`):
+`test_pending_fallback_resumes_approval_and_question_on_the_same_record` and
+`test_expiry_observed_by_blocking_wait_audits_once_for_both_kinds` (the pre-existing
+`test_scenario_6` is also slow). No flaky test observed in the runs above.
+
+## Defects
+
+### P7-6 D-1 — startup emergency revocation writes no per-record expiry audit rows
+
+- **Owner:** `architecture-engineer` (lifecycle/reconcile seam) with `security-engineer`
+  (audit contract). File evidence: `src/unsloth_remote/lifecycle.py::_reconcile` /
+  `_rehydrate_records`, `src/unsloth_remote/storage/reconcile.py`.
+- **Severity:** medium (audit completeness, H-3 / TM-81 gate: "audit has
+  `gateway.token_revoked` plus one row per expired record").
+- **Observed:** with `gateway.rotation_grace_s = 0`, `Runtime.start()` expires the pending
+  approval and question with `expired_reason = token_rotated` during the storage
+  `reconcile` pass (step 5), **before** the services are constructed. The later
+  `ApprovalService.revoke()` / `QuestionService.revoke()` in `_rehydrate_records` find
+  no pending rows, so they expire nothing and audit nothing. The audit table contains
+  zero `gateway.approval.expired` / `gateway.question.expired` rows, and no
+  `gateway.token_revoked` audit/event is emitted at startup.
+- **Minimal reproduction:** seed one pending approval and one pending question in
+  SQLite, start `Runtime` with `rotation_grace_s = 0` (Telegram transport faked or
+  gateway enabled), then query `database.audit.pending_export()` — result is empty.
+  Reproduced by the strict-xfail test
+  `tests/integration/core/test_rotation_closure.py::test_startup_emergency_revocation_audits_each_expired_record_once`.
+- **Suggested fix (owner):** perform the revocation/audit in one place before the
+  listener opens (either service-level revoke before/at reconcile with an audit sink, or
+  have reconcile leave pending rows for the service revoke when services are wired and
+  audit the reconcile report otherwise), and emit/audit `gateway.token_revoked` with
+  `old_token_id` (id only). Remove the strict-xfail marker when fixed.
+
+### P7-6 D-2 — `QuestionService.revoke` does not wake a blocked `ask_user` latch
+
+- **Owner:** `security-engineer` (`src/unsloth_remote/security/questions.py`).
+- **Severity:** medium (H-3/TM-89: a blocked caller must receive `expired`; currently it
+  stays blocked until its own timeout budget, e.g. up to 115 s with `timeout_s = 120`).
+- **Observed:** `QuestionService.revoke()` expires the row with `token_rotated` and
+  writes one `gateway.question.expired` audit row, but unlike
+  `ApprovalService.revoke()` it never calls `self._latch.resolve(...)`. A blocked
+  `ask_user` waiting on `SingleResolutionLatch` is therefore not woken; it only returns
+  `Expired.` after its wall-clock wait budget ends.
+- **Minimal reproduction:** open the journey harness, call
+  `ask_user(question="...", timeout_s=120)`, wait for the card and
+  `h.latch.pending >= 1`, call `h.runtime.revoke_pending()`; the row is expired
+  `token_rotated` and the audit row exists, but the MCP call does not return within 1 s.
+  Reproduced by the strict-xfail test
+  `tests/e2e/journey/test_journey_closure.py::test_revoke_pending_wakes_a_blocked_question_with_expired`.
+  The approval counterpart returns `expired` immediately in
+  `test_revoke_pending_wakes_a_blocked_approval_and_a_stale_tap_changes_nothing`.
+- **Suggested fix (owner):** wake the question latch on revoke (as `ApprovalService`
+  does) and add the regression assertion to the strict-xfail test (remove the marker).
+
+### E-1 — pre-existing core test fails when a local ignored `secrets/secrets.env` exists
+
+- **Owner:** `architecture-engineer` (existing test owner; QA cannot edit existing
+  tests outside the P7-6 new-test scope).
+- **Observed:** `.\.venv\Scripts\python.exe -m pytest tests/integration/core tests/integration/security -q`
+  fails only `test_lifecycle_flow.py::test_main_maps_a_real_startup_failure_to_exit_one`:
+  it expects `startup failed (storage_unavailable)` but gets `config_invalid`.
+- **Cause (reproduced):** the workstation has a git-ignored local `secrets/secrets.env`
+  configured with the three secrets. The test builds `Settings(...)` with the default
+  relative `security.secret_file`; `main(settings)` constructs `Runtime` with cwd = repo
+  root, so `_reject_unloaded_secret_file` refuses the existing unread file before
+  storage opens. Running the same test from a directory without `secrets/secrets.env`
+  passes (`1 passed in 0.07s`). Not caused by any P7-6 file (`git status` shows only the
+  three new test files).
+- **Suggested fix (owner):** give the test settings an explicit `security.secret_file`
+  under `tmp_path` (or run with `Runtime(cwd=tmp_path)`), so a developer's local ignored
+  secret file cannot turn a storage failure test into a config failure.
+
+## Limitations and gaps
+
+1. Live Studio registration/model chat and real Telegram Bot API remain owner-run; only
+   mocked Telegram seams and real loopback MCP/SQLite are exercised.
+2. The two strict-xfail sentinels keep D-1/D-2 visible while leaving the gate green;
+   when an owner fixes a defect the strict marker turns into XPASS and must be removed
+   with the regression assertion retained.
+3. `GatewayRuntime.revoke_pending()` is not called by the lifecycle at startup; startup
+   revocation currently runs in storage reconcile plus the (empty) service revoke, which
+   is the root of D-1.
+4. P7-4e fingerprint semantics for `timeout`/`undeliverable`/`token_rotated` are cited
+   from the storage unit additions and scenario 6; P7-6 adds the server-level
+   after-window fresh-card check, not a new storage unit matrix.
+5. Full repository gate/coverage (`pytest`, `--cov`, `mypy`) is not run in this task;
+   the P7-6 gate is the four commands above and milestone/P8-1 owns the rest.
+
+## Files changed
+
+- `tests/e2e/journey/test_journey_closure.py` (new)
+- `tests/e2e/mcp/test_gateway_rotation.py` (new)
+- `tests/integration/core/test_rotation_closure.py` (new)
+- `docs/TEST_REPORT.md` (this P7-6 section)
+- `docs/TESTING.md` (closure suite evidence section)
