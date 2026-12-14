@@ -411,3 +411,166 @@ No other functional defect was found.
    against the real Telegram ports.
 3. P7-4: after registering the gateway in Studio, repeat `test_gateway_discovery.py`'s
    probe timing from Studio's own client to confirm the 8 s budget on the real path.
+
+---
+
+# Test Report — P7-5 End-to-end Studio-agent journey
+
+- Date: 2026-12-14
+- Task: P7-5 (`docs/tasks/P7-5-e2e.md`)
+- Owner: `qa-engineer`
+- Scope: the primary Studio-agent journey proved through a **real MCP client**, a
+  **real loopback gateway**, real storage-backed services and the real media
+  store/egress; only the three Telegram seams are recording fakes.
+- Suite: `tests/e2e/journey/**` (8 passed) + this report. No `src/**` edit.
+- Environment: Windows (`win32`), CPython 3.13.12, pytest 8.4.2, ruff 0.17.7, project
+  venv `.venv`, MCP SDK `mcp` 2.3.0 (`mcp-types` 2.3.0), `httpx2` 2.18.1, uvicorn 56.0.
+  No real Telegram/Studio/GPU, no credential, no external network. The gateway token is
+  the P4-10 fixture assembled from the public `urg_` prefix constant.
+
+## Verdict
+
+**P7-5 journey acceptance: PASS.** All eight required scenarios are executable and
+green against a real `mcp.client.streamable_http` + `ClientSession` client, a real
+`GatewayServer` on an ephemeral `127.0.0.1` port, real `ApprovalService` /
+`QuestionService` / `AuditTrail` over a temporary SQLite database, and the real
+`FileMediaStore` + `MediaArtifactEgress`; the fake `CardSender` /
+`NotificationPort` / `TelegramFileUploader` record every attempted delivery and show
+that no Telegram-side send occurs in the refusal paths. One production audit gap was
+found (**D-1**) and is reported below without modifying source. Live verification with
+a real Studio model chat remains **owner-run** (P7-4b helper); this task proves the
+gateway/services/media side of that call path.
+
+## Harness
+
+`tests/e2e/journey/journey_support.py` (`open_journey`, `journey_session`) wires:
+
+- a temporary `Settings` tree under `tmp_path`, a real `Database.open` (SQLite + the
+  real repositories, `backup=False`, `integrity="quick"`), a real `FileMediaStore`
+  and `MediaArtifactEgress` with `database.media`;
+- real `SingleResolutionLatch`, `AuditTrail`, `ApprovalService`, `QuestionService`;
+- a real `GatewayStatusProvider`, `GatewayServices`, `GatewayRuntime` and
+  `GatewayServer` (`host="127.0.0.1"`, `port=0`), with the gateway token and settings
+  from the P4-10 fixture;
+- recording fakes for **only** the Telegram seams: `RecordingCardSender` (captures
+  rendered approval/question cards and returns synthetic Telegram message ids),
+  `FakeNotificationPort` (reused from `gateway_support`), and `RecordingUploader`
+  (reads the verified `EgressHandle`, checks it has no `path` attribute, and records
+  chat id, filename, MIME, caption, bytes, size and SHA-256);
+- a real official MCP `ClientSession` over `streamable_http_client` and a real
+  `httpx2.AsyncClient` with the bearer header (`journey_session`).
+
+`capture_product_logs` captures product/server logs at DEBUG while muting the
+in-process fake MCP client's transport loggers (`mcp.client`, `httpx2`,
+`httpcore2`), whose SDK debug echo includes outbound JSON-RPC arguments and is not
+product output.
+
+## Scenarios → tests
+
+| Required scenario | Test (`tests/e2e/journey/`) | Evidence |
+| --- | --- | --- |
+| 1. `notify_user` delivered/queued once, exact sanitised text, no token/body in logs | `test_journey_messaging.py::test_scenario_1_notify_user_delivers_sanitised_text_once_without_log_leaks` | Real MCP call returns `delivered` + `ntf_…`; control character stripped (`\x07`) and NFC/trim applied; same `dedupe_key` returns the same id with a single port request; fake port sees exact text, owner chat, level, task id, dedupe key; product/server logs (DEBUG) and stdout/stderr contain neither the gateway token nor the message canary |
+| 2. Approval blocks, card captured, concurrent `ApprovalService.decide` resolves approved, first/repeat delivery, audit once | `test_journey_approvals.py::test_scenario_2_request_approval_blocks_then_approved_first_and_repeat` | Call blocks in the real service; card captured with stored row `pending` and matching card digest/fingerprint; `decide` from a concurrent task wakes it; result `approved` + `delivery: first`; second `wait_for_approval` returns `approved` + `delivery: repeat` + replay with the double-action warning; row `delivery_count == 2`; one card; exactly one `gateway.approval.requested` and one `gateway.approval.decided` audit row |
+| 3. Denied path bound to exact action fingerprint | `test_journey_approvals.py::test_scenario_3_denied_is_bound_to_the_exact_action_fingerprint` | Independent SHA-256 of canonical `{action, summary, details, risk}` equals card and stored fingerprint; denial returns `denied` + reason, `is_error: false`; identical replay returns same id with no second card; changing `details` produces a different fingerprint, new id and new card |
+| 4. `send_file` with seeded real PNG/PDF; verified handle bytes/size/sha/chat; unknown/foreign ids `artifact_missing` with zero upload | `test_journey_messaging.py::test_scenario_4_send_file_seeds_real_png_pdf_and_rejects_unknown_or_foreign` | Real artifacts seeded through `FileMediaStore.save_artifact`; fake uploader receives exact PNG/PDF bytes, size, SHA-256, detected MIME, generated filename, owner chat id and sanitised caption; handle exposes no `path`; stored metadata overrides the advisory `kind`; unknown syntactically valid id and a foreign-owned id both return `artifact_missing` with zero additional uploads |
+| 5. `ask_user` free text and options answered via `QuestionService.answer`; resume sends no second card | `test_journey_messaging.py::test_scenario_5_ask_user_free_text_and_options_resume_without_second_card` | Free-text answer (`yes, go ahead`) and option answer (index 1, full option text) return `answered` with `delivery: first`; repeated `ask_user(question_id=…)` returns the stored answer with `delivery: repeat`, replay, and no second card; one `gateway.question.requested` + one `gateway.question.answered` audit row per question |
+| 6. Short timeout → `pending` + id; expired → `expired`; identical request after expiry → new id/card (P7-4e) | `test_journey_approvals.py::test_scenario_6_short_timeout_pending_then_expiry_then_new_card` | `timeout_s=5` waits the real 2 s safe budget and returns `pending` + id with `is_error: false`; advancing the manual clock past `approval_ttl_s=60` makes `wait_for_approval` report `expired` (`expired_reason=timeout`); the same fingerprint afterwards creates a new id, new card (2 cards total) and decides normally |
+| 7. Restart over same SQLite resumes pending approval via `wait_for_approval`, no card re-sent, decision delivered | `test_journey_approvals.py::test_scenario_7_restart_resumes_pending_approval_without_resent_card` | Runtime 1 creates a pending record (shutdown-drain path returns `pending` + id) with one captured card; runtime 2 on a fresh gateway/services over the same SQLite file rehydrates, has zero card attempts, `wait_for_approval` resumes and resolves approved first; repeat is `delivery: repeat`; still zero cards; one requested + one decided audit row across restart |
+| 8. Secret-shaped argument refused; fake ports and logs never see it | `test_journey_messaging.py::test_scenario_8_secret_shaped_argument_is_refused_and_never_seen_by_ports_or_logs` | The gateway-token-shaped fixture embedded in `notify_user`, `request_approval`, `ask_user` and `send_file` caption is refused with `invalid_argument` before any service/card/upload/record; fake ports empty, durable approval/question counts 0, audit rows empty, result/log text contains neither the secret nor the body canary; product DEBUG log shows the `gateway.secret_shaped_content` event without the value |
+
+## Criterion → test mapping (`docs/tasks/P7-5-e2e.md`)
+
+| Acceptance criterion | Evidence |
+| --- | --- |
+| Real MCP client + real gateway/services/media; Telegram seams faked and recorded | `journey_support.py` harness; all 8 tests drive `journey_session` over TCP to the real `GatewayServer`; only `RecordingCardSender` / `FakeNotificationPort` / `RecordingUploader` are fakes |
+| notify, approval allow/deny, question, send_file and expiry/restart paths proven | scenarios 1–7 above |
+| No real Telegram/Studio/credentials; logs and ports carry no secrets | fixture token from prefix constant; no external network; `capture_product_logs` + `capfd` assertions in scenarios 1 and 8; fake ports assert empty in scenario 8 |
+| Evidence recorded in `docs/TEST_REPORT.md`; limitations stated | this section and the limitations below |
+| ruff/format green; no file outside owned paths changed | commands below; `git status` shows only `tests/e2e/journey/**`, `docs/TEST_REPORT.md`, `docs/TESTING.md` |
+
+## Commands and results (exact)
+
+```text
+.\.venv\Scripts\python.exe -m pytest tests/e2e/journey -q
+8 passed in 6.15s
+8 passed in 5.79s
+8 passed in 5.83s          (three consecutive runs)
+
+.\.venv\Scripts\python.exe -m pytest tests/e2e -q
+114 passed in 31.52s
+
+.\.venv\Scripts\python.exe -m ruff check tests/e2e
+All checks passed!
+
+.\.venv\Scripts\python.exe -m ruff format --check tests/e2e
+11 files already formatted
+```
+
+Stability: `tests/e2e/journey` was run three times consecutively with `8 passed`
+each time; `tests/e2e` (journey + P4-10 gateway + any future e2e) was green at
+`114 passed`. The suite takes ~6 s because one scenario (`test_scenario_6`, marked
+`slow`) waits out the real 2 s minimum wait budget; every other test completes in
+well under a second (real listener startup included).
+
+## Defects
+
+### D-1 — a lazily expired approval first reported through `wait_for_approval` is not audited
+
+- **Owner:** `security-engineer` (`src/unsloth_remote/security/approvals.py`), with a
+  cross-check by `unsloth-integration-engineer` (`src/unsloth_remote/mcp/gateway_tools.py`)
+  if the fix is preferred at the terminal-result seam.
+- **Severity:** low (audit completeness; the record itself is correctly `expired` and
+  reports `expired`; no decision is granted).
+- **Observed:** `ApprovalService._decision` writes `gateway.approval.expired` on the
+  first report of a lazily expired approval (`timeout`) when the record is observed
+  through the blocking `ApprovalService.wait` path. The gateway's
+  `_wait_for_approval` terminal branch calls `ApprovalService.claim_delivery` directly
+  (`_terminal_approval_result`), and `ApprovalService.claim_delivery` has no
+  equivalent audit write (unlike `QuestionService.claim_delivery`, fixed in P7-4f).
+  Result: if the first observation after expiry is a `wait_for_approval` call, the
+  record is `expired` and the tool returns `expired`, but the audit table contains
+  only `gateway.approval.requested` and no `gateway.approval.expired` row. Repeats
+  also write nothing.
+- **Minimal reproduction:** open the journey harness with
+  `approval_ttl_s=60`, call `request_approval` with `timeout_s=5` (pending, id),
+  `clock.advance(61)`, call `wait_for_approval(approval_id)` (status `expired`), then
+  query `database.audit.pending_export(limit=1000)` filtered by `approval_id`:
+  only `gateway.approval.requested` is present.
+- **Suggested fix (owner):** mirror the P7-4f question fix in
+  `ApprovalService.claim_delivery` (when the mark flips `first` and the row is
+  `expired` with `expired_reason='timeout'`, write the single `APPROVAL_EXPIRED`
+  audit row; keep repeats idempotent) or route the gateway terminal path through a
+  service method that performs the same audit. Add a regression test in
+  `tests/unit/security` or `tests/integration/security`.
+- **Not blocking P7-5:** the required expiry scenario asserts the observable status,
+  `expired_reason`, `delivery` and new-card contract; these pass.
+
+## Limitations and gaps
+
+1. **Live Studio model chat remains owner-run.** No real Studio is registered or
+   called here; scenario coverage is the gateway/services/media path through the same
+   MCP transport Studio uses. P7-4b's registration helper and a real model chat remain
+   an owner-run step.
+2. **No real Telegram Bot API.** The three Telegram seams are recording fakes; the
+   real `TelegramNotificationPort`/`TelegramCardSender`/`TelegramFileUploader`
+   implementations are covered by the unit/integration suites, not by this journey.
+3. **MCP client debug echo.** The official MCP SDK's in-process client logs the full
+   outbound JSON-RPC arguments at DEBUG (`mcp.client.streamable_http`); the test
+   harness mutes that client transport logger and captures product/server logs at
+   DEBUG. This is a test-client property, not a product log leak.
+4. **Full repository gate not run in this task.** The P7-5 task gate is the four
+   commands above; the full-repository `pytest`/`ruff check .`/`mypy` gate is the
+   orchestrator's milestone gate.
+5. **Restart harness clock/id detail.** The restart test opens a fresh deterministic
+   `SequenceIdGenerator(start=1000)` for the second runtime; production uses a
+   CSPRNG `SystemIdGenerator`, so this only prevents a test-fixture id collision in
+   the shared SQLite database.
+
+## Files changed
+
+- `tests/e2e/journey/conftest.py` (new)
+- `tests/e2e/journey/journey_support.py` (new)
+- `tests/e2e/journey/test_journey_messaging.py` (new)
+- `tests/e2e/journey/test_journey_approvals.py` (new)
+- `docs/TEST_REPORT.md` (this P7-5 section)
+- `docs/TESTING.md` (journey suite evidence section)

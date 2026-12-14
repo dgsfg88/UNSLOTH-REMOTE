@@ -110,6 +110,33 @@ registry together; only the clock, the id generator and the directory are inject
 handler and inspection helpers (`count_rows`, `table_columns`, `schema_objects`,
 `read_jsonl`).
 
+## Primary journey suite (P7-5)
+
+`tests/e2e/journey/` proves the primary Studio-agent journey with the real pieces
+wired together: a temporary SQLite database (`Database.open`), the real
+`ApprovalService`/`QuestionService`/`AuditTrail`, the real `FileMediaStore` +
+`MediaArtifactEgress`, a real `GatewayServer` on an ephemeral `127.0.0.1` port and
+a real official MCP `ClientSession` over `streamable_http_client`. Only the three
+Telegram seams are recording fakes (`RecordingCardSender`, `FakeNotificationPort`,
+`RecordingUploader`), so tests can assert exactly what would leave the machine and
+can prove refusal paths leave every port empty.
+
+- `journey_support.py` — `open_journey` (settings tree, database, services, media
+  store/egress, gateway, fake seams) and `journey_session` (real MCP client).
+- `test_journey_messaging.py` — scenarios 1, 4, 5 and 8: notify + dedupe + log
+  hygiene, `send_file` with seeded real PNG/PDF and unknown/foreign ids,
+  `ask_user` free text/options + no-second-card resume, secret-shaped refusal with
+  empty ports and logs.
+- `test_journey_approvals.py` — scenarios 2, 3, 6 and 7: blocking approval +
+  concurrent `decide` + first/repeat delivery + one audit row each, exact-action
+  denial and fingerprint binding, short-timeout pending → expiry → fresh card,
+  restart over the same SQLite without a re-sent card.
+
+Run it with `.\.venv\Scripts\python.exe -m pytest tests/e2e/journey -q`. Scenario 6
+is marked `slow` because it naturally waits out the real 2 s minimum wait budget.
+Live Studio registration/chat remains an owner-run step (P7-4b); results are
+recorded in `docs/TEST_REPORT.md` (P7-5 section).
+
 ## Coverage policy
 
 - Coverage is evidence, not a goal: do not chase 100 % (`docs/tasks/P2-6.md`).
