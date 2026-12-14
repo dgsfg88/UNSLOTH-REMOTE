@@ -51,7 +51,7 @@ from unsloth_remote.config import (
     StudioSettings,
     TelegramSettings,
 )
-from unsloth_remote.errors import GatewayBindError, UnslothRemoteError
+from unsloth_remote.errors import AuditAppendError, GatewayBindError, UnslothRemoteError
 from unsloth_remote.events import EventBus
 from unsloth_remote.lifecycle import (
     GATEWAY_COMPONENT,
@@ -69,7 +69,7 @@ from unsloth_remote.lifecycle import (
     build_secret_provider,
     build_telegram_transport,
 )
-from unsloth_remote.mcp import GatewayServices, GatewayStatusProvider
+from unsloth_remote.mcp import GatewayServices, GatewayStatusProvider, token_id
 from unsloth_remote.media import FileMediaStore, MediaArtifactEgress
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.health import ComponentStatus, HealthSnapshot
@@ -86,6 +86,7 @@ from unsloth_remote.ports import (
     NotifyLevel,
     NotifyRequest,
     Origin,
+    Outcome,
     RiskLevel,
     SendReceipt,
     SessionKey,
@@ -94,7 +95,13 @@ from unsloth_remote.ports import (
     TelegramHealth,
     UploadReceipt,
 )
-from unsloth_remote.security import ApprovalService, QuestionService
+from unsloth_remote.security import (
+    APPROVAL_EXPIRED,
+    QUESTION_EXPIRED,
+    ApprovalService,
+    AuditTrail,
+    QuestionService,
+)
 from unsloth_remote.storage import Database, ReconcileOptions, faults
 from unsloth_remote.studio import StudioClient
 from unsloth_remote.studio.chat import StudioChat
@@ -978,6 +985,212 @@ async def test_reconcile_options_follow_the_settings(
         steps = runtime.steps
         assert steps.index(LifecycleStep.RECONCILE) < steps.index(LifecycleStep.EVENTS)
         assert steps.index(LifecycleStep.EVENTS) < steps.index(LifecycleStep.READY)
+    finally:
+        await runtime.stop()
+
+
+async def _seed_pending_approval_and_question(
+    tmp_path: Path, settings: Settings
+) -> tuple[str, str]:
+    """Seed one pending approval and one pending question; return their ids."""
+    clock = ManualClock(START)
+    ids = SequenceIdGenerator()
+    database = await Database.open(settings, clock=clock, ids=ids, cwd=tmp_path)
+    try:
+        approval = await database.approvals.create(
+            action_fingerprint="f" * 64,
+            action="Rotate the gateway token",
+            summary="Emergency revocation must cancel this pending approval.",
+            details=None,
+            risk="high",
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            card_sha256="c" * 64,
+            card_chars=60,
+            now=clock.epoch(),
+            ttl_s=900,
+            replay_window_s=300,
+            max_joiners=8,
+        )
+        assert approval.record is not None
+        question = await database.questions.create(
+            question="Continue the old run?",
+            options=None,
+            allow_free_text=True,
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            card_sha256="d" * 64,
+            card_chars=40,
+            now=clock.epoch(),
+            ttl_s=900,
+        )
+        return approval.record.approval_id, question.question_id
+    finally:
+        await database.aclose(checkpoint=False)
+
+
+async def test_startup_revocation_audits_each_expired_record_and_token_once(
+    tmp_path: Path,
+) -> None:
+    """``rotation_grace_s = 0`` audits every expired record once plus token_revoked."""
+    settings = build_settings(tmp_path, rotation_grace_s=0, telegram_enabled=True)
+    approval_id, question_id = await _seed_pending_approval_and_question(tmp_path, settings)
+    wiring = make_chat_runtime(tmp_path, settings=settings)
+    runtime = wiring.runtime
+
+    await runtime.start()
+    try:
+        database = runtime.db
+        assert database is not None
+        rows = await database.audit.pending_export(limit=1000)
+        approval_rows = [
+            row for row in rows if row.event == APPROVAL_EXPIRED and row.approval_id == approval_id
+        ]
+        question_rows = [
+            row for row in rows if row.event == QUESTION_EXPIRED and row.question_id == question_id
+        ]
+        token_rows = [row for row in rows if row.event == "gateway.token_revoked"]
+        assert len(approval_rows) == 1
+        assert len(question_rows) == 1
+        assert len(token_rows) == 1
+        assert len(rows) == 3
+        approval_row = approval_rows[0]
+        assert approval_row.decision == "expired"
+        assert approval_row.outcome is Outcome.ok
+        assert approval_row.approval_id == approval_id
+        assert approval_row.question_id is None
+        question_row = question_rows[0]
+        assert question_row.decision == "expired"
+        assert question_row.outcome is Outcome.ok
+        assert question_row.question_id == question_id
+        assert question_row.approval_id is None
+        token_row = token_rows[0]
+        assert token_row.outcome is Outcome.ok
+        assert token_row.token_id == token_id(GATEWAY_TOKEN)
+        # Ids only: no token value and no record body reaches the audit.
+        audit_repr = repr(rows)
+        assert GATEWAY_TOKEN not in audit_repr
+        assert TELEGRAM_TOKEN not in audit_repr
+        assert STUDIO_KEY not in audit_repr
+        assert "Rotate the gateway token" not in audit_repr
+        assert "Continue the old run?" not in audit_repr
+
+        journal = runtime.journal
+        assert journal is not None
+        await journal.drain(2.0)
+        journal_rows = await journal.tail(limit=20)
+        token_events = [row for row in journal_rows if row.name == "gateway.token.revoked"]
+        assert len(token_events) == 1
+        payload = json.loads(token_events[0].payload_json)
+        assert payload["old_token_id"] == token_id(GATEWAY_TOKEN)
+        assert payload["expired_records"] == 2
+        assert GATEWAY_TOKEN not in token_events[0].payload_json
+
+        # The later service revoke/rehydrate sees no pending rows: no double audit.
+        approvals = runtime.approval_service
+        questions = runtime.question_service
+        assert approvals is not None
+        assert questions is not None
+        assert await approvals.revoke() == 0
+        assert await questions.revoke() == 0
+        after = await database.audit.pending_export(limit=1000)
+        assert len(after) == 3
+
+        logs = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        for secret in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+            assert secret not in logs
+    finally:
+        await runtime.stop()
+
+
+async def test_startup_revocation_audit_precedes_the_telegram_listener(
+    tmp_path: Path,
+) -> None:
+    """Records are expired and audited before the transport can answer anything."""
+    settings = build_settings(tmp_path, rotation_grace_s=0, telegram_enabled=True)
+    approval_id, question_id = await _seed_pending_approval_and_question(tmp_path, settings)
+    observed: list[tuple[int, int, int]] = []
+
+    class AuditProbeTransport(FakeTransport):
+        async def start(self) -> None:
+            runtime = self.runtime
+            assert runtime is not None and runtime.db is not None
+            rows = await runtime.db.audit.pending_export(limit=100)
+            pending_approvals = await runtime.db.approvals.count_pending()
+            pending_questions = await runtime.db.questions.count_pending()
+            observed.append((len(rows), pending_approvals, pending_questions))
+            await super().start()
+
+    wiring = make_chat_runtime(tmp_path, settings=settings, transport=AuditProbeTransport())
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        assert observed == [(3, 0, 0)]
+        assert runtime.steps.index(LifecycleStep.RECONCILE) < runtime.steps.index(
+            LifecycleStep.EVENTS
+        )
+        assert runtime.steps.index(LifecycleStep.EVENTS) < runtime.steps.index(
+            LifecycleStep.TELEGRAM
+        )
+        database = runtime.db
+        assert database is not None
+        approval_row = await database.approvals.get_row(approval_id)
+        question_row = await database.questions.get_row(question_id)
+        assert approval_row is not None and approval_row.state == "expired"
+        assert question_row is not None and question_row.state == "expired"
+    finally:
+        await runtime.stop()
+
+
+async def test_startup_revocation_audit_rolls_back_when_the_audit_append_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unaudited revocation fails startup closed and rolls every subsystem back."""
+    settings = build_settings(tmp_path, rotation_grace_s=0, telegram_enabled=True)
+    await _seed_pending_approval_and_question(tmp_path, settings)
+
+    async def failing_write(self: AuditTrail, **_kwargs: Any) -> None:
+        raise AuditAppendError("forced audit failure")
+
+    monkeypatch.setattr(AuditTrail, "write", failing_write)
+    wiring = make_chat_runtime(tmp_path, settings=settings)
+    runtime = wiring.runtime
+    with pytest.raises(AuditAppendError):
+        await runtime.start()
+
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.steps[-1] is LifecycleStep.ROLLBACK
+    assert LifecycleStep.TELEGRAM not in runtime.steps
+    assert runtime.db is None
+    assert runtime.bus is None
+    assert runtime.log_setup is None
+    assert wiring.transport.started == 0
+    await asyncio.sleep(0)
+    assert "events-journal" not in {task.get_name() for task in asyncio.all_tasks()}
+
+
+async def test_a_grace_window_does_not_write_startup_revocation_audit(tmp_path: Path) -> None:
+    """With the default grace the pending records remain and no revocation is audited."""
+    settings = build_settings(tmp_path, rotation_grace_s=600, telegram_enabled=True)
+    approval_id, question_id = await _seed_pending_approval_and_question(tmp_path, settings)
+    wiring = make_chat_runtime(tmp_path, settings=settings)
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        database = runtime.db
+        assert database is not None
+        rows = await database.audit.pending_export(limit=1000)
+        assert [row for row in rows if row.event == APPROVAL_EXPIRED] == []
+        assert [row for row in rows if row.event == QUESTION_EXPIRED] == []
+        assert [row for row in rows if row.event == "gateway.token_revoked"] == []
+        approval_row = await database.approvals.get_row(approval_id)
+        question_row = await database.questions.get_row(question_id)
+        assert approval_row is not None and approval_row.state == "pending"
+        assert question_row is not None and question_row.state == "pending"
+        journal = runtime.journal
+        assert journal is not None
+        await journal.drain(2.0)
+        assert [
+            row for row in await journal.tail(limit=20) if row.name == "gateway.token.revoked"
+        ] == []
     finally:
         await runtime.stop()
 

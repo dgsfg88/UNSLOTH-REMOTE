@@ -29,9 +29,11 @@ undeliverable **question** rows. That is the same frozen rule applied to the sib
 table, not an extra step: a question card nobody can answer must not stay
 answerable either.
 
-The caller audits the result (``app.started`` carries the counts) — storage has no
-audit sink of its own, because the audit append must be able to fail the operation
-that owns it and reconciliation owns no user-visible operation.
+The caller audits the result (``app.started`` carries the counts; the P7-6a startup
+revocation also returns the exact expired ids so the lifecycle can write one expiry
+audit row per record) — storage has no audit sink of its own, because the audit
+append must be able to fail the operation that owns it and reconciliation owns no
+user-visible operation.
 """
 
 from __future__ import annotations
@@ -64,17 +66,42 @@ class ReconcileOptions:
     close_retention_s: int | None = None
 
 
-async def reconcile(database: Database, options: ReconcileOptions) -> ReconciliationReport:
-    """Run the frozen startup repair pass and report the counts.
+@dataclass(frozen=True, slots=True)
+class DetailedReconciliationReport(ReconciliationReport):
+    """The §4.6.3 report plus the ids the startup revocation expired (P7-6a).
+
+    Storage owns the revocation *transition* but has no audit sink, so the caller
+    (``Runtime``) audits each expired record once the audit trail and event bus exist.
+    ``ReconciliationReport`` stays the frozen carrier; this subtype carries the ids
+    without changing any existing field or count.
+
+    Attributes:
+        revoked_approval_ids: ``apr_`` ids expired with ``token_rotated`` by step 2,
+            ordered by the repository's pending query (created_at, id).
+        revoked_question_ids: ``qst_`` ids expired with ``token_rotated`` by step 2,
+            in the same order.
+
+    Failure modes: none; it is a frozen value and performs no I/O.
+    """
+
+    revoked_approval_ids: tuple[str, ...] = ()
+    revoked_question_ids: tuple[str, ...] = ()
+
+
+async def reconcile(database: Database, options: ReconcileOptions) -> DetailedReconciliationReport:
+    """Run the frozen startup repair pass and report the counts plus revoked ids.
 
     Args:
         database: the open database (migrations and integrity already done).
         options: the bounds and the revocation decision.
 
     Returns:
-        A :class:`~unsloth_remote.storage.records.ReconciliationReport` whose fields
-        are the number of rows changed per step and whose ``steps`` tuple names the
-        steps that ran, in order, for the audit row.
+        A :class:`DetailedReconciliationReport` (a
+        :class:`~unsloth_remote.storage.records.ReconciliationReport`) whose fields
+        are the number of rows changed per step, whose ``revoked_*_ids`` tuples name
+        every record expired by the ``token_rotated`` step for the caller's per-record
+        audit, and whose ``steps`` tuple names the steps that ran, in order, for the
+        audit row.
 
     Failure modes:
         * ``storage_busy`` / ``storage_unavailable`` when a step cannot run; the pass
@@ -92,9 +119,19 @@ async def reconcile(database: Database, options: ReconcileOptions) -> Reconcilia
 
     approvals_revoked = 0
     questions_revoked = 0
+    revoked_approval_ids: tuple[str, ...] = ()
+    revoked_question_ids: tuple[str, ...] = ()
     if options.revoke_pending:
+        # Step 1 already expired every due row, so these are exactly the pending rows
+        # step 2 is about to expire with token_rotated. Capture the ids before the
+        # update so the caller can audit each one (P7-6a); storage itself has no audit
+        # sink and must not invent one.
+        pending_approvals = await database.approvals.list_pending(now=now)
+        pending_questions = await database.questions.list_pending(now=now)
         approvals_revoked = await database.approvals.expire_pending(now=now, reason="token_rotated")
         questions_revoked = await database.questions.expire_pending(now=now, reason="token_rotated")
+        revoked_approval_ids = tuple(record.approval_id for record in pending_approvals)
+        revoked_question_ids = tuple(record.question_id for record in pending_questions)
         steps.append("revocation")
 
     approvals_card_failed = await database.approvals.fail_unsent_cards(now=now)
@@ -123,7 +160,7 @@ async def reconcile(database: Database, options: ReconcileOptions) -> Reconcilia
         await database.questions.close_due(now=now, retention_s=options.close_retention_s)
         steps.append("retention.close")
 
-    return ReconciliationReport(
+    return DetailedReconciliationReport(
         approvals_expired=approvals_expired,
         approvals_revoked=approvals_revoked,
         questions_revoked=questions_revoked,
@@ -135,7 +172,9 @@ async def reconcile(database: Database, options: ReconcileOptions) -> Reconcilia
         events_pruned=events_pruned,
         media_refs_cleared=media_refs_cleared,
         steps=tuple(steps),
+        revoked_approval_ids=revoked_approval_ids,
+        revoked_question_ids=revoked_question_ids,
     )
 
 
-__all__ = ["ReconcileOptions", "reconcile"]
+__all__ = ["DetailedReconciliationReport", "ReconcileOptions", "reconcile"]

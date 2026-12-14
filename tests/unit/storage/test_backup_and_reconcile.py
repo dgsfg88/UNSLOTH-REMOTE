@@ -392,6 +392,76 @@ async def test_revocation_mode_expires_everything_pending(database: Database, cl
     assert await database.approvals.count_pending() == 0
 
 
+async def test_revocation_reports_the_exact_expired_record_ids(database: Database, clock) -> None:
+    """The caller audits each revoked record, so the report must name the exact ids."""
+    now = clock.epoch()
+    pending_approval = await database.approvals.create(
+        action_fingerprint="fp-revoke",
+        action="a",
+        summary="s",
+        details=None,
+        risk="high",
+        owner_chat_id=OWNER,
+        card_sha256="1" * 64,
+        card_chars=10,
+        now=now,
+        ttl_s=900,
+        replay_window_s=300,
+        max_joiners=8,
+    )
+    decided_approval = await database.approvals.create(
+        action_fingerprint="fp-decided",
+        action="b",
+        summary="s",
+        details=None,
+        risk="low",
+        owner_chat_id=OWNER,
+        card_sha256="2" * 64,
+        card_chars=10,
+        now=now,
+        ttl_s=900,
+        replay_window_s=300,
+        max_joiners=8,
+    )
+    question = await database.questions.create(
+        question="Continue?",
+        options=None,
+        allow_free_text=True,
+        owner_chat_id=OWNER,
+        card_sha256="3" * 64,
+        card_chars=10,
+        now=now,
+        ttl_s=900,
+    )
+    assert pending_approval.record is not None
+    assert decided_approval.record is not None
+    await database.approvals.decide(
+        decided_approval.record.approval_id,
+        decision="approved",
+        decided_by=OWNER,
+        now=now,
+    )
+
+    report = await reconcile(
+        database,
+        ReconcileOptions(now=now, revoke_pending=True, events_ttl_s=0),
+    )
+
+    assert report.approvals_revoked == 1
+    assert report.questions_revoked == 1
+    assert report.revoked_approval_ids == (pending_approval.record.approval_id,)
+    assert report.revoked_question_ids == (question.question_id,)
+    assert decided_approval.record.approval_id not in report.revoked_approval_ids
+
+
+async def test_a_normal_reconcile_reports_no_revoked_record_ids(database: Database, clock) -> None:
+    """Without ``revoke_pending`` the revocation id lists stay empty."""
+    await _seed_in_flight_work(database, clock)
+    report = await reconcile(database, ReconcileOptions(now=clock.epoch(), events_ttl_s=0))
+    assert report.revoked_approval_ids == ()
+    assert report.revoked_question_ids == ()
+
+
 async def test_reconcile_closes_retention_when_asked(database: Database, clock) -> None:
     """The optional closing step runs after everything else."""
     report = await reconcile(

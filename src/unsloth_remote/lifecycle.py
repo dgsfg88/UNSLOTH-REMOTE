@@ -32,13 +32,18 @@ Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and re
 #. **storage** — ``Database.open``: create, integrity-check, back up and migrate.
 #. **reconcile** — the frozen §4.6.3 repair pass, **before** the bus and before any
    listener. With ``gateway.rotation_grace_s = 0`` every pending approval and
-   question is expired with ``token_rotated`` first (H-3, §3.6).
+   question is expired with ``token_rotated`` first (H-3, §3.6) and the expired ids
+   are returned to the composition root for the per-record audit.
 #. **events** — the bounded journal plus the bus, started as one unit. The media
    store is opened right after reconciliation (always, not only when the gateway is
    enabled, because inbound media will need it regardless, P5-8c) and the cleanup
    sweeper runs one best-effort ``sweep(clock.now())`` at startup and then every
-   ``media.cleanup_interval_s``. No lifecycle step is recorded for either: the frozen
-   trace is unchanged.
+   ``media.cleanup_interval_s``. Immediately after the bus starts and before anyone
+   can listen, the composition root (the single audit owner of P7-6a) writes one
+   ``gateway.approval.expired``/``gateway.question.expired`` audit row per revoked
+   record plus one ``gateway.token_revoked`` audit row and one
+   ``gateway.token.revoked`` event with token ids only. No lifecycle step is
+   recorded for the media store or sweeper: the frozen trace is unchanged.
 #. **health** — register ``config``/``storage``/``events``/``logging`` plus the
    optional ``telegram`` component, take the first observation, and require
    readiness before serving anything.
@@ -167,6 +172,7 @@ from unsloth_remote.events import (
     EventBus,
     EventFactory,
     EventJournal,
+    GatewayTokenRevoked,
     RepositoryJournalStore,
     SingleResolutionLatch,
 )
@@ -175,6 +181,7 @@ from unsloth_remote.mcp import (
     GatewayServer,
     GatewayServices,
     GatewayStatusProvider,
+    token_id,
 )
 from unsloth_remote.media import FileMediaStore, MediaArtifactEgress
 from unsloth_remote.monitoring.clock import SystemClock
@@ -198,6 +205,8 @@ from unsloth_remote.ports import (
     IdKind,
     MediaStore,
     MessageRecord,
+    Origin,
+    Outcome,
     SessionKey,
     SessionRecord,
     SessionStore,
@@ -205,7 +214,13 @@ from unsloth_remote.ports import (
     StudioSnapshot,
     TelegramHealth,
 )
-from unsloth_remote.security import ApprovalService, AuditTrail, QuestionService
+from unsloth_remote.security import (
+    APPROVAL_EXPIRED,
+    QUESTION_EXPIRED,
+    ApprovalService,
+    AuditTrail,
+    QuestionService,
+)
 from unsloth_remote.security.secrets import SecretFileProvider, verify_effective_secrets
 from unsloth_remote.storage import Database, ReconcileOptions, reconcile
 from unsloth_remote.storage.records import ReconciliationReport
@@ -298,6 +313,11 @@ _LOOPBACK_HOST: Final[str] = "127.0.0.1"
 #: Task name of the background media cleanup sweeper (P5-8c); a test asserts no task
 #: with this name outlives the runtime or a rolled-back start.
 _MEDIA_SWEEPER_TASK_NAME: Final[str] = "media-cleanup"
+
+#: The audit event for a startup emergency revocation (H-3, ``INTERFACES.md`` §3.4.3
+#: step 5, ``SECURITY.md`` §3.3 step 5). The bus event keeps the frozen §4.3.2 dotted
+#: name ``gateway.token.revoked``; the audit row uses the documented token_revoked name.
+_TOKEN_REVOKED_AUDIT_EVENT: Final[str] = "gateway.token_revoked"
 
 
 def build_secret_provider(env: Mapping[str, str] | None = None) -> SecretFileProvider:
@@ -1250,6 +1270,8 @@ class Runtime:
         "_question_service",
         "_reconcile_report",
         "_records_rehydrated",
+        "_revoked_approval_ids",
+        "_revoked_question_ids",
         "_sessions",
         "_settings",
         "_steps",
@@ -1326,6 +1348,8 @@ class Runtime:
         self._journal: EventJournal | None = None
         self._log_setup: LoggingSetup | None = None
         self._reconcile_report: ReconciliationReport | None = None
+        self._revoked_approval_ids: tuple[str, ...] = ()
+        self._revoked_question_ids: tuple[str, ...] = ()
         self._checkpoint_result: tuple[int, int, int] | None = None
         self._health = HealthRegistry.from_settings(self._settings, now=self._clock.now)
         # Not live until `ready`: a snapshot taken before startup must not advertise
@@ -1670,6 +1694,7 @@ class Runtime:
                 self._open_media_store()
                 await self._start_events()
                 self._record(LifecycleStep.EVENTS)
+                await self._audit_startup_revocation()
                 await self._start_media_sweeper()
                 await self._start_health()
                 self._record(LifecycleStep.HEALTH)
@@ -1872,6 +1897,8 @@ class Runtime:
         A ``rotation_grace_s`` of ``0`` sets ``revoke_pending``: every pending approval
         and question is expired with ``token_rotated`` here, which is the last moment
         before a listener could answer a request with the previous token (H-3, §3.6).
+        The report's revoked id tuples are kept so
+        :meth:`_audit_startup_revocation` can audit each record once the bus exists.
 
         Failure modes:
             * :class:`~unsloth_remote.errors.UnslothRemoteError` (``storage_*``) when a
@@ -1889,6 +1916,8 @@ class Runtime:
         )
         report = await reconcile(db, options)
         self._reconcile_report = report
+        self._revoked_approval_ids = tuple(getattr(report, "revoked_approval_ids", ()))
+        self._revoked_question_ids = tuple(getattr(report, "revoked_question_ids", ()))
         _LOG.info(
             "app.reconciled",
             approvals_expired=report.approvals_expired,
@@ -1903,6 +1932,144 @@ class Runtime:
             step_count=len(report.steps),
             revoked=options.revoke_pending,
         )
+
+    async def _audit_startup_revocation(self) -> None:
+        """Audit the startup emergency revocation once the audit trail and bus exist.
+
+        Single audit owner (P7-6a): storage reconciliation expires the pending records
+        before anything can serve and hands back their ids; the composition root writes
+        exactly one ``gateway.approval.expired``/``gateway.question.expired`` audit row
+        per expired record (``decision="expired"``, ``outcome=ok``, ids only) and one
+        ``gateway.token_revoked`` audit row plus one ``gateway.token.revoked`` event
+        carrying token ids (never token values). The later service
+        ``revoke()``/``rehydrate()`` sees no pending rows, so it audits nothing — the
+        two paths can never double-write.
+
+        Runs only when ``gateway.rotation_grace_s == 0``, after the event bus started
+        and before health/telegram/gateway can start any listener. No action text,
+        question text, card body, path or token value is logged or audited.
+
+        Failure modes:
+            * :class:`~unsloth_remote.errors.AuditAppendError` from the tier-1 audit
+              append; startup fails closed and the rollback closes everything.
+            * ``internal`` when the reconcile step did not run (a wiring defect).
+            * Mapped storage errors from the token metadata read.
+        """
+        if self._settings.gateway.rotation_grace_s != 0:
+            return
+        db = self._require_db()
+        corr_id = self._ids.new(IdKind.CORRELATION)
+        audit = AuditTrail(database=db, sink=db.audit)
+        expiry_origin = Origin(
+            module="main",
+            corr_id=corr_id,
+            received_at=self._clock.now(),
+        )
+        for approval_id in self._revoked_approval_ids:
+            await audit.write(
+                event=APPROVAL_EXPIRED,
+                origin=expiry_origin,
+                outcome=Outcome.ok,
+                decision="expired",
+                approval_id=approval_id,
+            )
+        for question_id in self._revoked_question_ids:
+            await audit.write(
+                event=QUESTION_EXPIRED,
+                origin=expiry_origin,
+                outcome=Outcome.ok,
+                decision="expired",
+                question_id=question_id,
+            )
+        old_token_id, current_token_id = await self._startup_token_ids()
+        recorded_token_id = old_token_id if old_token_id is not None else current_token_id
+        await audit.write(
+            event=_TOKEN_REVOKED_AUDIT_EVENT,
+            origin=Origin(
+                module="main",
+                corr_id=corr_id,
+                received_at=self._clock.now(),
+                token_id=recorded_token_id,
+            ),
+            outcome=Outcome.ok,
+        )
+        expired_records = len(self._revoked_approval_ids) + len(self._revoked_question_ids)
+        self._publish_token_revoked(
+            corr_id=corr_id,
+            old_token_id=(
+                old_token_id
+                if old_token_id is not None
+                else (current_token_id if current_token_id is not None else "")
+            ),
+            expired_records=expired_records,
+        )
+        _LOG.info(
+            "app.revocation_audited",
+            approvals_expired=len(self._revoked_approval_ids),
+            questions_expired=len(self._revoked_question_ids),
+            expired_records=expired_records,
+            token_id_known=recorded_token_id is not None,
+        )
+
+    async def _startup_token_ids(self) -> tuple[str | None, str | None]:
+        """Return the revoked/current gateway token ids for the revocation audit.
+
+        Inputs are the immutable ``gateway`` settings and, when the configured value is
+        absent, the metadata-only ``gateway_tokens`` table. Only ``token_id`` values
+        (``tok_`` + 12 hex) leave this method — never a token value.
+
+        Returns:
+            ``(old_token_id, current_token_id)``; either may be ``None`` when no token
+            value or metadata row is available (for example a disabled gateway).
+
+        Failure modes: mapped ``storage_*`` errors from the metadata read.
+        """
+        settings = self._settings.gateway
+        old_id = (
+            token_id(settings.token_previous.get_secret_value())
+            if settings.token_previous is not None
+            else None
+        )
+        current_id = (
+            token_id(settings.token.get_secret_value()) if settings.token is not None else None
+        )
+        db = self._require_db()
+        if old_id is None:
+            rows = await db.tokens.list_all()
+            for row in reversed(rows):
+                if row.state in ("previous", "retired"):
+                    old_id = row.token_id
+                    break
+        if current_id is None:
+            current = await db.tokens.current()
+            if current is not None:
+                current_id = current.token_id
+        return old_id, current_id
+
+    def _publish_token_revoked(
+        self, *, corr_id: str, old_token_id: str, expired_records: int
+    ) -> None:
+        """Publish the frozen ``gateway.token.revoked`` event (ids and counts only).
+
+        Inputs: the correlation id of the revocation audit, the revoked token id (never
+        the token) and how many pending records were expired with it.
+        Outputs: ``None``; a no-op when the bus or event factory is not available.
+        Failure modes: none; ``EventBus.publish`` never raises.
+        """
+        bus = self._bus
+        factory = self._event_factory
+        if bus is None or factory is None:
+            return
+        event = factory.new(
+            "gateway.token.revoked",
+            GatewayTokenRevoked(
+                old_token_id=old_token_id,
+                expired_records=expired_records,
+            ),
+            corr_id=corr_id,
+            origin_module="main",
+        )
+        bus.publish(event)
 
     def _open_media_store(self) -> None:
         """Open the filesystem media store over ``Database.media`` (P5-8c).
@@ -2284,8 +2451,10 @@ class Runtime:
         happens after storage reconciliation (the caller already recorded ``reconcile``)
         and before any listener can answer: ``rehydrate`` fails closed on unsent cards
         and expires due rows, and ``rotation_grace_s == 0`` revokes every still-pending
-        record with ``token_rotated`` (H-3). Only counts are logged — never a card,
-        action, question, answer or token.
+        record with ``token_rotated`` (H-3). For the startup revocation path
+        :meth:`_audit_startup_revocation` already expired and audited those records, so
+        this service ``revoke()`` sees no pending rows and writes no duplicate audit.
+        Only counts are logged — never a card, action, question, answer or token.
 
         Failure modes: ``config_invalid`` for a missing owner chat; the ``storage_*`` or
         ``audit_append_failed`` taxonomy from rehydration/revocation; ``internal`` when
