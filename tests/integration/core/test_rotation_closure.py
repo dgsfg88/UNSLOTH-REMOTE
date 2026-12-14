@@ -12,7 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from core_support import START, build_settings, open_database
+from core_support import START, all_audit_rows, build_settings, open_database
 from pydantic import SecretStr
 
 from unsloth_remote.config import Settings, StudioSettings, TelegramSettings
@@ -201,7 +201,7 @@ async def test_startup_emergency_revocation_audits_each_expired_record_once(
     try:
         database = runtime.db
         assert database is not None
-        rows = await database.audit.pending_export(limit=1000)
+        rows = await all_audit_rows(database)
         approval_expired = [
             row for row in rows if row.event == APPROVAL_EXPIRED and row.approval_id == approval_id
         ]

@@ -54,6 +54,7 @@ from unsloth_remote.config import (
 from unsloth_remote.errors import AuditAppendError, GatewayBindError, UnslothRemoteError
 from unsloth_remote.events import EventBus
 from unsloth_remote.lifecycle import (
+    AUDIT_COMPONENT,
     GATEWAY_COMPONENT,
     GATEWAY_DISABLED,
     GATEWAY_UNKNOWN,
@@ -76,10 +77,12 @@ from unsloth_remote.monitoring.health import ComponentStatus, HealthSnapshot
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
 from unsloth_remote.ports import (
     ApprovalRequest,
+    AuditRecord,
     CatalogSnapshot,
     ChatRequest,
     ChatResult,
     EgressHandle,
+    IdKind,
     LoadedModel,
     MediaKind,
     MessageRecord,
@@ -101,6 +104,11 @@ from unsloth_remote.security import (
     ApprovalService,
     AuditTrail,
     QuestionService,
+)
+from unsloth_remote.security.audit import (
+    AUDIT_REASON_DIR_UNWRITABLE,
+    AuditExporter,
+    audit_file_name,
 )
 from unsloth_remote.storage import Database, ReconcileOptions, faults
 from unsloth_remote.studio import StudioClient
@@ -183,6 +191,8 @@ def build_settings(
     telegram_token: str | None = TELEGRAM_TOKEN,
     telegram_owner: bool = True,
     studio_api_key: str | None = STUDIO_KEY,
+    audit_dir: Path | None = None,
+    redaction_extra_patterns: list[str] | None = None,
 ) -> Settings:
     """Build one valid, immutable settings snapshot rooted at ``tmp_path``.
 
@@ -225,7 +235,11 @@ def build_settings(
             console=console,
             file=log_file or (tmp_path / "logs" / "app.jsonl"),
         ),
-        security=SecuritySettings(secret_file=tmp_path / "secrets" / "secrets.env"),
+        security=SecuritySettings(
+            secret_file=tmp_path / "secrets" / "secrets.env",
+            audit_dir=Path("logs") if audit_dir is None else audit_dir,
+            redaction_extra_patterns=list(redaction_extra_patterns or []),
+        ),
         studio=StudioSettings(
             api_key=None if studio_api_key is None else SecretStr(studio_api_key)
         ),
@@ -343,6 +357,65 @@ def permissive_acl(monkeypatch: pytest.MonkeyPatch, path: Path) -> None:
         )
     else:
         path.chmod(0o644)
+
+
+async def all_audit_rows(database: Database) -> tuple[AuditRecord, ...]:
+    """Return every tier-1 audit row, exported or still pending (no export filter)."""
+
+    def _op(connection: Any) -> tuple[AuditRecord, ...]:
+        rows = connection.exec_driver_sql(
+            "SELECT audit_id, ts_ms, event, severity, origin_module, corr_id, tool, "
+            "token_id, mcp_session_id, task_id, approval_id, question_id, "
+            "notification_id, artifact_id, send_id, decision, decided_by, outcome, "
+            "error_code, latency_ms, args_digest, sha256, size_bytes, schema_version "
+            "FROM audit_logs ORDER BY ts_ms, audit_id"
+        ).mappings()
+        return tuple(
+            AuditRecord(
+                audit_id=str(row["audit_id"]),
+                ts_ms=int(row["ts_ms"]),
+                event=str(row["event"]),
+                severity=str(row["severity"]),
+                origin_module=str(row["origin_module"]),
+                corr_id=None if row["corr_id"] is None else str(row["corr_id"]),
+                tool=None if row["tool"] is None else str(row["tool"]),
+                token_id=None if row["token_id"] is None else str(row["token_id"]),
+                mcp_session_id=(
+                    None if row["mcp_session_id"] is None else str(row["mcp_session_id"])
+                ),
+                task_id=None if row["task_id"] is None else str(row["task_id"]),
+                approval_id=None if row["approval_id"] is None else str(row["approval_id"]),
+                question_id=None if row["question_id"] is None else str(row["question_id"]),
+                notification_id=(
+                    None if row["notification_id"] is None else str(row["notification_id"])
+                ),
+                artifact_id=None if row["artifact_id"] is None else str(row["artifact_id"]),
+                send_id=None if row["send_id"] is None else str(row["send_id"]),
+                decision=None if row["decision"] is None else str(row["decision"]),
+                decided_by=None if row["decided_by"] is None else int(row["decided_by"]),
+                outcome=Outcome(str(row["outcome"])),
+                error_code=None if row["error_code"] is None else str(row["error_code"]),
+                latency_ms=None if row["latency_ms"] is None else int(row["latency_ms"]),
+                args_digest=None if row["args_digest"] is None else str(row["args_digest"]),
+                sha256=None if row["sha256"] is None else str(row["sha256"]),
+                size_bytes=None if row["size_bytes"] is None else int(row["size_bytes"]),
+                schema_version=int(row["schema_version"]),
+            )
+            for row in rows
+        )
+
+    return await database.read(_op)
+
+
+async def wait_for_audit_rows(database: Database, count: int) -> tuple[AuditRecord, ...]:
+    """Yield to the loop until at least ``count`` audit rows exist, then return them."""
+    rows: tuple[AuditRecord, ...] = ()
+    for _ in range(250):
+        rows = await all_audit_rows(database)
+        if len(rows) >= count:
+            return rows
+        await asyncio.sleep(0.004)
+    return rows
 
 
 def make_runtime(tmp_path: Path, *, settings: Settings | None = None, **kwargs: Any) -> Runtime:
@@ -938,6 +1011,7 @@ async def test_start_follows_the_frozen_order_and_reports_ready(tmp_path: Path) 
         assert snapshot.live is True
         assert snapshot.status is ComponentStatus.ok
         assert [component.name for component in snapshot.components] == [
+            "audit",
             "config",
             "events",
             "logging",
@@ -1048,7 +1122,7 @@ async def test_startup_revocation_audits_each_expired_record_and_token_once(
     try:
         database = runtime.db
         assert database is not None
-        rows = await database.audit.pending_export(limit=1000)
+        rows = await all_audit_rows(database)
         approval_rows = [
             row for row in rows if row.event == APPROVAL_EXPIRED and row.approval_id == approval_id
         ]
@@ -1099,7 +1173,7 @@ async def test_startup_revocation_audits_each_expired_record_and_token_once(
         assert questions is not None
         assert await approvals.revoke() == 0
         assert await questions.revoke() == 0
-        after = await database.audit.pending_export(limit=1000)
+        after = await all_audit_rows(database)
         assert len(after) == 3
 
         logs = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
@@ -1121,7 +1195,7 @@ async def test_startup_revocation_audit_precedes_the_telegram_listener(
         async def start(self) -> None:
             runtime = self.runtime
             assert runtime is not None and runtime.db is not None
-            rows = await runtime.db.audit.pending_export(limit=100)
+            rows = await all_audit_rows(runtime.db)
             pending_approvals = await runtime.db.approvals.count_pending()
             pending_questions = await runtime.db.questions.count_pending()
             observed.append((len(rows), pending_approvals, pending_questions))
@@ -1185,7 +1259,7 @@ async def test_a_grace_window_does_not_write_startup_revocation_audit(tmp_path: 
     try:
         database = runtime.db
         assert database is not None
-        rows = await database.audit.pending_export(limit=1000)
+        rows = await all_audit_rows(database)
         assert [row for row in rows if row.event == APPROVAL_EXPIRED] == []
         assert [row for row in rows if row.event == QUESTION_EXPIRED] == []
         assert [row for row in rows if row.event == "gateway.token_revoked"] == []
@@ -1201,6 +1275,438 @@ async def test_a_grace_window_does_not_write_startup_revocation_audit(tmp_path: 
         ] == []
     finally:
         await runtime.stop()
+
+
+# --------------------------------------------------------------------------- #
+# Audit exporter and gateway audit sink wiring (P8-2-B1b/B2b)
+# --------------------------------------------------------------------------- #
+
+
+async def test_audit_exporter_starts_health_reports_and_stops_cleanly(tmp_path: Path) -> None:
+    """The exporter starts after events, exposes health and leaves no orphan task."""
+    settings = build_settings(tmp_path, audit_dir=tmp_path / "audit")
+    runtime = make_runtime(tmp_path, settings=settings)
+    await runtime.start()
+    try:
+        exporter = runtime.audit_exporter
+        assert isinstance(exporter, AuditExporter)
+        health = runtime.audit_health()
+        assert health is not None
+        assert health.degraded is False
+        assert health.reason_code is None
+        assert health.rows_written == 0
+        assert health.export_backlog == 0
+        assert exporter.writable is True
+
+        snapshot = await runtime.health()
+        assert snapshot.ready is True
+        assert snapshot.status is ComponentStatus.ok
+        component = snapshot.component(AUDIT_COMPONENT)
+        assert component is not None
+        assert component.required is False
+        assert component.status is ComponentStatus.ok
+        assert component.error_code is None
+
+        names = {task.get_name() for task in asyncio.all_tasks()}
+        assert "unsloth-audit-exporter" in names
+        assert "gateway-audit-sink" in names
+        audit_path = tmp_path / "audit" / audit_file_name(START.date())
+        assert audit_path.exists()
+    finally:
+        await runtime.stop()
+
+    assert runtime.audit_exporter is None
+    assert runtime.audit_health() is None
+    await asyncio.sleep(0)
+    names = {task.get_name() for task in asyncio.all_tasks()}
+    assert "unsloth-audit-exporter" not in names
+    assert "gateway-audit-sink" not in names
+    await runtime.stop()  # idempotent
+
+
+async def test_an_unwritable_audit_dir_degrades_and_never_blocks_readiness(tmp_path: Path) -> None:
+    """A blocked audit directory degrades the optional audit component, not startup."""
+    blocked = tmp_path / "blocked"
+    blocked.write_text("not a directory", encoding="utf-8")
+    settings = build_settings(tmp_path, audit_dir=blocked / "audit")
+    runtime = make_runtime(tmp_path, settings=settings)
+    await runtime.start()
+    try:
+        health = runtime.audit_health()
+        assert health is not None
+        assert health.degraded is True
+        assert health.reason_code == AUDIT_REASON_DIR_UNWRITABLE
+
+        snapshot = await runtime.health()
+        assert snapshot.ready is True
+        component = snapshot.component(AUDIT_COMPONENT)
+        assert component is not None
+        assert component.required is False
+        assert component.status is ComponentStatus.degraded
+        assert component.error_code == AUDIT_REASON_DIR_UNWRITABLE
+        # Optional: the process serves and its required aggregate stays ok.
+        assert snapshot.status is ComponentStatus.ok
+    finally:
+        await runtime.stop()
+    await asyncio.sleep(0)
+    names = {task.get_name() for task in asyncio.all_tasks()}
+    assert "unsloth-audit-exporter" not in names
+    assert "gateway-audit-sink" not in names
+
+
+async def test_gateway_audit_hook_persists_auth_call_rotation_and_revocation_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The gateway hook maps ids/enums/digests to tier-1 rows and the JSONL export."""
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    old_id = token_id(GATEWAY_TOKEN)
+    new_id = token_id(ROTATED_GATEWAY_TOKEN)
+    wrong_id = token_id("urg_" + "z" * 43)
+    notification_id = "ntf_" + "1" * 16
+    approval_id = "apr_" + "2" * 16
+    try:
+        gateway = wiring.gateways[0]
+        hook = gateway.audit
+        assert callable(hook)
+
+        hook(
+            "gateway.auth_failed",
+            {"token_id": wrong_id, "peer": "127.0.0.1", "reason": "mismatch"},
+        )
+        hook(
+            "gateway.call.audited",
+            {
+                "tool": "notify_user",
+                "token_id": old_id,
+                "outcome": "ok",
+                "error_code": None,
+                "args_digest": "9" * 64,
+                "latency_ms": 12,
+                "notification_id": notification_id,
+                "join_count": 0,
+            },
+        )
+        hook(
+            "gateway.call.audited",
+            {
+                "tool": "request_approval",
+                "token_id": old_id,
+                "outcome": "rejected",
+                "error_code": "invalid_argument",
+                "args_digest": "8" * 64,
+                "latency_ms": 3,
+                "approval_id": approval_id,
+            },
+        )
+        hook(
+            "gateway.token_rotated",
+            {"old_token_id": old_id, "new_token_id": new_id, "rotation_grace_s": 600},
+        )
+        hook("gateway.token_revoked", {"old_token_id": old_id, "new_token_id": new_id})
+        hook("gateway.auth_ok", {"token_id": old_id, "peer": "127.0.0.1", "reason": "ok"})
+
+        database = runtime.db
+        assert database is not None
+        rows = await wait_for_audit_rows(database, 5)
+        assert len(rows) == 5
+        by_event: dict[str, list[AuditRecord]] = {}
+        for row in rows:
+            by_event.setdefault(row.event, []).append(row)
+        assert set(by_event) == {
+            "gateway.auth_failed",
+            "gateway.call.audited",
+            "gateway.token_rotated",
+            "gateway.token_revoked",
+        }
+
+        failed = by_event["gateway.auth_failed"][0]
+        assert failed.token_id == wrong_id
+        assert failed.outcome is Outcome.rejected
+        assert failed.error_code == "unauthorized"
+        assert failed.severity == "warning"
+        assert failed.origin_module == "mcp"
+
+        calls = by_event["gateway.call.audited"]
+        accepted = [row for row in calls if row.tool == "notify_user"][0]
+        assert accepted.token_id == old_id
+        assert accepted.outcome is Outcome.ok
+        assert accepted.error_code is None
+        assert accepted.args_digest == "9" * 64
+        assert accepted.latency_ms == 12
+        assert accepted.notification_id == notification_id
+        assert accepted.severity == "info"
+        assert accepted.origin_module == "mcp"
+        rejected = [row for row in calls if row.tool == "request_approval"][0]
+        assert rejected.outcome is Outcome.rejected
+        assert rejected.error_code == "invalid_argument"
+        assert rejected.approval_id == approval_id
+        assert rejected.severity == "warning"
+
+        rotated = by_event["gateway.token_rotated"][0]
+        assert rotated.token_id == old_id
+        assert rotated.outcome is Outcome.ok
+        revoked = by_event["gateway.token_revoked"][0]
+        assert revoked.token_id == old_id
+        assert revoked.outcome is Outcome.ok
+
+        blob = repr(rows)
+        for secret in (GATEWAY_TOKEN, ROTATED_GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+            assert secret not in blob
+        assert str(tmp_path) not in blob
+        assert "127.0.0.1" not in blob
+        assert "mismatch" not in blob
+    finally:
+        await runtime.stop()
+
+    exported = tmp_path / "logs" / audit_file_name(START.date())
+    lines = [json.loads(line) for line in exported.read_text(encoding="utf-8").splitlines() if line]
+    assert len(lines) == 5
+    assert {line["event"] for line in lines} == {
+        "gateway.auth_failed",
+        "gateway.call.audited",
+        "gateway.token_rotated",
+        "gateway.token_revoked",
+    }
+    text = exported.read_text(encoding="utf-8")
+    for secret in (GATEWAY_TOKEN, ROTATED_GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+        assert secret not in text
+    assert "notify_user body" not in text
+    for line in lines:
+        assert set(line) == {
+            "audit_id",
+            "ts_ms",
+            "event",
+            "severity",
+            "origin_module",
+            "corr_id",
+            "tool",
+            "token_id",
+            "mcp_session_id",
+            "task_id",
+            "approval_id",
+            "question_id",
+            "notification_id",
+            "artifact_id",
+            "send_id",
+            "decision",
+            "decided_by",
+            "outcome",
+            "error_code",
+            "latency_ms",
+            "args_digest",
+            "sha256",
+            "size_bytes",
+            "schema_version",
+        }
+
+
+async def test_gateway_audit_append_failure_never_breaks_the_hook_and_is_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failing tier-1 append is logged as a class only and never escapes the hook."""
+
+    async def failing_append(self: AuditExporter, _record: AuditRecord) -> None:
+        raise RuntimeError(f"boom {GATEWAY_TOKEN} under {tmp_path}")
+
+    monkeypatch.setattr(AuditExporter, "append", failing_append)
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    try:
+        hook = wiring.gateways[0].audit
+        hook(
+            "gateway.call.audited",
+            {
+                "tool": "get_status",
+                "token_id": token_id(GATEWAY_TOKEN),
+                "outcome": "ok",
+                "error_code": None,
+                "args_digest": "a" * 64,
+                "latency_ms": 1,
+            },
+        )
+        failures: list[dict[str, Any]] = []
+        for _ in range(100):
+            failures = [
+                record
+                for record in log_records(tmp_path)
+                if record.get("event") == "audit.gateway_append_failed"
+            ]
+            if failures:
+                break
+            await asyncio.sleep(0.004)
+        assert failures
+        assert failures[0].get("audit_event") == "gateway.call.audited"
+        assert failures[0].get("error_class") == "RuntimeError"
+        text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        assert GATEWAY_TOKEN not in text
+        assert str(tmp_path) not in text
+        assert "boom" not in text
+        assert runtime.audit_health() is not None
+        assert runtime.audit_health().rows_written == 0
+    finally:
+        await runtime.stop()
+
+
+async def test_audit_tier2_export_uses_the_configured_redactor(tmp_path: Path) -> None:
+    """The exporter masks configured secret values and extra patterns, not the default."""
+    plain_secret = "plainstudiokey0123456789"
+    extra_secret = "CUSTOMSECRET-4242"
+    settings = build_settings(
+        tmp_path,
+        audit_dir=tmp_path / "audit",
+        studio_api_key=plain_secret,
+        redaction_extra_patterns=[r"CUSTOMSECRET-[0-9]+"],
+    )
+    runtime = make_runtime(tmp_path, settings=settings)
+    await runtime.start()
+    try:
+        exporter = runtime.audit_exporter
+        database = runtime.db
+        assert exporter is not None
+        assert database is not None
+        record = AuditRecord(
+            audit_id=runtime.ids.new(IdKind.AUDIT),
+            ts_ms=int(runtime.clock.now().timestamp() * 1000),
+            event="gateway.call.audited",
+            severity="info",
+            origin_module="mcp",
+            corr_id=None,
+            tool=plain_secret,
+            token_id=None,
+            mcp_session_id=None,
+            task_id=None,
+            approval_id=None,
+            question_id=None,
+            notification_id=extra_secret,
+            artifact_id=None,
+            send_id=None,
+            decision=None,
+            decided_by=None,
+            outcome=Outcome.ok,
+            error_code=None,
+            latency_ms=1,
+            args_digest="a" * 64,
+            sha256=None,
+            size_bytes=None,
+            schema_version=database.schema_version,
+        )
+        await exporter.append(record)
+    finally:
+        await runtime.stop()
+
+    exported = tmp_path / "audit" / audit_file_name(START.date())
+    text = exported.read_text(encoding="utf-8")
+    assert plain_secret not in text
+    assert extra_secret not in text
+    lines = [json.loads(line) for line in text.splitlines() if line]
+    row = [line for line in lines if line["audit_id"] == record.audit_id][0]
+    assert row["tool"] == "***"
+    assert row["notification_id"] == "***"
+    logs = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+    assert plain_secret not in logs
+    assert extra_secret not in logs
+
+
+async def test_audit_stops_after_bus_drain_and_before_storage_close_with_final_flush(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Shutdown order: bus drain -> sink drain -> exporter flush/fsync -> storage close."""
+    wiring = make_gateway_runtime(tmp_path, monkeypatch)
+    runtime = wiring.runtime
+    await runtime.start()
+    order: list[str] = []
+
+    original_bus_drain = EventBus.drain
+    original_sink_stop = lifecycle_module._GatewayAuditSink.stop
+    original_exporter_stop = AuditExporter.stop
+    original_aclose = Database.aclose
+
+    async def spy_bus_drain(self: EventBus, timeout_s: float) -> None:
+        order.append("bus_drain")
+        await original_bus_drain(self, timeout_s)
+
+    async def spy_sink_stop(self: Any) -> None:
+        order.append("audit_sink_stop")
+        await original_sink_stop(self)
+
+    async def spy_exporter_stop(self: AuditExporter) -> None:
+        order.append("audit_exporter_stop")
+        await original_exporter_stop(self)
+
+    async def spy_aclose(self: Database, *args: Any, **kwargs: Any) -> Any:
+        order.append("storage_close")
+        return await original_aclose(self, *args, **kwargs)
+
+    monkeypatch.setattr(EventBus, "drain", spy_bus_drain)
+    monkeypatch.setattr(lifecycle_module._GatewayAuditSink, "stop", spy_sink_stop)
+    monkeypatch.setattr(AuditExporter, "stop", spy_exporter_stop)
+    monkeypatch.setattr(Database, "aclose", spy_aclose)
+
+    hook = wiring.gateways[0].audit
+    hook(
+        "gateway.call.audited",
+        {
+            "tool": "get_status",
+            "token_id": token_id(GATEWAY_TOKEN),
+            "outcome": "ok",
+            "error_code": None,
+            "args_digest": "b" * 64,
+            "latency_ms": 1,
+        },
+    )
+    await runtime.stop()
+
+    assert order.index("bus_drain") < order.index("audit_sink_stop")
+    assert order.index("audit_sink_stop") < order.index("audit_exporter_stop")
+    assert order.index("audit_exporter_stop") < order.index("storage_close")
+    assert runtime.audit_exporter is None
+    assert runtime.audit_health() is None
+
+    reopened = await Database.open(
+        runtime.settings,
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+    )
+    try:
+        rows = await all_audit_rows(reopened)
+        assert any(row.event == "gateway.call.audited" and row.tool == "get_status" for row in rows)
+    finally:
+        await reopened.aclose()
+
+    exported = tmp_path / "logs" / audit_file_name(START.date())
+    lines = [json.loads(line) for line in exported.read_text(encoding="utf-8").splitlines() if line]
+    assert any(
+        line["event"] == "gateway.call.audited" and line["tool"] == "get_status" for line in lines
+    )
+
+
+async def test_audit_exporter_and_sink_stop_on_startup_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rolled-back start stops both audit tasks, drops health and closes the file."""
+    wiring = make_gateway_runtime(tmp_path, monkeypatch, fail_start=GatewayBindError(8790))
+    runtime = wiring.runtime
+    with pytest.raises(GatewayBindError):
+        await runtime.start()
+
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.audit_exporter is None
+    assert runtime.audit_health() is None
+    assert runtime.db is None
+    await asyncio.sleep(0)
+    names = {task.get_name() for task in asyncio.all_tasks()}
+    assert "unsloth-audit-exporter" not in names
+    assert "gateway-audit-sink" not in names
+    steps = runtime.steps
+    await runtime.stop()
+    assert runtime.steps == steps
+    audit_path = tmp_path / "logs" / audit_file_name(START.date())
+    if audit_path.exists():
+        audit_path.rename(audit_path.with_suffix(".closed"))
 
 
 async def test_start_refuses_a_non_loopback_gateway_host(tmp_path: Path) -> None:
@@ -2563,12 +3069,19 @@ def install_fake_gateway(
 
     class FakeGatewayServer:
         def __init__(
-            self, *, settings: GatewaySettings, services: GatewayServices, clock: Any, ids: Any
+            self,
+            *,
+            settings: GatewaySettings,
+            services: GatewayServices,
+            clock: Any,
+            ids: Any,
+            audit: Any = None,
         ) -> None:
             self.settings = settings
             self.services = services
             self.clock = clock
             self.ids = ids
+            self.audit = audit
             self.running = False
             self.started = 0
             self.stopped = 0
@@ -2749,6 +3262,7 @@ async def test_gateway_starts_after_telegram_and_registers_required_component(
         assert snapshot.ready is True
         assert snapshot.status is ComponentStatus.ok
         assert [c.name for c in snapshot.components] == [
+            "audit",
             "config",
             "events",
             "gateway",

@@ -83,6 +83,7 @@ async def test_start_stop_reaches_ready_and_leaves_nothing_running(tmp_path: Pat
     assert snapshot.live is True
     assert snapshot.status is ComponentStatus.ok
     assert [component.name for component in snapshot.components] == [
+        "audit",
         "config",
         "events",
         "logging",

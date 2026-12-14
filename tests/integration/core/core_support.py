@@ -35,7 +35,7 @@ from unsloth_remote.events.types import GatewayNotifyRequested
 from unsloth_remote.lifecycle import LifecycleStep, Runtime
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
-from unsloth_remote.ports import DeliveryStatus, Event, NotifyLevel
+from unsloth_remote.ports import AuditRecord, DeliveryStatus, Event, NotifyLevel, Outcome
 from unsloth_remote.storage import Database
 
 #: Fixed instant every integration test starts from (2026-12-12 12:00:00 UTC).
@@ -328,6 +328,54 @@ async def schema_objects(database: Database, kind: str) -> tuple[str, ...]:
     return tuple(await database.read(_op))
 
 
+async def all_audit_rows(database: Database) -> tuple[AuditRecord, ...]:
+    """Return every tier-1 audit row, exported or still pending (no export filter)."""
+
+    def _op(connection: Any) -> tuple[AuditRecord, ...]:
+        rows = connection.exec_driver_sql(
+            "SELECT audit_id, ts_ms, event, severity, origin_module, corr_id, tool, "
+            "token_id, mcp_session_id, task_id, approval_id, question_id, "
+            "notification_id, artifact_id, send_id, decision, decided_by, outcome, "
+            "error_code, latency_ms, args_digest, sha256, size_bytes, schema_version "
+            "FROM audit_logs ORDER BY ts_ms, audit_id"
+        ).mappings()
+        return tuple(
+            AuditRecord(
+                audit_id=str(row["audit_id"]),
+                ts_ms=int(row["ts_ms"]),
+                event=str(row["event"]),
+                severity=str(row["severity"]),
+                origin_module=str(row["origin_module"]),
+                corr_id=None if row["corr_id"] is None else str(row["corr_id"]),
+                tool=None if row["tool"] is None else str(row["tool"]),
+                token_id=None if row["token_id"] is None else str(row["token_id"]),
+                mcp_session_id=(
+                    None if row["mcp_session_id"] is None else str(row["mcp_session_id"])
+                ),
+                task_id=None if row["task_id"] is None else str(row["task_id"]),
+                approval_id=None if row["approval_id"] is None else str(row["approval_id"]),
+                question_id=None if row["question_id"] is None else str(row["question_id"]),
+                notification_id=(
+                    None if row["notification_id"] is None else str(row["notification_id"])
+                ),
+                artifact_id=None if row["artifact_id"] is None else str(row["artifact_id"]),
+                send_id=None if row["send_id"] is None else str(row["send_id"]),
+                decision=None if row["decision"] is None else str(row["decision"]),
+                decided_by=None if row["decided_by"] is None else int(row["decided_by"]),
+                outcome=Outcome(str(row["outcome"])),
+                error_code=None if row["error_code"] is None else str(row["error_code"]),
+                latency_ms=None if row["latency_ms"] is None else int(row["latency_ms"]),
+                args_digest=None if row["args_digest"] is None else str(row["args_digest"]),
+                sha256=None if row["sha256"] is None else str(row["sha256"]),
+                size_bytes=None if row["size_bytes"] is None else int(row["size_bytes"]),
+                schema_version=int(row["schema_version"]),
+            )
+            for row in rows
+        )
+
+    return await database.read(_op)
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     """Read a JSONL log file into decoded records (an absent file yields ``[]``)."""
     if not path.exists():
@@ -356,6 +404,7 @@ __all__ = [
     "STARTUP_ORDER",
     "TABLE_NAMES",
     "RecordingHandler",
+    "all_audit_rows",
     "build_settings",
     "count_rows",
     "event_tasks",

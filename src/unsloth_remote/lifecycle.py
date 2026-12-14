@@ -42,8 +42,12 @@ Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and re
    can listen, the composition root (the single audit owner of P7-6a) writes one
    ``gateway.approval.expired``/``gateway.question.expired`` audit row per revoked
    record plus one ``gateway.token_revoked`` audit row and one
-   ``gateway.token.revoked`` event with token ids only. No lifecycle step is
-   recorded for the media store or sweeper: the frozen trace is unchanged.
+   ``gateway.token.revoked`` event with token ids only. Immediately after the bus
+   the tier-2 audit exporter and the gateway audit sink also start (P8-2-B1b/B2b),
+   before any audit-producing component; an unwritable audit directory degrades the
+   optional ``audit`` health component instead of aborting. No lifecycle step is
+   recorded for the media store, sweeper, audit sink or exporter: the frozen trace
+   is unchanged.
 #. **health** — register ``config``/``storage``/``events``/``logging`` plus the
    optional ``telegram`` component, take the first observation, and require
    readiness before serving anything.
@@ -71,11 +75,13 @@ remaining pending records with ``token_rotated`` (H-3).
 
 Shutdown is the reverse order (§1.3): mark not ready, stop the gateway, stop the media
 cleanup sweeper, close the notification outbox, stop the Telegram transport, close the
-Studio client, stop the Studio monitor/catalog tasks, drain and stop the bus, close the
-database with ``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers. Every step is
+Studio client, stop the Studio monitor/catalog tasks, drain and stop the bus, drain the
+gateway audit sink and flush/fsync/close the tier-2 audit exporter (P8-2-B1b/B2b), close
+the database with ``PRAGMA wal_checkpoint(TRUNCATE)``, flush the log handlers. Every step is
 idempotent; a failed start rolls back what it created — including a half-started
-gateway, the sweeper task, a half-started transport, the monitors and an already-built
-Studio client — and leaves the runtime ``failed``, never half-running.
+gateway, the sweeper task, the audit sink/exporter, a half-started transport, the
+monitors and an already-built Studio client — and leaves the runtime ``failed``, never
+half-running.
 
 Chat ports are wired here, chat behaviour is not (P3-4b)
 -------------------------------------------------------
@@ -150,11 +156,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path
 from types import TracebackType
-from typing import Final, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 from unsloth_remote import __version__ as PACKAGE_VERSION
 from unsloth_remote.config import (
@@ -198,7 +205,11 @@ from unsloth_remote.monitoring.logging import (
     configure_logging,
     get_logger,
 )
+from unsloth_remote.monitoring.redaction import Redactor
 from unsloth_remote.ports import (
+    AuditHealth,
+    AuditRecord,
+    AuditSink,
     CatalogSnapshot,
     Clock,
     IdGenerator,
@@ -219,7 +230,14 @@ from unsloth_remote.security import (
     QUESTION_EXPIRED,
     ApprovalService,
     AuditTrail,
+    AuditWriter,
     QuestionService,
+)
+from unsloth_remote.security.audit import (
+    AUDIT_REASON_DIR_UNWRITABLE,
+    AUDIT_REASON_EXPORT_FAILED,
+    AuditExporter,
+    as_audit_sink,
 )
 from unsloth_remote.security.secrets import SecretFileProvider, verify_effective_secrets
 from unsloth_remote.storage import Database, ReconcileOptions, reconcile
@@ -241,6 +259,7 @@ from unsloth_remote.telegram import (
 from unsloth_remote.telegram.files import TelegramFileUploader, UploadBot
 
 __all__ = [
+    "AUDIT_COMPONENT",
     "CHECK_TIMEOUT_S",
     "GATEWAY_COMPONENT",
     "GATEWAY_DISABLED",
@@ -283,6 +302,33 @@ TELEGRAM_COMPONENT: Final[str] = "telegram"
 #: The required gateway component (P7-4a). Registered when ``gateway.enabled`` is
 #: true and ``required=True``: a gateway that cannot bind aborts startup (§3.2.1).
 GATEWAY_COMPONENT: Final[str] = "gateway"
+
+#: The optional audit-export component (P8-2-B2b). It is always registered
+#: ``required=False``: an unwritable/unsafe audit directory degrades tier-2 export and
+#: is reported as ``degraded`` (path-free reason code), never as a readiness failure.
+AUDIT_COMPONENT: Final[str] = "audit"
+
+#: Task name of the tier-1 gateway audit sink worker (P8-2-B1b).
+_GATEWAY_AUDIT_TASK_NAME: Final[str] = "gateway-audit-sink"
+
+#: Bound of the in-memory gateway audit queue (a sync hook cannot await storage).
+_GATEWAY_AUDIT_QUEUE_SIZE: Final[int] = 256
+
+#: The gateway hook events mapped to tier-1 audit rows. ``gateway.auth_ok`` is
+#: deliberately not persisted (one row per request would be noise); the required
+#: security events are call outcomes, auth failures, rotation and revocation.
+_GATEWAY_AUDIT_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "gateway.call.audited",
+        "gateway.auth_failed",
+        "gateway.token_rotated",
+        "gateway.token_revoked",
+    }
+)
+
+#: Allowed shape of one mapped audit field (ids, tool names, enums, hex digests).
+#: Rejecting `/`, `\`, whitespace and control characters keeps paths and bodies out.
+_AUDIT_FIELD_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 #: ``Runtime.gateway_state`` when ``gateway.enabled`` is false (not an error).
 GATEWAY_DISABLED: Final[str] = "disabled"
@@ -1193,6 +1239,383 @@ def _poller_token(value: object) -> str:
     return POLL_STOPPED
 
 
+def _build_redactor(settings: Settings) -> Redactor:
+    """Build the configured redactor shared by logging and the audit exporter (P8-2-B2b).
+
+    Inputs:
+        settings: the immutable snapshot; reads the four secret carriers
+            (``telegram.bot_token``, ``studio.api_key``, ``gateway.token``,
+            ``gateway.token_previous``) and ``security.redaction_extra_patterns``.
+
+    Outputs:
+        A :class:`~unsloth_remote.monitoring.redaction.Redactor` that masks the six
+        built-in shapes, the configured secret values and every extra pattern. The
+        values are handed straight to the redactor and never logged, formatted or
+        returned.
+
+    Failure modes:
+        :class:`ValueError` from :class:`Redactor` for an invalid extra pattern (a
+        configuration validation error, raised before any audit row can be written).
+    """
+    secrets: list[str] = []
+    for candidate in (
+        settings.telegram.bot_token,
+        settings.studio.api_key,
+        settings.gateway.token,
+        settings.gateway.token_previous,
+    ):
+        if candidate is None:
+            continue
+        try:
+            raw = candidate.get_secret_value()
+        except Exception:  # noqa: BLE001 - a masking source must never fail startup
+            continue
+        if raw:
+            secrets.append(raw)
+    return Redactor(
+        secrets=secrets,
+        extra_patterns=settings.security.redaction_extra_patterns,
+    )
+
+
+def _safe_audit_field(value: object) -> str | None:
+    """Return one audit field only when it is an id/enum/digest-shaped string.
+
+    Inputs:
+        value: a raw value from a gateway audit hook field.
+
+    Outputs:
+        The value when it is a short single-token string (digits, letters, ``_``,
+        ``.``, ``:``, ``-``), unchanged; ``None`` for anything else. A value that the
+        configured redactor would mask is also rejected, so a token-shaped string that
+        reached an id field by mistake never reaches a row.
+
+    Failure modes: none; never raises and never includes the rejected value in a log.
+    """
+    if not isinstance(value, str) or not value or len(value) > 128:
+        return None
+    if _AUDIT_FIELD_RE.fullmatch(value) is None:
+        return None
+    return value
+
+
+def _safe_latency_ms(value: object) -> int | None:
+    """Return a bounded non-negative integer latency, or ``None``.
+
+    Inputs: a raw ``latency_ms`` field from the gateway hook.
+    Outputs: the int when it is not a bool and lies in ``0..10**9``; ``None`` otherwise.
+    Failure modes: none.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if 0 <= value <= 1_000_000_000:
+        return value
+    return None
+
+
+class _GatewayAuditSink:
+    """Sync gateway audit hook that persists ids/enums only through a bounded queue.
+
+    The gateway/server and token authority call their audit hook synchronously from
+    auth and tool paths (``(event, fields) -> None``), while the tier-1 sink
+    (:class:`~unsloth_remote.security.audit.AuditExporter`) appends asynchronously.
+    This adapter maps the four security events (``gateway.call.audited``,
+    ``gateway.auth_failed``, ``gateway.token_rotated``, ``gateway.token_revoked``) to
+    :class:`~unsloth_remote.ports.AuditRecord` rows with ids, enums and digests only,
+    enqueues them on a bounded in-memory queue and lets one background task call
+    ``writer.append``. The hook returns immediately and never raises, so a slow or
+    failing sink can never break authentication or a tool call (B1a/B1b failure policy).
+
+    Inputs:
+        database: the open database (id generator, schema version, clock).
+        writer: the tier-1 append target, normally ``as_audit_sink(exporter)``.
+        clock: the runtime clock (the record ``ts_ms``).
+        redactor: configured redactor; a field value the redactor would mask is dropped
+            instead of stored.
+        max_queue: bound of the queue; an overflow drops the row and logs an ERROR with
+            counters only (never the event body or a secret).
+
+    Outputs:
+        :meth:`__call__` enqueues one record; :meth:`start` / :meth:`stop` own the one
+        named background task.
+
+    Failure modes:
+        None surfaced to the hook. A writer failure is logged (event name, error class
+        and counters only) and the row is not retried; the caller is never failed.
+        :meth:`stop` propagates :class:`asyncio.CancelledError` after restoring the
+        task reference so a cancelled shutdown stays retryable.
+    """
+
+    __slots__ = (
+        "_closing",
+        "_clock",
+        "_database",
+        "_dropped",
+        "_failed",
+        "_max_queue",
+        "_queue",
+        "_redactor",
+        "_task",
+        "_writer",
+    )
+
+    def __init__(
+        self,
+        *,
+        database: Database,
+        writer: AuditSink,
+        clock: Clock,
+        redactor: Redactor,
+        max_queue: int = _GATEWAY_AUDIT_QUEUE_SIZE,
+    ) -> None:
+        """Build an unstarted sink. Failure modes: ``ValueError`` for max_queue <= 0."""
+        if max_queue < 1:
+            raise ValueError("max_queue must be positive")
+        self._database = database
+        self._writer = writer
+        self._clock = clock
+        self._redactor = redactor
+        self._max_queue = int(max_queue)
+        self._queue: asyncio.Queue[AuditRecord | None] = asyncio.Queue(maxsize=self._max_queue)
+        self._task: asyncio.Task[None] | None = None
+        self._closing = False
+        self._dropped = 0
+        self._failed = 0
+
+    def __call__(self, event: str, fields: Mapping[str, Any]) -> None:
+        """Map and enqueue one gateway audit event; never raises.
+
+        Inputs:
+            event: one of the four gateway audit event names.
+            fields: the hook's id/enum/digest mapping (unknown keys are ignored).
+
+        Outputs:
+            ``None``. The row is appended asynchronously by the background task.
+
+        Failure modes:
+            None surfaced: a full queue or a closing sink logs an ERROR with counters
+            only and returns; the auth/tool call is never failed.
+        """
+        if self._closing:
+            self._log_dropped(event, reason="closed")
+            return
+        try:
+            record = self._to_record(event, fields)
+        except Exception as exc:  # noqa: BLE001 - a hook failure must never break auth/calls
+            _LOG.error(
+                "audit.gateway_map_failed",
+                audit_event=event if event in _GATEWAY_AUDIT_EVENTS else "unknown",
+                error_class=type(exc).__name__,
+            )
+            return
+        if record is None:
+            return
+        try:
+            self._queue.put_nowait(record)
+        except asyncio.QueueFull:
+            self._log_dropped(event, reason="full")
+        except Exception as exc:  # noqa: BLE001 - defensive: hook must never raise
+            _LOG.error(
+                "audit.gateway_enqueue_failed",
+                audit_event=record.event,
+                error_class=type(exc).__name__,
+            )
+
+    def _log_dropped(self, event: str, *, reason: str) -> None:
+        """Count and log one dropped hook event with no field value or secret."""
+        self._dropped += 1
+        _LOG.error(
+            "audit.gateway_dropped",
+            audit_event=event if event in _GATEWAY_AUDIT_EVENTS else "unknown",
+            reason=reason,
+            dropped=self._dropped,
+        )
+
+    async def start(self) -> None:
+        """Start the one named background worker (idempotent).
+
+        Failure modes: none; a second call while the task runs is a no-op. Propagates
+        :class:`asyncio.CancelledError` if the caller is cancelled.
+        """
+        if self._task is not None and not self._task.done():
+            return
+        self._closing = False
+        self._task = asyncio.create_task(self._run(), name=_GATEWAY_AUDIT_TASK_NAME)
+
+    async def _run(self) -> None:
+        """Drain queued records through ``writer.append`` until the ``None`` sentinel."""
+        while True:
+            record = await self._queue.get()
+            try:
+                if record is None:
+                    return
+                try:
+                    await self._writer.append(record)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - sink failure never breaks callers
+                    self._failed += 1
+                    _LOG.error(
+                        "audit.gateway_append_failed",
+                        audit_event=record.event,
+                        error_class=type(exc).__name__,
+                        failed=self._failed,
+                    )
+            finally:
+                self._queue.task_done()
+
+    async def stop(self) -> None:
+        """Drain queued rows, then stop the background worker (idempotent, no orphan).
+
+        Inputs: none. Outputs: ``None`` once every queued record has been handed to the
+        writer (or the sink was never started).
+
+        Failure modes: none surfaced — a failed append was already logged and drained;
+        propagates :class:`asyncio.CancelledError` after restoring the task reference so
+        a cancelled shutdown stays retryable.
+        """
+        task, self._task = self._task, None
+        self._closing = True
+        if task is None:
+            return
+        try:
+            if not task.done():
+                await self._queue.put(None)
+            await task
+        except asyncio.CancelledError:
+            if task.cancelled():
+                return
+            self._task = task
+            raise
+        except Exception as exc:  # noqa: BLE001 - a stopped sink cannot block shutdown
+            _LOG.error("audit.gateway_sink_stop_failed", error_class=type(exc).__name__)
+            return
+        if self._dropped or self._failed:
+            _LOG.warning(
+                "audit.gateway_sink_summary",
+                dropped=self._dropped,
+                failed=self._failed,
+            )
+
+    def _to_record(self, event: str, fields: Mapping[str, Any]) -> AuditRecord | None:
+        """Map one hook event to a frozen :class:`AuditRecord` (ids/enums/digests only).
+
+        Returns ``None`` for an event this adapter does not persist (``gateway.auth_ok``
+        and unknown names). The mapping never copies an unknown field key.
+
+        Failure modes: none expected; a programming error propagates to :meth:`__call__`
+        which logs it without failing the caller.
+        """
+        if event not in _GATEWAY_AUDIT_EVENTS:
+            return None
+        now_ms = int(self._clock.now().timestamp() * 1000)
+        audit_id = self._database.new_id(IdKind.AUDIT)
+        schema_version = self._database.schema_version
+
+        if event == "gateway.call.audited":
+            raw_outcome = fields.get("outcome")
+            try:
+                outcome = Outcome(str(raw_outcome))
+            except ValueError:
+                outcome = Outcome.failed
+            severity = "info" if outcome is Outcome.ok else "warning"
+            return AuditRecord(
+                audit_id=audit_id,
+                ts_ms=now_ms,
+                event=event,
+                severity=severity,
+                origin_module="mcp",
+                corr_id=None,
+                tool=self._field(fields.get("tool")),
+                token_id=self._field(fields.get("token_id")),
+                mcp_session_id=None,
+                task_id=None,
+                approval_id=self._field(fields.get("approval_id")),
+                question_id=self._field(fields.get("question_id")),
+                notification_id=self._field(fields.get("notification_id")),
+                artifact_id=None,
+                send_id=self._field(fields.get("send_id")),
+                decision=None,
+                decided_by=None,
+                outcome=outcome,
+                error_code=self._field(fields.get("error_code")),
+                latency_ms=_safe_latency_ms(fields.get("latency_ms")),
+                args_digest=self._field(fields.get("args_digest")),
+                sha256=None,
+                size_bytes=None,
+                schema_version=schema_version,
+            )
+
+        if event == "gateway.auth_failed":
+            return AuditRecord(
+                audit_id=audit_id,
+                ts_ms=now_ms,
+                event=event,
+                severity="warning",
+                origin_module="mcp",
+                corr_id=None,
+                tool=None,
+                token_id=self._field(fields.get("token_id")),
+                mcp_session_id=None,
+                task_id=None,
+                approval_id=None,
+                question_id=None,
+                notification_id=None,
+                artifact_id=None,
+                send_id=None,
+                decision=None,
+                decided_by=None,
+                outcome=Outcome.rejected,
+                error_code="unauthorized",
+                latency_ms=None,
+                args_digest=None,
+                sha256=None,
+                size_bytes=None,
+                schema_version=schema_version,
+            )
+
+        # gateway.token_rotated / gateway.token_revoked: one token_id column exists in
+        # the frozen schema; the affected (old) generation wins, fallback new.
+        token_id = self._field(fields.get("old_token_id")) or self._field(
+            fields.get("new_token_id")
+        )
+        return AuditRecord(
+            audit_id=audit_id,
+            ts_ms=now_ms,
+            event=event,
+            severity="info",
+            origin_module="mcp",
+            corr_id=None,
+            tool=None,
+            token_id=token_id,
+            mcp_session_id=None,
+            task_id=None,
+            approval_id=None,
+            question_id=None,
+            notification_id=None,
+            artifact_id=None,
+            send_id=None,
+            decision=None,
+            decided_by=None,
+            outcome=Outcome.ok,
+            error_code=None,
+            latency_ms=None,
+            args_digest=None,
+            sha256=None,
+            size_bytes=None,
+            schema_version=schema_version,
+        )
+
+    def _field(self, value: object) -> str | None:
+        """Validate and optionally redact one mapped field; reject any other shape."""
+        safe = _safe_audit_field(value)
+        if safe is None:
+            return None
+        if self._redactor.text(safe, max_chars=256) != safe:
+            return None
+        return safe
+
+
 class Runtime:
     """The composition root of the core platform: wire, start, report, stop.
 
@@ -1243,6 +1666,7 @@ class Runtime:
 
     __slots__ = (
         "_approval_service",
+        "_audit_exporter",
         "_bot_proxy",
         "_bus",
         "_card_sender",
@@ -1253,6 +1677,7 @@ class Runtime:
         "_env",
         "_event_factory",
         "_gateway",
+        "_gateway_audit_sink",
         "_gateway_services",
         "_gateway_status",
         "_health",
@@ -1270,6 +1695,7 @@ class Runtime:
         "_question_service",
         "_reconcile_report",
         "_records_rehydrated",
+        "_redactor",
         "_revoked_approval_ids",
         "_revoked_question_ids",
         "_sessions",
@@ -1323,6 +1749,9 @@ class Runtime:
         self._gateway: GatewayServerPort | None = None
         self._gateway_services: GatewayServices | None = None
         self._gateway_status: GatewayStatusProvider | None = None
+        self._audit_exporter: AuditExporter | None = None
+        self._gateway_audit_sink: _GatewayAuditSink | None = None
+        self._redactor: Redactor | None = None
         self._records_rehydrated: bool = False
         self._event_factory: EventFactory | None = None
         provider: SecretFileProvider | None
@@ -1412,6 +1841,28 @@ class Runtime:
     def log_setup(self) -> LoggingSetup | None:
         """The installed logging pipeline, or ``None`` before start / after flush."""
         return self._log_setup
+
+    @property
+    def audit_exporter(self) -> AuditExporter | None:
+        """The running tier-2 audit exporter, or ``None`` before start / after stop.
+
+        Failure modes: none; reads state only.
+        """
+        return self._audit_exporter
+
+    def audit_health(self) -> AuditHealth | None:
+        """Return the cached :class:`~unsloth_remote.ports.AuditHealth`, or ``None``.
+
+        Inputs: none. Outputs: the exporter's cached health snapshot (rows written,
+        export backlog, last rotation, degraded flag and path-free reason code) while
+        the runtime is running, or ``None`` before start / after stop / rollback.
+
+        Failure modes: none; no I/O and never raises.
+        """
+        exporter = self._audit_exporter
+        if exporter is None:
+            return None
+        return exporter.health()
 
     @property
     def health_registry(self) -> HealthRegistry:
@@ -1694,6 +2145,7 @@ class Runtime:
                 self._open_media_store()
                 await self._start_events()
                 self._record(LifecycleStep.EVENTS)
+                await self._start_audit()
                 await self._audit_startup_revocation()
                 await self._start_media_sweeper()
                 await self._start_health()
@@ -1741,7 +2193,11 @@ class Runtime:
             redaction pattern). An unusable log file is *not* a failure: it degrades to
             console-only and is visible in the ``logging`` health component.
         """
-        self._log_setup = configure_logging(self._settings, now=self._clock.now)
+        if self._redactor is None:
+            self._redactor = _build_redactor(self._settings)
+        self._log_setup = configure_logging(
+            self._settings, redactor=self._redactor, now=self._clock.now
+        )
         _LOG.info(
             "app.starting",
             env=self._settings.app.env,
@@ -1933,6 +2389,112 @@ class Runtime:
             revoked=options.revoke_pending,
         )
 
+    async def _start_audit(self) -> None:
+        """Construct and start the audit exporter and gateway audit sink (P8-2-B1b/B2b).
+
+        Runs immediately after the event bus and before the startup-revocation audit,
+        the Telegram transport or the gateway listener, so every audit-producing
+        component writes through the exporter. The exporter is built with the runtime
+        clock, ``cwd`` and the configured redactor (four secrets plus extra patterns),
+        never the pattern-only default. Starting it never fails startup for an
+        unwritable or unsafe audit directory: :meth:`AuditExporter.start` degrades the
+        ``AuditHealth`` state with a path-free reason code and the optional ``audit``
+        health component reports ``degraded``.
+
+        No lifecycle step is recorded: the frozen §1.4 trace is unchanged.
+
+        Failure modes:
+            * ``internal`` when storage did not open (a wiring defect).
+            * :class:`ValueError` from the exporter/sink constructors for invalid
+              bounds (configuration validation already refuses them).
+            * Propagates :class:`asyncio.CancelledError`; the caller's rollback stops
+              both the sink and the exporter.
+        """
+        db = self._require_db()
+        redactor = self._redactor
+        if redactor is None:
+            redactor = _build_redactor(self._settings)
+            self._redactor = redactor
+        exporter = self._audit_exporter
+        if exporter is None:
+            exporter = AuditExporter(
+                db,
+                self._settings.security,
+                cwd=self._cwd,
+                clock=self._clock,
+                redactor=redactor,
+            )
+            self._audit_exporter = exporter
+        await exporter.start()
+        sink = self._gateway_audit_sink
+        if sink is None:
+            sink = _GatewayAuditSink(
+                database=db,
+                writer=as_audit_sink(exporter),
+                clock=self._clock,
+                redactor=redactor,
+            )
+            self._gateway_audit_sink = sink
+        await sink.start()
+        health = exporter.health()
+        _LOG.info(
+            "app.audit_started",
+            writable=exporter.writable,
+            degraded=health.degraded,
+            reason_code=health.reason_code,
+            backlog=health.export_backlog,
+        )
+
+    def _audit_writer(self) -> AuditWriter:
+        """Return the tier-1 audit sink for :class:`~unsloth_remote.security.audit.AuditTrail`.
+
+        Returns:
+            The started :class:`~unsloth_remote.security.audit.AuditExporter` when the
+            audit step ran; otherwise ``database.audit`` directly (the pre-P8 fallback,
+            unreachable once ``_start_audit`` has run).
+
+        Failure modes:
+            :class:`~unsloth_remote.errors.UnslothRemoteError` (``internal``) when the
+            storage step did not run.
+        """
+        exporter = self._audit_exporter
+        if exporter is not None:
+            return exporter
+        return self._require_db().audit
+
+    async def _stop_audit(self) -> None:
+        """Drain the gateway audit sink, then flush/fsync/close the exporter.
+
+        Order is deliberate (P8-2-B1b/B2b): after the bus drained and before storage
+        closes, so queued gateway events are appended to ``audit_logs`` while the
+        database is still open and the exporter's final flush/fsync sees every row.
+        Idempotent: the references are dropped before awaiting and restored only on a
+        cancellation so a retry can finish.
+
+        Failure modes:
+            None surfaced — a failing sink or exporter stop is logged with an error class
+            only and the remaining shutdown runs. Propagates
+            :class:`asyncio.CancelledError` after restoring the reference.
+        """
+        sink, self._gateway_audit_sink = self._gateway_audit_sink, None
+        if sink is not None:
+            try:
+                await sink.stop()
+            except asyncio.CancelledError:
+                self._gateway_audit_sink = sink
+                raise
+            except Exception:  # noqa: BLE001 - a stuck sink cannot block shutdown
+                _LOG.error("app.audit_sink_stop_failed", step="stop")
+        exporter, self._audit_exporter = self._audit_exporter, None
+        if exporter is not None:
+            try:
+                await exporter.stop()
+            except asyncio.CancelledError:
+                self._audit_exporter = exporter
+                raise
+            except Exception:  # noqa: BLE001 - export failure is degraded, not fatal
+                _LOG.error("app.audit_exporter_stop_failed", step="stop")
+
     async def _audit_startup_revocation(self) -> None:
         """Audit the startup emergency revocation once the audit trail and bus exist.
 
@@ -1959,7 +2521,7 @@ class Runtime:
             return
         db = self._require_db()
         corr_id = self._ids.new(IdKind.CORRELATION)
-        audit = AuditTrail(database=db, sink=db.audit)
+        audit = AuditTrail(database=db, sink=self._audit_writer())
         expiry_origin = Origin(
             module="main",
             corr_id=corr_id,
@@ -2272,6 +2834,13 @@ class Runtime:
             raise _internal("the registered health components drifted from the contract")
         for name, check in checks.items():
             self._health.register(name, check, required=True, timeout_s=CHECK_TIMEOUT_S)
+        if self._audit_exporter is not None:
+            self._health.register(
+                AUDIT_COMPONENT,
+                self._check_audit,
+                required=False,
+                timeout_s=CHECK_TIMEOUT_S,
+            )
         if self._settings.telegram.enabled:
             self._health.register(
                 TELEGRAM_COMPONENT,
@@ -2473,7 +3042,7 @@ class Runtime:
                 self._bot_proxy, owner_chat_id=self._owner_chat_id()
             )
         latch = SingleResolutionLatch(clock=self._clock)
-        audit = AuditTrail(database=db, sink=db.audit)
+        audit = AuditTrail(database=db, sink=self._audit_writer())
         self._approval_service = ApprovalService(
             database=db,
             latch=latch,
@@ -2698,11 +3267,15 @@ class Runtime:
         )
         self._gateway_status = status
         self._gateway_services = services
+        audit_sink = self._gateway_audit_sink
+        if audit_sink is None:
+            raise _internal("the gateway audit sink must be started before the gateway")
         server = GatewayServer(
             settings=settings,
             services=services,
             clock=self._clock,
             ids=self._ids,
+            audit=audit_sink,
         )
         self._gateway = server
         server_holder.append(server)
@@ -2894,6 +3467,28 @@ class Runtime:
             return CheckOutcome.ok()
         return CheckOutcome.down("internal")
 
+    def _check_audit(self) -> CheckOutcome:
+        """Probe the optional audit exporter from its cached health (no I/O).
+
+        Returns:
+            ``ok`` while the exporter is writable and not degraded,
+            ``degraded(reason_code)`` for a tier-2 dir/ACL/export/retention failure
+            (path-free code) and ``unknown`` when no exporter exists. It never returns
+            ``down``: the component is registered ``required=False`` so an unwritable
+            audit directory degrades the process, never blocks readiness (§4.8.4).
+
+        Failure modes: none; reads cached state only.
+        """
+        exporter = self._audit_exporter
+        if exporter is None:
+            return CheckOutcome.unknown()
+        health = exporter.health()
+        if health.degraded:
+            return CheckOutcome.degraded(health.reason_code or AUDIT_REASON_EXPORT_FAILED)
+        if not exporter.writable:
+            return CheckOutcome.degraded(AUDIT_REASON_DIR_UNWRITABLE)
+        return CheckOutcome.ok()
+
     def _check_config(self) -> CheckOutcome:
         """Probe the settings invariants the root depends on (no I/O).
 
@@ -3033,6 +3628,7 @@ class Runtime:
             self._clear_services()
             await self._close_bus()
             self._record(LifecycleStep.DRAIN)
+            await self._stop_audit()
             await self._close_storage()
             self._record(LifecycleStep.STORAGE_CLOSED)
             self._flush_logs()
@@ -3131,6 +3727,7 @@ class Runtime:
         await self._stop_studio_workers()
         self._clear_services()
         await self._close_bus()
+        await self._stop_audit()
         await self._close_storage()
         _LOG.error(
             "app.startup_failed",
