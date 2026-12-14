@@ -171,9 +171,23 @@ defaults to `[]` so journey tests never resolve a machine-local home sandbox.
 `RecordingUploader` accepts optional scripted receipts for the egress-failure test.
 Run with `.\.venv\Scripts\python.exe -m pytest tests/e2e/journey/test_journey_workspace.py -q`.
 The existing P7-8 e2e file `tests/e2e/mcp/test_gateway_workspace.py` remains the
-gateway-realism suite for the same tool. Live Test 1-4 evidence and the owner
-restart/refresh step for the seven-tool catalogue are recorded in
-`docs/TEST_REPORT.md`.
+gateway-realism suite for the same tool. Live Test 1-4 evidence, the live P7-9
+verification and the owner restart/refresh step for the seven-tool catalogue are
+recorded in `docs/TEST_REPORT.md`.
+
+Live P7-9 verification (owner-run): a direct real MCP `send_workspace_file` call on
+the workspace-relative ComfyUI image `moss_still_life_00001_.png` (`735730` bytes)
+returned `Delivered.` with `send_id` `snd_020cc46df41f3a1e`, `artifact_id`
+`art_jDgDu9VGaYKYSDuJLk9U4g` and `sha256`
+`943963277a28bdb40b62a357bb5cd6d8306d8c3af080ed60043a122e352bba79`; the stored
+artifact was `image/png`, `ready`, `egress`, and the `media_sends` row was
+`delivered` (attempts `1`, `telegram_message_id` `10`). The
+`gateway.call.audited` row had tool `send_workspace_file`, outcome `ok`, populated
+`artifact_id`/`send_id`/`sha256`/`size_bytes` and no path/filename. Calling with
+`C:\Windows\win.ini` returned `workspace_path_outside_root` (`retryable=false`,
+`retry_after_s=null`, `next_action` set, no Telegram upload, no path echo). Studio
+discovery showed 7 tools including `send_workspace_file` after refresh; the owner can
+now invoke it from Studio chat (reopen/refresh the chat if the cached list is stale).
 
 ## Coverage policy
 

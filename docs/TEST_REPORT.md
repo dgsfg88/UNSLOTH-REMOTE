@@ -963,7 +963,9 @@ uploader, refuses outside-root and missing/empty-root paths without an upload, a
 on egress failure returns the ingested artifact id so `send_file(artifact_id)`
 retries without re-reading or re-ingesting the workspace file. The persisted audit row
 carries `artifact_id`/`sha256`/`size_bytes` and no path, filename or file bytes.
-No production defect was found during this task.
+Live P7-9 verification then confirmed the direct real MCP call, its audit row,
+outside-root refusal and seven-tool Studio discovery after refresh. No production
+defect was found during this task.
 
 ## Harness changes
 
@@ -996,22 +998,46 @@ errors, schema failure with zero FS and no log path) also passes unchanged.
 
 ## Live gap closure and owner step for the seventh tool
 
-- The live Test 1-4 run above used the six-tool registration. P7-9 wires the real
-  `WorkspaceFileIngress` into `Runtime` and the e2e suite proves the seventh tool.
-  `GET /api/mcp/servers/{id}/tools` will list `mcp__<server_id>__send_workspace_file`
-  only after Studio refreshes its in-process tool cache.
-- **Studio registration does not need to be re-created** (URL, token, display name
-  and headers are unchanged). It **does need one refresh** so the cached catalogue
-  picks up the seventh tool.
-- **Exact restart step for the owner:** (1) stop the running `unsloth-remote` bot
-  process/service; (2) start it again with the P7-9 build (same config; ensure
-  `media.workspace_roots` points at the intended workspace directory); (3) in
-  Unsloth Studio open Settings → Agents (MCP servers), select the registered
-  `unsloth-remote` server and press **Refresh** (equivalent:
-  `POST /api/mcp/servers/{server_id}/refresh` with the owner API key); (4) confirm
-  the tool list shows 7 tools including `send_workspace_file`. If Studio itself is
-  restarted, its tool cache is empty and the next chat send re-discovers the seven
-  tools automatically.
+The live Test 1-4 run above used the six-tool registration. P7-9 wires the real
+`WorkspaceFileIngress` into `Runtime`; the e2e suite proves the seventh tool, and the
+owner-run live verification below closes the gap. Studio's in-process tool cache was
+refreshed for the registered server (registration URL/token/headers unchanged, no
+re-registration needed), and discovery now reports the seven-tool catalogue.
+
+### Live P7-9 verification (owner-run)
+
+- **Direct real MCP call to `send_workspace_file`** on the workspace-relative ComfyUI
+  image `moss_still_life_00001_.png` (`735730` bytes): the tool returned
+  `Delivered.`, `send_id` `snd_020cc46df41f3a1e`, `artifact_id`
+  `art_jDgDu9VGaYKYSDuJLk9U4g`, `size_bytes` `735730`, `sha256`
+  `943963277a28bdb40b62a357bb5cd6d8306d8c3af080ed60043a122e352bba79`.
+- **Stored metadata and send row:** detected MIME `image/png`, state `ready`,
+  direction `egress`; `media_sends` status `delivered`, attempts `1`,
+  `telegram_message_id` `10`. The image was delivered to Telegram.
+- **Audit row confirmed:** event `gateway.call.audited`, tool `send_workspace_file`,
+  outcome `ok`, with `artifact_id`, `send_id`, `sha256` and `size_bytes` populated
+  and no path or filename recorded.
+- **Outside-root error path:** calling `send_workspace_file` with
+  `C:\Windows\win.ini` returned `is_error=true` with
+  `structured_content.error.code = workspace_path_outside_root`,
+  `retryable=false`, `retry_after_s=null`, `next_action` set; there was no Telegram
+  upload and no path echo in the result or audit row.
+- **Studio discovery:** after refresh, Studio showed all **7 tools** including
+  `send_workspace_file`.
+
+The owner can now invoke the seventh tool from Studio chat. If a Studio chat or
+session has the old six-tool catalogue cached, reopen the chat / refresh the exposed
+server tools (or restart Studio) so the seven-tool list is reloaded.
+
+- **Exact restart step for the owner (already applied for the live run, kept for
+  reference):** (1) stop the running `unsloth-remote` process/service; (2) start it
+  again with the P7-9 build (same config; ensure `media.workspace_roots` points at
+  the intended workspace directory); (3) in Unsloth Studio open Settings → Agents
+  (MCP servers), select the registered `unsloth-remote` server and press **Refresh**
+  (equivalent: `POST /api/mcp/servers/{server_id}/refresh` with the owner API key);
+  (4) confirm the tool list shows 7 tools including `send_workspace_file`. If Studio
+  itself is restarted, its tool cache is empty and the next chat send re-discovers
+  the seven tools automatically.
 
 ## Commands and results (exact)
 
@@ -1053,10 +1079,11 @@ transport or media-integrity defect.
 
 ## Limitations and risks
 
-1. **Live seventh-tool call remains owner-run.** The offline e2e proves the real
-   MCP transport, resolver, store, egress and audit sink; the actual Studio chat
-   invocation of `mcp__<server_id>__send_workspace_file` after the restart/refresh
-   step above is a live owner verification, like Test 1-4.
+1. **Live seventh-tool evidence is a direct real MCP call plus Studio discovery.**
+   The owner-run live check above verified the direct `send_workspace_file` call,
+   media rows, audit row, outside-root refusal and seven-tool Studio discovery;
+   invoking it from a Studio chat model turn remains a user-facing action now
+   available to the owner (reopen/refresh the chat if tools are cached).
 2. **Telegram uploader is a recording fake** in this journey (as in P7-5); real Bot
    API upload is covered by its own unit/integration tests and by live Test 4.
 3. **Audit sink in the journey harness is the production adapter writing directly to
