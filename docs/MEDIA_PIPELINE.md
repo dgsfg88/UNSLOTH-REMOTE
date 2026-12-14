@@ -238,25 +238,34 @@ explicitly. No MCP tool or lifecycle wiring is included in this module.
 - Roots are expanded (`~`), required to be absolute and free of `..`, and
   compared case-insensitively via `os.path.normcase` + `os.path.commonpath`.
   An empty root list fails at ingest with `workspace_root_not_configured`.
-- A **relative** path is accepted only when exactly one root is configured;
-  otherwise `workspace_path_ambiguous` (including two roots that contain the
-  same file). It is joined to the single root and containment-verified.
-- An **absolute** path is accepted only inside a configured root. With nested
-  roots the most specific (longest) root is selected deterministically. Missing
-  root directories are checked at ingest time (`workspace_path_not_found`).
-- Syntax is validated **before any filesystem call** (MC-05): empty, NUL,
-  control characters, UNC (`\\`, `//`) and device namespaces (`\\?\`, `\\.\`),
-  alternate data streams (`:` outside an absolute Windows drive prefix),
-  drive-relative forms (`C:foo`), `..` components, Windows reserved device
+- **Root usability is validated before the requested path is touched** (C2):
+  a usable root must exist, be a directory and its own `lstat` must not be a
+  symlink, junction or reparse point. Missing roots, file-as-root and
+  symlinked/junction/broken-link roots are unusable and skipped for path
+  matching; if **no** configured root is usable, ingest fails with
+  `workspace_root_not_configured`. The root selected for a path is re-verified
+  immediately before open (not only the components below it).
+- A **relative** path is accepted only when exactly one usable root is
+  configured; otherwise `workspace_path_ambiguous` (including two usable roots
+  that contain the same file). It is joined to the single usable root and
+  containment-verified.
+- An **absolute** path is accepted only inside a usable configured root. With
+  nested roots the most specific (longest) root is selected deterministically.
+  A missing target file inside a usable root remains `workspace_path_not_found`.
+- Syntax is validated **before any target filesystem call** (MC-05): empty,
+  NUL, control characters, UNC (`\\`, `//`) and device namespaces (`\\?\`,
+  `\\.\`), alternate data streams (`:` outside an absolute Windows drive
+  prefix), drive-relative forms (`C:foo`), `..` components **including trimmed
+  forms such as `.. `, `.. .` and `...`** (Windows strips trailing spaces/dots,
+  so these are rejected lexically as defense in depth), Windows reserved device
   names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`, including `.ext`
   forms) and root-relative Windows paths are refused with
   `workspace_path_outside_root`. A Windows drive path on POSIX is also
   refused.
 - Every component **below** the configured root is checked with `lstat` for
   symlink/junction/reparse points (`workspace_path_symlink`); the target is
-  additionally re-checked with `realpath` containment. A root that is itself a
-  symlink is owner-configured and resolved by `realpath`; components beneath
-  it may not be links.
+  additionally re-checked with `realpath` containment. Roots themselves must
+  not be symlinks/junctions/reparse points.
 - The target must be a regular file (`workspace_path_not_regular` for
   directories, devices, FIFOs/sockets, hard links with `st_nlink > 1`, or a
   file whose length changes between `lstat`/`fstat`/read).
@@ -290,11 +299,11 @@ MC-08 limits; stored size by `media.quota_bytes`.
 
 | Code | Meaning |
 | --- | --- |
-| `workspace_root_not_configured` | No roots passed to the resolver. |
-| `workspace_path_ambiguous` | Relative path supplied with zero or more than one root. |
-| `workspace_path_outside_root` | Illegal path shape (syntax list above) or a path outside every configured root (lexical or `realpath`). |
+| `workspace_root_not_configured` | No roots passed to the resolver, or no configured root is usable (missing, not a directory, symlink/junction/reparse). |
+| `workspace_path_ambiguous` | Relative path supplied with zero or more than one usable root. |
+| `workspace_path_outside_root` | Illegal path shape (syntax list above) or a path outside every usable configured root (lexical or `realpath`). |
 | `workspace_path_symlink` | A component below the root, or the target, is a symlink, junction or reparse point. |
-| `workspace_path_not_found` | Target (or its root) is missing or unreadable. |
+| `workspace_path_not_found` | Target file is missing or unreadable inside a usable root. |
 | `workspace_path_not_regular` | Directory, device, FIFO/socket, hard-linked file, or file changed during the read. |
 | `media_too_large` | Above the effective workspace cap or `media.max_text_bytes`. |
 | `media_type_rejected` / `media_quarantined` | Magic-byte validator refusal (unknown/executable/HTML/SVG/denied extension/corrupt container). |
@@ -470,12 +479,15 @@ Suites:
   rejection/exception receipts, no-repository path, disallowed stored MIME,
   upload-limit combination, media does not import telegram/execute input.
 - `tests/unit/media/test_workspace.py` — P5-10 resolver: absolute/relative
-  paths, multiple/nested/missing roots, ambiguity, traversal/outside root,
-  illegal shapes (NUL, UNC/device, ADS, drive-relative, reserved device
-  names), missing/directory, symlink file/directory, Windows junction,
-  hardlink, oversize upload and gateway cap, magic-byte MIME (wrong magic,
-  PE, denied extension, corrupt PNG), untrusted declared metadata, quota,
-  single descriptor with `O_NOFOLLOW`, no path/body in logs or errors, SHA/size.
+  paths, multiple/nested roots, root usability (missing root, file-as-root,
+  symlink/junction/broken-link root, all-unusable roots, one usable + one
+  unusable root, root re-checked before open), ambiguity, traversal/outside
+  root including `.. ` trimmed forms, illegal shapes (NUL, UNC/device, ADS,
+  drive-relative, reserved device names), missing/directory target, symlink
+  file/directory, Windows junction, hardlink, oversize upload and gateway cap,
+  magic-byte MIME (wrong magic, PE, denied extension, corrupt PNG), untrusted
+  declared metadata, quota, single descriptor with `O_NOFOLLOW`, no path/body
+  in logs or errors, SHA/size.
 - `tests/integration/media/test_media_integration.py` — SQLite repository +
   `FileMediaStore` + `MediaArtifactEgress` + fake uploader end-to-end,
   dedupe surviving database reopen, ZIP bomb leaves no rows/files, owner

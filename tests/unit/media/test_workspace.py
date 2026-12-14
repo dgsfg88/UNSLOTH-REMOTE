@@ -104,7 +104,9 @@ async def test_relative_path_requires_exactly_one_root(tmp_path: Path):
         assert record.display_name == "hello.txt"
         assert record.sha256 == hashlib.sha256(data).hexdigest()
 
-        multiple = _ingress(env, [root, tmp_path / "other"])
+        other = tmp_path / "other"
+        other.mkdir()
+        multiple = _ingress(env, [root, other])
         await _expect_code("workspace_path_ambiguous", multiple.ingest("notes/hello.txt"))
 
 
@@ -200,6 +202,17 @@ async def test_illegal_path_shapes_rejected_before_fs(tmp_path: Path):
             await _expect_code(
                 "workspace_path_outside_root", ingress.ingest(str(root) + r"\..\file.txt")
             )
+        # Windows trims trailing spaces/dots: reject parent-like components
+        # lexically before any filesystem call (defense in depth).
+        for traversal in (
+            ".. /file.txt",
+            ".. ./file.txt",
+            "sub/.. /file.txt",
+            "sub/.. ./file.txt",
+            ".../file.txt",
+            str(root / ".. /file.txt"),
+        ):
+            await _expect_code("workspace_path_outside_root", ingress.ingest(traversal))
 
 
 async def test_missing_and_directory_and_root_missing(tmp_path: Path):
@@ -216,7 +229,134 @@ async def test_missing_and_directory_and_root_missing(tmp_path: Path):
 
         missing_root = tmp_path / "missing-root"
         missing_ingress = _ingress(env, [missing_root])
-        await _expect_code("workspace_path_not_found", missing_ingress.ingest("anything.txt"))
+        error = await _expect_code(
+            "workspace_root_not_configured", missing_ingress.ingest("anything.txt")
+        )
+        assert str(missing_root) not in error.user_message
+        assert str(missing_root) not in str(error)
+
+
+async def test_root_symlink_is_unusable_and_missing_target_stays_not_found(tmp_path: Path):
+    real_root = tmp_path / "real-root"
+    real_root.mkdir()
+    _write(real_root, "file.png", fb.tiny_png())
+    root_link = tmp_path / "root-link"
+    if not _make_symlink(real_root, root_link, directory=True):
+        pytest.skip("directory symlink creation is not permitted on this host")
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [root_link])
+        error = await _expect_code("workspace_root_not_configured", ingress.ingest("file.png"))
+        assert str(root_link) not in error.user_message
+        assert str(root_link) not in str(error)
+        await _expect_code(
+            "workspace_root_not_configured", ingress.ingest(str(real_root / "file.png"))
+        )
+        # With a valid root, a missing target still reports not-found (not root).
+        valid = _ingress(env, [real_root])
+        await _expect_code("workspace_path_not_found", valid.ingest("missing.png"))
+
+
+async def test_root_broken_symlink_is_unusable(tmp_path: Path):
+    missing_target = tmp_path / "does-not-exist"
+    root_link = tmp_path / "broken-root-link"
+    if not _make_symlink(missing_target, root_link, directory=True):
+        pytest.skip("directory symlink creation is not permitted on this host")
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [root_link])
+        await _expect_code("workspace_root_not_configured", ingress.ingest("anything.txt"))
+
+
+async def test_root_that_is_a_file_is_unusable(tmp_path: Path):
+    file_root = tmp_path / "root-file"
+    file_root.write_text("not a directory", encoding="utf-8")
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [file_root])
+        await _expect_code("workspace_root_not_configured", ingress.ingest("anything.txt"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junction test")
+async def test_windows_junction_root_is_unusable(tmp_path: Path):
+    import _winapi
+
+    create_junction = getattr(_winapi, "CreateJunction", None)
+    if create_junction is None:  # pragma: no cover - platform dependent
+        pytest.skip("CreateJunction unavailable")
+
+    target = tmp_path / "junction-target"
+    target.mkdir()
+    _write(target, "file.png", fb.tiny_png())
+    junction = tmp_path / "junction-root"
+    try:
+        create_junction(str(target), str(junction))
+    except OSError:  # pragma: no cover - platform dependent
+        pytest.skip("junction creation failed")
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [junction])
+        await _expect_code("workspace_root_not_configured", ingress.ingest("file.png"))
+        await _expect_code(
+            "workspace_root_not_configured", ingress.ingest(str(target / "file.png"))
+        )
+
+
+async def test_all_unusable_roots_yield_root_not_configured(tmp_path: Path):
+    missing = tmp_path / "missing-root"
+    file_root = tmp_path / "root-file"
+    file_root.write_text("not a directory", encoding="utf-8")
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [missing, file_root])
+        await _expect_code("workspace_root_not_configured", ingress.ingest("file.png"))
+        await _expect_code(
+            "workspace_root_not_configured", ingress.ingest(str(file_root / "file.png"))
+        )
+
+
+async def test_one_usable_root_ignores_unusable_root(tmp_path: Path):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    _write(root, "hello.txt", fb.text_bytes("ok\n"))
+    missing = tmp_path / "missing-root"
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [missing, root])
+        record = await ingress.ingest("hello.txt")
+        assert record.detected_mime == "text/plain"
+        # An absolute path under the unusable root is not accepted.
+        await _expect_code(
+            "workspace_path_outside_root", ingress.ingest(str(missing / "hello.txt"))
+        )
+
+
+async def test_root_rechecked_before_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = tmp_path / "workspace"
+    root.mkdir()
+    source = _write(root, "file.png", fb.tiny_png())
+    decoy = tmp_path / "decoy-root"
+    decoy.mkdir()
+    (decoy / "file.png").write_bytes(fb.tiny_png())
+
+    # Replace the root with a symlink after the initial root check but before open.
+    if not _make_symlink(decoy, tmp_path / "probe-link", directory=True):
+        pytest.skip("directory symlink creation is not permitted on this host")
+    (tmp_path / "probe-link").unlink()
+
+    original_verify = WorkspaceFileIngress._verify_components
+
+    def swap_root(self: WorkspaceFileIngress, selected_root: str, candidate: str) -> None:
+        original_verify(self, selected_root, candidate)
+        selected = Path(selected_root)
+        selected.rename(tmp_path / "workspace-moved")
+        os.symlink(decoy, selected, target_is_directory=True)
+
+    monkeypatch.setattr(WorkspaceFileIngress, "_verify_components", swap_root)
+
+    async with media_env(tmp_path) as env:
+        ingress = _ingress(env, [root])
+        await _expect_code("workspace_root_not_configured", ingress.ingest(str(source)))
 
 
 async def test_symlink_file_and_directory_component_rejected(tmp_path: Path):

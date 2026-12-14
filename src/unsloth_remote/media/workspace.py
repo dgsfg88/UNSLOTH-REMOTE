@@ -10,11 +10,17 @@ Safety model (``docs/SECURITY.md`` MC-02, MC-05, MC-08):
 
 * Paths are validated **syntactically before any filesystem call**: empty/NUL,
   control characters, UNC/device namespaces, alternate data streams (``:``),
-  ``..`` components, drive-relative paths and Windows device names are refused
-  with ``workspace_path_outside_root``.
-* A relative path is only accepted when exactly one root is configured; more
-  than one root yields ``workspace_path_ambiguous``. An absolute path must be
-  lexically contained in a configured root (the most specific root wins when
+  ``..`` components (including trimmed forms such as ``.. `` / ``.. .``),
+  drive-relative paths and Windows device names are refused with
+  ``workspace_path_outside_root``.
+* Before the requested path is touched, roots are validated: a usable root
+  must exist, be a directory and have a non-link ``lstat`` (no symlink, junction
+  or reparse point). If no root is usable the result is
+  ``workspace_root_not_configured``; the selected root is re-verified before
+  open.
+* A relative path is only accepted when exactly one usable root is configured;
+  more than one root yields ``workspace_path_ambiguous``. An absolute path must
+  be lexically contained in a usable root (the most specific root wins when
   roots are nested).
 * Every component below the root is checked for symlink/junction/reparse
   points (``workspace_path_symlink``); the final target must be a single-link
@@ -138,6 +144,12 @@ def _validate_syntax(raw: str) -> None:
             raise workspace_path_outside_root()
         if not part:
             continue
+        # Windows trims trailing dots and spaces from a component, so forms
+        # such as ``.. `` / ``.. .`` / ``...`` act as parent references even
+        # though they are not literally ``..``. Reject them lexically before
+        # any filesystem call (defense in depth).
+        if set(part) <= {".", " "} and part.count(".") >= 2:
+            raise workspace_path_outside_root()
         trimmed = part.rstrip(" .")
         if not trimmed:
             continue
@@ -147,6 +159,21 @@ def _validate_syntax(raw: str) -> None:
         stem = trimmed.split(".", 1)[0].upper()
         if stem in _WINDOWS_DEVICE_NAMES:
             raise workspace_path_outside_root()
+
+
+def _root_is_usable(root: str) -> bool:
+    """Return ``True`` when ``root`` exists, is a directory and is not a link.
+
+    A root must be a real directory: a symlink, junction/reparse point, regular
+    file or missing path is not a usable workspace root (ADR-004 §3, C2).
+    """
+    try:
+        info = os.lstat(root)
+    except OSError:
+        return False
+    if _is_link_stat(info):
+        return False
+    return stat.S_ISDIR(info.st_mode)
 
 
 def _is_within(root: str, target: str) -> bool:
@@ -246,8 +273,21 @@ class WorkspaceFileIngress:
             TELEGRAM_BOT_API_UPLOAD_LIMIT_BYTES,
         )
 
+    def _usable_roots(self) -> tuple[str, ...]:
+        """Return the configured roots that exist, are directories and are not links."""
+        return tuple(root for root in self._roots if _root_is_usable(root))
+
+    def _require_usable_root(self, root: str) -> None:
+        """Re-validate a selected root itself immediately before use."""
+        if not _root_is_usable(root):
+            raise workspace_root_not_configured()
+
     def _resolve_candidate(self, raw: str) -> tuple[str, str]:
         """Map an untrusted path string to ``(root, lexical_candidate)``.
+
+        Root usability is validated **before** touching the requested path: a
+        missing root, a non-directory root or a symlinked/junction/reparse root
+        is unusable, and no usable root yields ``workspace_root_not_configured``.
 
         Raises:
             UnslothRemoteError: ``workspace_root_not_configured``,
@@ -255,20 +295,23 @@ class WorkspaceFileIngress:
         """
         if not self._roots:
             raise workspace_root_not_configured()
+        usable_roots = self._usable_roots()
+        if not usable_roots:
+            raise workspace_root_not_configured()
         _validate_syntax(raw)
 
         is_absolute = os.path.isabs(raw) if os.name == "nt" else raw.startswith("/")
         if not is_absolute:
-            if len(self._roots) != 1:
+            if len(usable_roots) != 1:
                 raise workspace_path_ambiguous()
-            root = self._roots[0]
+            root = usable_roots[0]
             candidate = os.path.abspath(os.path.join(root, raw))
             if not _is_within(root, candidate):
                 raise workspace_path_outside_root()
             return root, candidate
 
         candidate = os.path.normpath(raw)
-        matches = [root for root in self._roots if _is_within(root, candidate)]
+        matches = [root for root in usable_roots if _is_within(root, candidate)]
         if not matches:
             raise workspace_path_outside_root()
         # Nested roots: the most specific (longest) root wins deterministically.
@@ -346,6 +389,7 @@ class WorkspaceFileIngress:
     def _read_source(self, path: str) -> tuple[bytes, str | None]:
         """Resolve the path, enforce containment and read the bounded bytes."""
         root, candidate = self._resolve_candidate(path)
+        self._require_usable_root(root)
         self._verify_components(root, candidate)
 
         # realpath containment as a second layer after the component walk.
@@ -354,6 +398,8 @@ class WorkspaceFileIngress:
         if not _is_within(root_real, target_real):
             raise workspace_path_outside_root()
 
+        # Re-verify the root itself before open, not only the components below it.
+        self._require_usable_root(root)
         limit = self.effective_limit_bytes()
         data = self._open_single_descriptor(candidate, limit)
         return data, os.path.basename(candidate) or None
