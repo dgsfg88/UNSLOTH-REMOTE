@@ -17,13 +17,15 @@ Telegram  <-- outbound long polling --  unsloth-remote (this repo)
 | --- | --- |
 | Config, storage, events, logging, lifecycle, secret provider | implemented (Phase 2, accepted) |
 | Telegram transport: bootstrap, long polling, `/start`, `/help`, `/status`, `/settings` | implemented (P3-1, P3-1b, P3-2) |
-| Studio REST client, upstream MCP gateway, approvals, media | **not yet** (Phase 4/5/7) |
+| Studio REST client, upstream MCP gateway, approvals, media storage/egress | implemented (Phases 4, 5 and 7); Telegram media download and some media validators/extractors are still open (P5-2, P5-4, P5-5, P5-7) |
+| Studio gateway registration | helper script and this page (§6); a real Studio chat calling a gateway tool is verified by the owner / P7-5 |
 | Install/update/backup/autostart scripts | this page covers the install skeleton; update, backups and autostart are P8-4 |
 
 So an install today gives you: a working virtual environment, a validated
-configuration, a running process and a Telegram bot that connects and answers the
-commands above. The gateway registration in §6 is **preparatory**: it becomes
-functional when P4-8 lands. Nothing here is a release claim.
+configuration, a running process, a Telegram bot that connects and answers the
+commands above, and a loopback MCP gateway that can be registered in Studio with
+the helper in §6. Update, backup/restore, health-check, token-rotation and
+autostart scripts are still P8-4. Nothing here is a release claim.
 
 ## 1. Prerequisites
 
@@ -218,26 +220,75 @@ the secret file for a long-lived installation. `.env` is **not** loaded
 automatically (there is no dotenv dependency); it is a template for
 `secrets/secrets.env`.
 
-## 6. Register the gateway in Studio (preparatory)
+## 6. Register the gateway in Studio
 
 Studio agents notify, ask and request approval through **our** loopback MCP
 server. Studio registers it as an external MCP server; it never gets a public
-address.
+address. The gateway is implemented (P4-8/P4-9, wired in P7-4a/P7-4c). Register it
+with the helper script below or through the Studio UI; both create the same row.
+
+### 6.1 Register with the helper script (recommended)
+
+Run from the repository root with the project venv:
+
+```powershell
+# Windows
+.\.venv\Scripts\python.exe scripts\register_studio_gateway.py --register
+.\.venv\Scripts\python.exe scripts\register_studio_gateway.py --status
+.\.venv\Scripts\python.exe scripts\register_studio_gateway.py --register --refresh
+.\.venv\Scripts\python.exe scripts\register_studio_gateway.py --remove
+```
+
+```bash
+# Linux / macOS
+./.venv/bin/python scripts/register_studio_gateway.py --register
+./.venv/bin/python scripts/register_studio_gateway.py --status
+./.venv/bin/python scripts/register_studio_gateway.py --register --refresh
+./.venv/bin/python scripts/register_studio_gateway.py --remove
+```
+
+The script:
+
+- loads the same validated configuration and secrets as the application
+  (`config.yaml`, environment overrides, `secrets/secrets.env`), uses
+  `studio.base_url` for Studio and builds the gateway URL as
+  `http://127.0.0.1:<gateway.port>/mcp` (default port `8790`);
+- `--register` (default) lists `GET /api/mcp/servers/`, matches the server with
+  display name `Unsloth Remote` **and** that exact URL, creates it with
+  `POST /api/mcp/servers/` when absent, updates only the changed `headers` or
+  `is_enabled` with `PUT /api/mcp/servers/{id}` when present, and does nothing
+  when it already matches;
+- prints only the server id, outcome (`created` / `updated` / `unchanged` /
+  `removed`) and enabled state — never headers, the API key, the gateway token or
+  a response body;
+- `--status` prints matching `server_id`, `url` and `enabled` only;
+  `--remove` deletes matching entries; both are idempotent;
+- `--refresh` (only valid with register mode) calls
+  `POST /api/mcp/servers/{id}/refresh` with Studio's **8 s** discovery budget and
+  prints only the tool count and tool names from the cached list. A refresh
+  failure is a warning, not a crash: registration stays in place, and Studio
+  applies a **60 s cool-off** after a failed probe during which the gateway tools
+  are absent from its chat catalogue. Start the bot/gateway before `--refresh`
+  (registration itself does not probe, so `--register` works with the bot
+  stopped);
+- exits `0` on success, `1` on a Studio/network/HTTP failure and `2` on a
+  configuration or secret error (the message names only the error code and field).
+
+### 6.2 Register through the Studio UI
 
 | Field | Value |
 | --- | --- |
 | UI path | Studio chat **MCP menu** or **Settings → Agents → add custom server** |
 | Display name | `Unsloth Remote` |
-| URL | `http://127.0.0.1:8790/mcp` |
-| Transport | streamable HTTP — chosen by Studio from the `/mcp` path; never use an `/sse` path |
-| Header | `Authorization: Bearer <UNSLOTH_REMOTE_GATEWAY_TOKEN>` |
+| URL | `http://127.0.0.1:8790/mcp` (use your `gateway.port`; literal `127.0.0.1`, no trailing slash) |
+| Transport | streamable HTTP — chosen by Studio from the `/mcp` path; never use an `/sse` path, `/mcp/decisions` or `/mcp/studio-tools` |
+| Header | `Authorization` = `Bearer <UNSLOTH_REMOTE_GATEWAY_TOKEN>` (paste the value from `secrets/secrets.env`) |
 | Enabled | yes |
 
 Notes, from the verified Studio build (`docs/MCP_TOOLS.md` §2):
 
-- Registration is also possible over the API (`POST /api/mcp/servers/` with
-  `display_name`, `url`, `headers`, `is_enabled`) with your owner API key, but the
-  UI is the place where you can see and revoke it.
+- The API path used by the script accepts the owner API key directly; the UI is
+  the place where you can also see and revoke the server row.
 - Studio does not probe the server at creation time; a dead URL is accepted
   silently and the failure appears at the first chat send or on *Refresh*.
 - `GET /api/mcp/servers/` returns stored headers to any caller holding the Studio
@@ -246,9 +297,23 @@ Notes, from the verified Studio build (`docs/MCP_TOOLS.md` §2):
 - Do **not** enable Studio's own server ("Allow agent connections" /
   `UNSLOTH_STUDIO_ENABLE_MCP`): it is unrelated to us.
 
-The gateway itself is implemented in **P4-8** and its end-to-end use in Studio is
-verified in **P7-4/P7-7**. Until then the registration is a no-op and Studio will
-fail to refresh that server — expected, not a bug in your install.
+### 6.3 Token rotation
+
+1. Generate a new token (§5.2) and put it in `secrets/secrets.env` as
+   `UNSLOTH_REMOTE_GATEWAY_TOKEN`. During a planned rotation keep the old value in
+   `UNSLOTH_REMOTE_GATEWAY_TOKEN_PREVIOUS` for the configured grace window, then
+   restart the bot.
+2. Re-run `scripts/register_studio_gateway.py --register`. It sees the stored
+   `Authorization` header differs, issues `PUT /api/mcp/servers/{id}` (Studio
+   evicts its tool cache and closes open MCP sessions), and prints `updated`.
+3. `--status` shows the same server id still enabled; `--remove` deletes the row.
+   The full rotation and emergency-revocation procedure is `docs/SECURITY.md` §3.
+
+A real Studio chat discovering and calling the gateway tools
+(`mcp__<server_id>__notify_user`, etc.) is verified by the owner / **P7-5** with a
+real Studio and API key; this install page does not claim that call has been
+observed on your machine. The registration and `--refresh` helper are covered by
+offline tests with a fake Studio transport (`tests/unit/devops/`).
 
 ## 7. First start
 
