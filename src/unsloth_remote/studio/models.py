@@ -136,7 +136,7 @@ class ModelSelection:
 
 @dataclass(frozen=True, slots=True)
 class StudioStatus:
-    """The five inference-state fields P4-2 reads from ``GET /v1/status`` (§3.2).
+    """The inference-state fields read from ``GET /v1/status`` (§3.2).
 
     Attributes:
         active_model: Studio's ``active_model``, or ``None`` when nothing is resident.
@@ -146,6 +146,8 @@ class StudioStatus:
         load_in_flight: Studio's flag, or ``None`` when it did not send one.
         is_vision: Studio's ``is_vision`` **raw** — not a capability decision (§5.5).
         is_audio: Studio's ``is_audio`` **raw** — likewise unverified (2.17, §4.6).
+        supports_tools: Studio's ``supports_tools`` **raw**, or ``None`` when absent.
+        context_length: Studio's ``context_length``, or ``None`` when absent.
 
     Failure modes: none; the type never interprets a language flag.
     """
@@ -155,6 +157,8 @@ class StudioStatus:
     load_in_flight: bool | None
     is_vision: bool | None
     is_audio: bool | None
+    supports_tools: bool | None = None
+    context_length: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -325,7 +329,12 @@ class StudioModels:
 
     # -- resident state ----------------------------------------------------- #
 
-    async def loaded_models(self, *, corr_id: str | None = None) -> tuple[LoadedModel, ...]:
+    async def loaded_models(
+        self,
+        *,
+        corr_id: str | None = None,
+        read_timeout_s: float | None = None,
+    ) -> tuple[LoadedModel, ...]:
         """List the models Studio currently reports as resident.
 
         ``GET /api/inference/loaded-models`` is the cheap probe (37–84 ms, §5.1): an
@@ -334,6 +343,8 @@ class StudioModels:
 
         Args:
             corr_id: an optional upstream correlation id.
+            read_timeout_s: optional per-request read budget (P4-6 health probes use the
+                short 2 s probe budget; ``None`` keeps ``studio.read_timeout_s``).
 
         Returns:
             One :class:`~unsloth_remote.ports.LoadedModel` per resident model. Only
@@ -348,10 +359,19 @@ class StudioModels:
         Failure modes: an entry without a usable ``id`` fails the whole read instead of
         returning a partial list that would look like "fewer models".
         """
-        response = await self._client.get(ROUTE_LOADED_MODELS, corr_id=corr_id)
+        response = await self._client.get(
+            ROUTE_LOADED_MODELS,
+            corr_id=corr_id,
+            read_timeout_s=read_timeout_s,
+        )
         return _parse_loaded_models(response)
 
-    async def status(self, *, corr_id: str | None = None) -> StudioStatus:
+    async def status(
+        self,
+        *,
+        corr_id: str | None = None,
+        read_timeout_s: float | None = None,
+    ) -> StudioStatus:
         """Read the inference state (``GET /v1/status``).
 
         The language flags are returned **raw** (``True``/``False``/``None``) on purpose:
@@ -360,10 +380,13 @@ class StudioModels:
 
         Args:
             corr_id: an optional upstream correlation id.
+            read_timeout_s: optional per-request read budget (P4-6 health probes use the
+                short 2 s probe budget; ``None`` keeps ``studio.read_timeout_s``).
 
         Returns:
             A :class:`StudioStatus` with ``active_model``, the ``loaded[]`` count,
-            ``load_in_flight`` and the raw language flags.
+            ``load_in_flight``, the raw language flags and the raw ``supports_tools``
+            and ``context_length`` values.
 
         Raises:
             StudioError: any non-2xx answer, or ``internal``/``payload_invalid`` when the
@@ -372,16 +395,27 @@ class StudioModels:
         Failure modes: an absent optional flag becomes ``None`` — never a guessed
         ``False`` — while an absent ``loaded`` array is treated as shape drift.
         """
-        response = await self._client.get(ROUTE_STATUS, corr_id=corr_id)
+        response = await self._client.get(
+            ROUTE_STATUS,
+            corr_id=corr_id,
+            read_timeout_s=read_timeout_s,
+        )
         return _parse_status(response)
 
     # -- capability banner -------------------------------------------------- #
 
-    async def capabilities(self, *, corr_id: str | None = None) -> StudioCapabilities:
+    async def capabilities(
+        self,
+        *,
+        corr_id: str | None = None,
+        read_timeout_s: float | None = None,
+    ) -> StudioCapabilities:
         """Read the protocol banner (``GET /v1/unsloth/capabilities``).
 
         Args:
             corr_id: an optional upstream correlation id.
+            read_timeout_s: optional per-request read budget (P4-6 health probes use the
+                short 2 s probe budget; ``None`` keeps ``studio.read_timeout_s``).
 
         Returns:
             :class:`StudioCapabilities` with ``protocol_version``, ``studio_version`` and
@@ -395,7 +429,11 @@ class StudioModels:
         Failure modes: a missing ``capabilities`` object yields ``tools=None``; that is
         "not reported", never "tools are off".
         """
-        response = await self._client.get(ROUTE_CAPABILITIES, corr_id=corr_id)
+        response = await self._client.get(
+            ROUTE_CAPABILITIES,
+            corr_id=corr_id,
+            read_timeout_s=read_timeout_s,
+        )
         return _parse_capabilities(response)
 
     # -- selection ---------------------------------------------------------- #
@@ -602,6 +640,8 @@ def _parse_status(response: StudioResponse) -> StudioStatus:
             load_in_flight=_optional_bool(body, "load_in_flight"),
             is_vision=_optional_bool(body, "is_vision"),
             is_audio=_optional_bool(body, "is_audio"),
+            supports_tools=_optional_bool(body, "supports_tools"),
+            context_length=_optional_int(body, "context_length"),
         )
     except _PayloadInvalid as exc:
         raise _invalid(response, str(exc)) from None

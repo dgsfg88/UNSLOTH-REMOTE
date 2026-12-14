@@ -43,16 +43,26 @@ from .errors import (
     error_for_status,
     parse_upstream_error,
 )
+from .health import (
+    MAX_BACKOFF_S,
+    PROBE_TIMEOUT_S,
+    StudioCatalogCache,
+    StudioHealthMonitor,
+)
 
 __all__ = [
     "DEFAULT_MAX_RESPONSE_BYTES",
     "DEFAULT_MAX_STREAM_BYTES",
     "DEFAULT_MAX_STREAM_LINE_BYTES",
     "DEFAULT_RETRY_BUDGET_S",
+    "MAX_BACKOFF_S",
+    "PROBE_TIMEOUT_S",
     "RETRYABLE_STATUSES",
     "STUDIO_ERROR_CODES",
+    "StudioCatalogCache",
     "StudioClient",
     "StudioError",
+    "StudioHealthMonitor",
     "StudioResponse",
     "StudioStream",
     "UpstreamError",
