@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 4 gateway accepted; Phase 7 in progress (P7-4d e2e update + P7-4g durable caps; media wired).**
+Status: **Phase 4 gateway accepted; Phase 7 in progress (P7-4g durable caps; media wired).**
 
 > **Parallel workstreams (2026-12-12).** P3-4b (Runtime wiring), P3-5 (Telegram
 > hardening) and P8-3a (install skeleton) touch disjoint paths and run in

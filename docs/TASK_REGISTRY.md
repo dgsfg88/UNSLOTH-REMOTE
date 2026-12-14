@@ -110,10 +110,10 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-3 | Inline approvals/questions, callback validation (merged into P7-3) | telegram-engineer | done | closed by P7-3 |
 | P7-4a | Wire gateway, services, cards, health into Runtime | architecture-engineer | done | 70 lifecycle tests; commit `f8b2a08` |
 | P7-4c | Storage-backed gateway approvals/questions | unsloth-integration-engineer | done | 248 MCP tests; commit `354da80` |
-| P7-4d | Update e2e MCP fakes/tests for storage-backed tools | qa-engineer | in_progress | P7-4c; task in `docs/tasks/P7-4d-qa-e2e.md` |
+| P7-4d | Update e2e MCP fakes/tests for storage-backed tools | qa-engineer | done | 106 e2e MCP tests; commit `aae09da` |
 | P7-4e | Expired approval fingerprint must not replay | architecture-engineer | done | 148 storage tests; commit `c907918` |
 | P7-4f | Durable pending/card counts + question expiry delivery | security-engineer | done | 218 security tests; commit `025991b` |
-| P7-4g | Use durable counts for gateway pending caps/card budget | unsloth-integration-engineer | todo | P7-4f, P7-4d |
+| P7-4g | Use durable counts for gateway pending caps/card budget | unsloth-integration-engineer | in_progress | P7-4f, P7-4d; task in `docs/tasks/P7-4g-durable-caps.md` |
 | P7-4b | Register gateway in Studio + first live E2E | devops-engineer + unsloth-integration-engineer | blocked | P7-4d/e/f |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | blocked | split into P7-4a/P7-4b |
 | P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
