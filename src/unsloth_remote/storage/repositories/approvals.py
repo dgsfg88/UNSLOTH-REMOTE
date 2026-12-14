@@ -9,8 +9,9 @@ Invariants this module owns (all frozen):
 * **One pending record per fingerprint** — enforced by the partial unique index
   ``ux_approvals_pending_fp``; a second ``request_approval`` for the same
   fingerprint **joins** the existing record (``join_count`` + 1, capped by
-  ``gateway.max_joiners_per_approval``) or **replays** a recent terminal record;
-  it never creates a second card (§3.9 rules 1 and 6, §3.13).
+  ``gateway.max_joiners_per_approval``) or **replays** a recent **decided** record
+  (``approved``/``denied`` only — an ``expired`` row never replays, §3.7.2,
+  TM-37A); it never creates a second card (§3.9 rules 1 and 6, §3.13).
 * **One window, one meaning (H-1).** Resolvability is always computed from
   ``terminal_at + replay_window_s`` — never from ``created_at`` and never from
   retention. A retained (``closed``) row answers "unknown", so retention discloses
@@ -26,7 +27,7 @@ from __future__ import annotations
 from typing import Final
 
 import sqlalchemy as sa
-from sqlalchemy import Connection, or_, select, update
+from sqlalchemy import Connection, select, update
 from sqlalchemy.exc import IntegrityError
 
 from unsloth_remote.ports import IdKind
@@ -616,16 +617,19 @@ class ApprovalRepository(Repository):
         now: int,
         replay_window_s: int,
     ) -> ApprovalRecord | None:
-        """Return a terminal record for the fingerprint inside its window (H-1)."""
+        """Return a **decided** record for the fingerprint inside its window (H-1).
+
+        Only ``approved``/``denied`` rows satisfy replay (§3.7.2 fingerprint-reuse
+        table, TM-37A). An ``expired`` row (``timeout``, ``undeliverable`` or
+        ``token_rotated``, any age) is history, never a reusable grant: the admission
+        path must mint a new ``approval_id`` and send a new card instead.
+        """
         row = (
             conn.execute(
                 select(gateway_approvals)
                 .where(
                     gateway_approvals.c.action_fingerprint == action_fingerprint,
-                    or_(
-                        gateway_approvals.c.state.in_(_DECIDED_STATES),
-                        gateway_approvals.c.state == "expired",
-                    ),
+                    gateway_approvals.c.state.in_(_DECIDED_STATES),
                     gateway_approvals.c.terminal_at.is_not(None),
                     gateway_approvals.c.terminal_at + replay_window_s >= now,
                 )

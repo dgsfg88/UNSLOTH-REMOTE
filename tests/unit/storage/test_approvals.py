@@ -197,6 +197,78 @@ async def test_replay_returns_the_same_record_within_the_window(database: Databa
     assert await database.approvals.count_created_since(0) == 1
 
 
+async def test_replay_denied_inside_window_replays_denial(database: Database, clock) -> None:
+    """A denied decision inside the window replays the same record (no second card)."""
+    admission = await _create(database, clock)
+    assert admission.record is not None
+    approval_id = admission.record.approval_id
+    await database.approvals.decide(
+        approval_id, decision="denied", decided_by=OWNER, now=clock.epoch()
+    )
+
+    replay = await _create(database, clock)
+    assert replay.outcome == ADMISSION_REPLAYED
+    assert replay.record is not None
+    assert replay.record.approval_id == approval_id
+    assert replay.record.state == "denied"
+    assert await database.approvals.count_created_since(0) == 1
+
+
+async def test_replay_window_is_anchored_on_decided_at(database: Database, clock) -> None:
+    """The replay window counts from ``terminal_at`` (the decision), not ``created_at``."""
+    admission = await _create(database, clock, ttl_s=900)
+    assert admission.record is not None
+    clock.advance(600)
+    await database.approvals.decide(
+        admission.record.approval_id, decision="approved", decided_by=OWNER, now=clock.epoch()
+    )
+    clock.advance(299)
+    inside = await _create(database, clock)
+    assert inside.outcome == ADMISSION_REPLAYED
+    assert inside.record is not None
+    assert inside.record.approval_id == admission.record.approval_id
+
+    clock.advance(2)
+    outside = await _create(database, clock)
+    assert outside.outcome == ADMISSION_CREATED
+    assert outside.record is not None
+    assert outside.record.approval_id != admission.record.approval_id
+    assert outside.record.state == "pending"
+
+
+@pytest.mark.parametrize("expired_reason", ["timeout", "undeliverable", "token_rotated"])
+async def test_expired_fingerprint_creates_a_new_record(
+    database: Database, clock, expired_reason: str
+) -> None:
+    """An expired record never replays: same fingerprint mints a new id/card (TM-37A)."""
+    admission = await _create(database, clock, ttl_s=30)
+    assert admission.record is not None
+    approval_id = admission.record.approval_id
+    if expired_reason == "timeout":
+        clock.advance(31)
+        assert await database.approvals.expire_due(now=clock.epoch()) == 1
+    elif expired_reason == "undeliverable":
+        assert await database.approvals.mark_card_failed(approval_id, now=clock.epoch())
+    else:
+        assert (
+            await database.approvals.expire_pending(now=clock.epoch(), reason="token_rotated") == 1
+        )
+    old = await database.approvals.get_row(approval_id)
+    assert old is not None
+    assert old.state == "expired"
+    assert old.expired_reason == expired_reason
+
+    fresh = await _create(database, clock, ttl_s=30)
+    assert fresh.outcome == ADMISSION_CREATED
+    assert fresh.record is not None
+    assert fresh.record.approval_id != approval_id
+    assert fresh.record.state == "pending"
+    assert fresh.record.card_state == "sent"
+    assert fresh.record.terminal_at is None
+    assert await database.approvals.count_pending() == 1
+    assert await database.approvals.count_created_since(0) == 2
+
+
 async def test_replay_outside_the_window_creates_a_new_record(database: Database, clock) -> None:
     """Past ``terminal_at + approval_replay_window_s`` the old decision is unknown (H-1)."""
     admission = await _create(database, clock)
@@ -408,13 +480,19 @@ async def test_get_expires_lazily(database: Database, clock) -> None:
     stored = await database.approvals.get_row(admission.record.approval_id)
     assert stored is not None
     assert stored.state == "expired"
-    # A repeat inside the window reports the expiry instead of creating a new card.
-    replay = await _create(database, clock, ttl_s=10)
-    from unsloth_remote.storage import ADMISSION_REPLAYED
-
-    assert replay.outcome == ADMISSION_REPLAYED
-    assert replay.record is not None
-    assert replay.record.state == "expired"
+    # Lazy ``get`` still reports the expiry for the existing id inside the window,
+    # but a repeated ``request_approval`` for that fingerprint never replays an
+    # expired record: it mints a new record/card (§3.7.2, TM-37A).
+    still_inside = await database.approvals.get(
+        admission.record.approval_id, now=clock.epoch(), replay_window_s=300
+    )
+    assert still_inside is not None
+    assert still_inside.state == "expired"
+    fresh = await _create(database, clock, ttl_s=10)
+    assert fresh.outcome == ADMISSION_CREATED
+    assert fresh.record is not None
+    assert fresh.record.approval_id != admission.record.approval_id
+    assert fresh.record.state == "pending"
 
 
 async def test_unknown_id_is_not_resolvable(database: Database, clock) -> None:
