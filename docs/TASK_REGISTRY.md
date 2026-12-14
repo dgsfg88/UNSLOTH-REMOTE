@@ -84,6 +84,20 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | todo | P8-3b |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-4 |
 
+## Phase 5 — Media (parallel workstream)
+
+| ID | Task | Owner | Status | Evidence / depends on |
+| --- | --- | --- | --- | --- |
+| P5-1 | Media storage layout, IDs, SHA-256, metadata, quota, cleanup | media-engineer | in_progress | P2-2; task in `docs/tasks/P5-foundation.md` |
+| P5-3 | Validators: magic bytes, sanitisation, ZIP safety, traversal | media-engineer | in_progress | P5-1 |
+| P5-8 | ArtifactEgressPort + uploader seam + send_file | media-engineer | in_progress | P5-1, P5-3 |
+| P5-2 | Telegram downloader | media-engineer | todo | P5-1, P3-1 |
+| P5-4 | Images/vision gate | media-engineer | todo | P5-2, P5-3 |
+| P5-5 | Audio/voice/transcription | media-engineer | todo | P5-2, P5-3 |
+| P5-6 | Video frames/vision pipeline | media-engineer | todo | P5-2, P5-3 |
+| P5-7 | Documents PDF/TXT/MD/JSON/CSV/DOCX/ZIP | media-engineer | todo | P5-3 |
+| P5-9 | Media tests and fixtures | media-engineer + QA | todo | P5-1..P5-8 |
+
 ## Phase 7 — Notifications, approvals and Studio E2E
 
 | ID | Task | Owner | Status | Evidence / depends on |
