@@ -506,6 +506,55 @@ async def test_rehydrate_expires_due_and_undeliverable_rows(harness: Harness) ->
     assert undeliverable.expired_reason == "undeliverable"
 
 
+async def test_rehydrate_expires_a_pending_row_with_no_committed_card(harness: Harness) -> None:
+    """TM-87: a crash before/after send but before the id commit must fail closed.
+
+    ``card_state='sent'`` with ``telegram_message_id IS NULL`` is exactly the state left
+    by a crash between the row commit and the card-id commit. On rehydration the record
+    must expire as ``undeliverable`` instead of staying answerable without a proven card.
+    """
+    now = harness.database.now_epoch()
+    admission = await harness.database.approvals.create(
+        action_fingerprint="2" * 64,
+        action="Delete 3 old checkpoints",
+        summary="The card was never confirmed as sent.",
+        details=None,
+        risk="low",
+        owner_chat_id=OWNER_CHAT_ID,
+        card_sha256="c" * 64,
+        card_chars=90,
+        now=now,
+        ttl_s=900,
+        replay_window_s=REPLAY_WINDOW_S,
+        max_joiners=8,
+        approval_id="apr_00000000000000e2",
+    )
+    assert admission.record is not None
+    assert admission.record.card_state == "sent"
+    assert admission.record.telegram_message_id is None
+
+    report = await harness.approvals.rehydrate()
+
+    assert report.pending == ()
+    assert report.expired_undeliverable == 1
+    row = await harness.database.approvals.get_row("apr_00000000000000e2")
+    assert row is not None
+    assert row.state == "expired"
+    assert row.expired_reason == "undeliverable"
+    assert row.card_state == "failed"
+    assert row.decided_at is None
+
+    stale = await harness.approvals.decide(
+        "apr_00000000000000e2", decision="approved", decided_by=OWNER_USER_ID
+    )
+    assert stale.state is ApprovalState.expired
+    assert stale.delivery is DeliveryStatus.repeat
+    stored = await harness.database.approvals.get_row("apr_00000000000000e2")
+    assert stored is not None and stored.state == "expired"
+    rows = await harness.audit_rows()
+    assert not [row for row in rows if row.event == APPROVAL_DECIDED]
+
+
 # --------------------------------------------------------------------------- #
 # Emergency revocation (H-3)
 # --------------------------------------------------------------------------- #
@@ -536,6 +585,28 @@ async def test_revocation_expires_pending_records_and_wakes_waiters(harness: Har
 
     rows = await harness.audit_rows()
     assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 2
+
+
+async def test_revoke_does_not_re_audit_a_row_expired_by_another_reason(
+    harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A timeout expiry racing with revocation is not audited as ``token_rotated``."""
+    draft = approval_draft()
+    await harness.approvals.open(draft)
+    repository = harness.database.approvals
+    original = repository.expire_pending
+
+    async def racing_expire_pending(*, now: int, reason: str) -> int:
+        await repository.expire_due(now=harness.database.now_epoch() + 10_000)
+        return await original(now=now, reason=reason)
+
+    monkeypatch.setattr(repository, "expire_pending", racing_expire_pending)
+
+    assert await harness.approvals.revoke(reason="token_rotated") == 0
+    row = await repository.get_row(draft.approval_id)
+    assert row is not None and row.state == "expired" and row.expired_reason == "timeout"
+    rows = await harness.audit_rows()
+    assert not [row for row in rows if row.event == APPROVAL_EXPIRED]
 
 
 async def test_cancel_is_best_effort_and_never_raises(harness: Harness) -> None:

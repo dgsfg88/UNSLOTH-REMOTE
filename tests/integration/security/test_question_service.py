@@ -320,6 +320,50 @@ async def test_a_pending_question_survives_a_restart(
         await second_harness.close()
 
 
+async def test_rehydrate_expires_a_pending_question_with_no_committed_card(
+    harness: Harness,
+) -> None:
+    """TM-87: a pending question whose card id was never committed expires undeliverable."""
+    now = harness.database.now_epoch()
+    record = await harness.database.questions.create(
+        question="Keep the training run?",
+        options=None,
+        allow_free_text=True,
+        owner_chat_id=OWNER_CHAT_ID,
+        card_sha256="c" * 64,
+        card_chars=80,
+        now=now,
+        ttl_s=900,
+        question_id="qst_00000000000000c2",
+    )
+    assert record.card_state == "sent"
+    assert record.telegram_message_id is None
+
+    report = await harness.questions.rehydrate()
+
+    assert report.pending == ()
+    assert report.expired_undeliverable == 1
+    row = await harness.database.questions.get_row("qst_00000000000000c2")
+    assert row is not None
+    assert row.state == "expired"
+    assert row.expired_reason == "undeliverable"
+    assert row.card_state == "failed"
+    assert row.answer_text is None
+
+    stale = await harness.questions.answer(
+        "qst_00000000000000c2",
+        text="late answer",
+        choice_index=None,
+        choice_text=None,
+        decided_by=OWNER_USER_ID,
+    )
+    assert stale is None
+    still = await harness.database.questions.get_row("qst_00000000000000c2")
+    assert still is not None and still.state == "expired" and still.answer_text is None
+    rows = await harness.audit_rows()
+    assert not [row for row in rows if row.event == QUESTION_ANSWERED]
+
+
 async def test_an_answer_made_before_the_restart_is_readable_after_it(
     tmp_path: Path, clock: ManualClock, ids: SequenceIdGenerator
 ) -> None:

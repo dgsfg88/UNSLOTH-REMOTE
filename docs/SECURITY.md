@@ -1,6 +1,6 @@
 # Security — Operational Rules and Mandatory Controls
 
-Version: **v1.1** · Date: **2026-12-12** · Owner: `security-engineer` (task **P1-7**)
+Version: **v1.3** · Date: **2026-12-14** · Owner: `security-engineer` (tasks **P1-7**, **P8-2**)
 Status: normative for **P2–P8**. Analysis and rationale: `docs/THREAT_MODEL.md`
 (asset IDs `A-n`, threat IDs `T-nn`, accepted risks `AR-n`, requirements `SR-nn`).
 
@@ -759,6 +759,18 @@ model-facing surface.
 - Clock: UTC, ISO-8601 with `Z`; log a warning if the system clock jumps
   backwards (expiry depends on it).
 
+**P8-2 status (2026-12-14).** The tier-1 database row is implemented and tested:
+`audit_logs` is append-only via the frozen triggers (`trg_audit_no_delete`,
+`trg_audit_no_update`, `trg_audit_export_once`), every content column is immutable,
+and the one-way `exported_at` marker works (`tests/integration/core/test_audit_integrity.py`).
+Two controls are **not yet implemented in the integrated product** and are open
+blockers, not accepted residual risks: (P8-2-B1) the gateway/tool/auth and other
+non-approval audit events are not wired to `audit_logs` (lifecycle constructs
+`GatewayServer` without an audit sink; `gateway.call.audited`/`gateway.auth_failed`
+only reach logs), and (P8-2-B2) the tier-2 daily JSONL exporter/rotation/30-day
+retention and `AuditHealth` have no implementation. Evidence and owners are in
+`docs/progress/P8-2_SECURITY_REVIEW.md` and `docs/THREAT_MODEL.md` §12.
+
 ### 9.2 Application logs
 
 | Level | Allowed |
@@ -772,6 +784,26 @@ Redaction (mandatory, tested by TM-68): `urg_…`, `sk-unsloth-…`,
 `<bot_id>:<secret>`, `Bearer <x>` → masked; private-key blocks; `password=`,
 `token=`, `secret=` values. Structured logging only — never string-concatenate a
 secret into a formatted message.
+
+**Third-party loggers (P8-2a; live-start incident, fix `71db758`).** Libraries
+that format request URLs or headers in their own log records — `httpx`,
+`httpcore`, `telegram`, `telegram.ext` and `urllib3` — MUST NOT reach the root
+logger or `logging.lastResort` unredacted. `monitoring/logging.configure_logging`
+installs a guard on exactly those logger names: `propagate = False`, a floor of
+`WARNING` (a stricter pre-existing level is preserved), the same redacting
+handlers as our own records (or a `NullHandler` when no sink is configured), and
+`LoggingSetup.close()` restores the original handlers/level/propagation.
+INFO/DEBUG request lines from those loggers are dropped; WARNING+ records are
+rendered only after `Redactor.text` (including exception text, never a raw
+traceback). A later `logging.basicConfig()` cannot re-enable raw output because
+the guarded loggers do not propagate, and our own `unsloth_remote.*` loggers keep
+their own redacting handlers. This is defence in depth beside the redactor: the
+incident was an `httpx` INFO line containing the Telegram bot token in the URL
+reaching process stderr; the leaked log file was deleted and the owner rotated the
+token. Regression tests:
+`tests/unit/monitoring/test_monitoring_third_party_logging.py` (synthetic tokens
+only). A new third-party logger that can carry a credential in a URL or header
+MUST be added to `GUARDED_LOGGER_NAMES` with a regression test.
 
 ### 9.3 What to do with the audit
 
@@ -915,6 +947,7 @@ requires a change note in `docs/THREAT_MODEL.md` and orchestrator acceptance.
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
+| 2026-12-14 | v1.3 | P8-2a/P8-2: §9.2 records the third-party logging guard (`httpx`, `httpcore`, `telegram`, `telegram.ext`, `urllib3`: no propagation, `WARNING` floor, redacted handlers/`NullHandler`, idempotent setup and close that restores state) after the live-start URL/token log incident (fix `71db758`); §9.1 records the P8-2 review status: tier-1 append-only `audit_logs` implemented, audit-event wiring (P8-2-B1) and tier-2 JSONL export/rotation/retention (P8-2-B2) open blockers, not accepted risks; no control weakened. Evidence: `docs/progress/P8-2_SECURITY_REVIEW.md`, `docs/THREAT_MODEL.md` §12. | `security-engineer` |
 | 2026-12-12 | v1.2 | P2-1b: §1.1 records the implemented secret-file controls — owner-only ACL on Windows (SYSTEM/Administrators/owner plus owner-resolved `CREATOR OWNER`/`OWNER RIGHTS`; any other SID, NULL DACL, unmodelled ACE type or unreadable ACL → `config_secret_file_permissions`), the `GetExplicitEntriesFromAclW` inherited-ACE finding and raw-ACE walk, POSIX `mode & 0o077 == 0` plus owner check, symlink/`O_NOFOLLOW`/fd-identity/path-containment checks, SHA-256 + `hmac.compare_digest` distinctness including env-vs-file and previous-vs-current, file-only ACL scope, and the accepted risks (TOCTOU window, no `getfacl`/SELinux/AppArmor check, values as `str` in process memory, digests never exposed). No control weakened. | `security-engineer` |
 | 2026-12-12 | v1.1 | P1-5 alignment (O-12/O-13): `token_id` is 12 hex chars (§1.3); artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (MC-04). No control weakened. | `security-engineer` |
 | 2026-12-12 | v1 | Created under P1-7: secret inventory, request pipeline, token lifecycle (planned + emergency), Telegram/approval integrity, untrusted-text policy, media constraints MC-01…MC-20, audit/logging, 9 incident runbooks, 10 release gates. | `security-engineer` |

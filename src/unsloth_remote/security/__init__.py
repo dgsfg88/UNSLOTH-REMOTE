@@ -30,9 +30,23 @@ What is here
 * :mod:`.audit` — :class:`~unsloth_remote.security.audit.AuditTrail`, the tier-1 audit
   row builder for the approval/question lifecycle (ids, digests, enums — never a body).
 
-Deliberately not here yet (later tasks, one module each): ``auth.py`` (Telegram
-allowlist), ``allowlist.py``, ``gateway_auth.py`` and ``gateway_policy.py``, and the
-full ``AuditSink`` with rotation/export/health (P2-4 follow-up).
+Where the rest of the trust boundary lives (final layout, P8-2 review)
+-----------------------------------------------------------------------
+* Telegram allowlist/chat scope: ``unsloth_remote.telegram.access`` (checked in the
+  handler group ``-1`` gate in ``telegram.bot``); callback parsing and owner checks:
+  ``unsloth_remote.telegram.callbacks``.
+* Gateway bearer authentication/rotation: ``unsloth_remote.mcp.gateway_auth``;
+  peer/Host/Origin guards, loopback bind and the uniform 401 envelope:
+  ``unsloth_remote.mcp.gateway_server``.
+* Gateway tool policy (closed six-tool catalogue, argument validation, outbound
+  secret scan, card budget/fingerprint, rate limits): ``unsloth_remote.mcp.catalog``,
+  ``mcp.gateway_tools``, ``mcp.text`` and ``mcp.state``.
+* Media path/MIME/ZIP/egress policy: ``unsloth_remote.media.validators``,
+  ``media.storage`` and ``media.egress``.
+* Still not implemented: the tier-2 JSONL audit exporter/rotation and its
+  ``AuditHealth`` (the tier-1 append-only ``audit_logs`` repository lives in
+  ``storage.repositories.audit``); tracked as P8-2-B2 in
+  ``docs/progress/P8-2_SECURITY_REVIEW.md``.
 """
 
 from __future__ import annotations

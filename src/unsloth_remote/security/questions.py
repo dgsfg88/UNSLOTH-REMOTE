@@ -593,6 +593,10 @@ class QuestionService:
     async def rehydrate(self) -> QuestionRehydrated:
         """Fail closed after a restart and report what is still answerable (§3.15).
 
+        Cards whose send never committed are expired as ``undeliverable``, including a
+        ``pending`` row with no committed ``telegram_message_id`` (the TM-87 crash case);
+        due rows expire as ``timeout``; the remaining pending ids are returned.
+
         Returns:
             A :class:`QuestionRehydrated`; the caller audits the counts.
 
@@ -600,6 +604,10 @@ class QuestionService:
         """
         now = self._database.now_epoch()
         undeliverable = await self._questions.fail_unsent_cards(now=now)
+        for record in await self._questions.list_pending(now=now):
+            if record.telegram_message_id is None:
+                if await self._questions.mark_card_failed(record.question_id, now=now):
+                    undeliverable += 1
         due = await self._questions.expire_due(now=now)
         pending = await self._questions.list_pending(now=now)
         _LOG.info(

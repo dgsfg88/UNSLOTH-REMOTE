@@ -647,7 +647,9 @@ class ApprovalService:
         origin = self._system_origin("main")
         for record in pending:
             row = await self._approvals.get_row(record.approval_id)
-            if row is None or row.state != "expired":  # pragma: no cover - raced row
+            if (
+                row is None or row.state != "expired" or row.expired_reason != reason
+            ):  # pragma: no cover - raced row (decided, or expired by another reason)
                 continue
             await self._audit.write(
                 event=APPROVAL_EXPIRED,
@@ -697,7 +699,9 @@ class ApprovalService:
         """Fail closed after a restart and report what is still answerable (§3.15).
 
         Runs the §3.15 recovery queries in order: cards whose send never committed are
-        expired as ``undeliverable``, rows past their deadline are expired as
+        expired as ``undeliverable`` (including a ``pending`` row with no committed
+        ``telegram_message_id``, which is the crash-between-commit-and-send or
+        send-and-commit case of TM-87), rows past their deadline are expired as
         ``timeout``, and the remaining pending ids are returned. No card is ever re-sent,
         no decided row is touched, and nothing is resurrected.
 
@@ -709,6 +713,10 @@ class ApprovalService:
         """
         now = self._database.now_epoch()
         undeliverable = await self._approvals.fail_unsent_cards(now=now)
+        for record in await self._approvals.list_pending(now=now):
+            if record.telegram_message_id is None:
+                if await self._approvals.mark_card_failed(record.approval_id, now=now):
+                    undeliverable += 1
         due = await self._approvals.expire_due(now=now)
         pending = await self._approvals.list_pending(now=now)
         _LOG.info(

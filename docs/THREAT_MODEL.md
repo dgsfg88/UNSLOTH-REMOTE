@@ -1,10 +1,12 @@
-# Threat Model v0 — Unsloth Remote
+# Threat Model — Unsloth Remote
 
-Version: **v0.1** · Date: **2026-12-12** · Owner: `security-engineer` (task **P1-7**)
-Status: **proposed** — v0 is an input to P1-5 (freeze) and a gate for P4/P7. The
-residual risks in §6 are **not accepted until `project-orchestrator` records the
-acceptance**; the conditions in §5 and the verdict summary below are the security
-gate on `docs/INTERFACES.md` §3 (P1-8) and ADR-003.
+Version: **v1.0** · Date: **2026-12-14** · Owner: `security-engineer` (task **P1-7**, **P8-2** closure)
+Status: **closed with two explicit audit blockers** — P8-2 review (2026-12-14)
+walked AR-1…AR-9 and the TM rows against code/tests; the trust-boundary controls
+and accepted risks are reviewed in §12. AR-1…AR-9 remain accepted by the
+orchestrator (2026-12-12). Two audit-completeness controls are NOT closed and are
+tracked as blockers P8-2-B1/P8-2-B2 in §12.1 (not accepted residual risks).
+The original v0 analysis is retained unchanged below for traceability.
 
 Contract reviewed: `docs/INTERFACES.md` §3 **FROZEN-1.0 (candidate)** + ADR-003
 (Proposed). Evidence base: `docs/MCP_TOOLS.md` (P1-3, referenced as **P1-3 §x**),
@@ -373,5 +375,106 @@ artifact".
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
+| 2026-12-14 | v1.0 | **P8-2 closure review.** Added §12: trust-boundary verification with evidence pointers, AR-1…AR-9 review, per-threat closure status, explicit open blockers P8-2-B1 (audit-event wiring absent in the composition root / gateway tools) and P8-2-B2 (tier-2 audit JSONL export/rotation/retention absent), fixed TM-87 restart fail-closed gap in `security/approvals.py`/`security/questions.py` and the approval revocation duplicate-audit race (+3 integration tests), recorded P8-2a logging-guard closure. No accepted risk weakened; the two blockers are not accepted risks. | `security-engineer` |
 | 2026-12-12 | v0.1 | P1-5 alignment (O-12/O-13): artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (T-29, T-30, M-3 partially closed); `token_id` is 12 hex chars (T-09, L-3 closed). No control weakened. | `security-engineer` |
 | 2026-12-12 | v0 | Created under P1-7: P1-8/ADR-003 review (approve with conditions), 46 threats, 9 accepted risks, 40 security requirements, 17 requested tests. | `security-engineer` |
+
+## 12. P8-2 closure review (2026-12-14)
+
+**Verdict: conditional pass.** The trust boundaries, secret handling, gateway
+authentication/rotation, Telegram gate/callbacks, approval/question state machines,
+media rules and redaction are verified with code and executed tests (exact commands
+and results in `docs/progress/P8-2_SECURITY_REVIEW.md`). One security-owned
+fail-closed defect was found and fixed (TM-87: a pending row with no committed
+`telegram_message_id` survived `rehydrate`; both services now expire it as
+`undeliverable`; two integration tests added). **Two audit-completeness blockers
+remain open and are NOT accepted residual risks** — they are listed in §12.1 with
+an owner and a required change. They do not create an execution, secret-disclosure
+or approval-bypass path, but SR-32/SR-33 and TM-92 cannot be marked closed until
+they are fixed and wired.
+
+### 12.1 Open blockers (not accepted risks)
+
+| ID | Severity | Finding and evidence | Owner / required change |
+| --- | --- | --- | --- |
+| **P8-2-B1** | High (audit completeness, SR-32/TM-92) | The composition root constructs `GatewayServer` without an audit sink (`lifecycle.py::_start_gateway`), so `GatewayRuntime._audit` is `None`; `gateway.call.audited` is emitted to nothing (`gateway_tools.py::_emit` calls the hook and deliberately does not log that event), and `gateway.auth_failed`/`gateway.token_rotated` reach only WARNING/INFO logs via `gateway_server.py::_audit_hook`. Unknown Telegram users (`telegram.unknown_user`), notification sends, artifact sends, media ingest/cleanup and config changes are not persisted to `audit_logs` either. Approval/question creation/decision/expiry and startup revocation ARE persisted (`security/approvals.py`, `security/questions.py`, `lifecycle.py::_audit_startup_revocation`). | `architecture-engineer` (lifecycle wiring + audit sink adapter), `unsloth-integration-engineer` (gateway server/runtime hook), with `telegram-engineer`/`media-engineer` for their events. Wire every listed event to a transactional `audit_logs` append with ids/digests only; add an integration test that one `notify_user` and one wrong-token request each create exactly one row. |
+| **P8-2-B2** | Medium-High (audit retention, SR-33/TM-92) | Tier-2 daily JSONL export is not implemented: `logs/audit-YYYY-MM-DD.jsonl`, daily rotation with `fsync`, ≥ 30 d retention (`security.audit_retention_days`), owner-only ACL, startup writability check, and `AuditHealth` are described in `SECURITY.md` §9.1 and `INTERFACES.md` §4.8.4 but absent from `src/` (storage `pending_export`/`mark_exported` and the one-way marker exist and are tested; the exporter/health does not). DB `audit_logs` is append-only via triggers and permanent for the DB lifetime, so no committed decision is lost. | `security-engineer` (implement the exporter/`AuditSink` health in `security/audit.py`), `architecture-engineer` (wire it into startup/shutdown and health). Add rotation/fsync/retention tests and a health-degraded path that never fails an already-made decision (Q-4.4). |
+
+**Deferred contract note (not a blocker):** `audit_logs` has no `join_count` column
+(L-6) and no per-record `expired_reason` column; `security/audit.py` records this as
+a contract gap and stores ids/digests only. `join_count` is on the record row and
+reachable by `approval_id`; `expired_reason` is on the approval/question row.
+
+### 12.2 Accepted risks AR-1…AR-9 — P8-2 review
+
+Orchestrator acceptance remains the 2026-12-12 decision in §6; P8-2 verified the
+compensating controls still match the accepted wording and no control was weakened.
+
+| ID | Status | Evidence reviewed (P8-2) | Residual / note |
+| --- | --- | --- | --- |
+| AR-1 | Accepted, unchanged | Loopback binds (`config.py`, `gateway_server.py`, `gateway_auth.py`), secret-file ACL/path tests (`tests/unit/security/test_secrets_*.py`: 228→231 security tests), media containment (`media/storage.py`). | Same-OS-user attacker still owns process memory/files; documented. |
+| AR-2 | Accepted, unchanged | Dedicated `urg_` token, constant-time compare/rotation/revocation (`tests/e2e/mcp/test_gateway_rotation.py`, `tests/e2e/mcp/test_gateway_transport.py`), six-tool closed set, owner-only target, no execution. | Studio stores the header plaintext; revisit on each Studio upgrade. |
+| AR-3 | Accepted, unchanged | Card wording/fingerprint/secret scan (`mcp/text.py`, `mcp/gateway_tools.py`), journey scenario 8, `test_journey_approvals.py` binding tests. | Telegram approval remains advisory to the human, not a Studio execution control. |
+| AR-4 | Accepted, unchanged (P8-2a closed) | Redaction shapes + configured secrets (`tests/unit/monitoring`: 142 passed), third-party logger guard (`test_monitoring_third_party_logging.py`), body policy; DEBUG bodies opt-in default false (`config.py`). | Pattern-based detection can miss novel formats; DEBUG capture is opt-in. |
+| AR-5 | Accepted, unchanged | `GatewayBindError` / no fallback port (`tests/e2e/mcp/test_gateway_lifecycle.py`), loopback literal validation. | Same-user process can still bind/kill the port. |
+| AR-6 | Accepted, unchanged | Per-tool/global rate limits, durable hourly card cap, pending caps, explicit `rate_limited` (`tests/e2e/mcp/test_gateway_tools.py`, `tests/e2e/journey/test_journey_closure.py`). | Attention/fatigue remains a human residual. |
+| AR-7 | Accepted, unchanged | One-window rule `terminal_at + approval_replay_window_s` (300 s default), `delivery`/`replay` flags, double-tap guards (`tests/e2e/journey/*`, `tests/integration/security/*`). | A misbehaving agent can still act twice inside the window; explicit warning text and `delivery_count`. |
+| AR-8 | Accepted, with open P8-2-B2 | DB append-only triggers and one-way marker (`tests/integration/core/test_audit_integrity.py`); id/digest-only audit row shape (`security/audit.py`). | A same-user attacker can edit local files; tier-2 rotation/retention (B2) and event wiring (B1) are open blockers, not accepted risks. |
+| AR-9 | Accepted, unchanged | Secret-shape outbound scan (`mcp/text.py`, `media/egress.py`), body caps, plain text/no preview, journey scenario 8. | Telegram cloud/device retention is inherent to the transport. |
+
+### 12.3 Threat matrix closure (TM/MT rows)
+
+Statuses: **CLOSED** = control + evidence verified; **ACCEPTED** = closed with the
+named accepted risk; **LIMITED** = control verified but a named blocker/assumption
+remains; **FIXED (P8-2)** = defect found and corrected in this review.
+
+| Threat IDs | Status | Evidence (code + executed tests) |
+| --- | --- | --- |
+| T-01 | CLOSED (control) / LIMITED (audit row, B1) | `telegram/access.py`, `telegram/bot.py` group-`-1` gate + double check; `tests/unit/telegram/test_access.py`, `test_bot_gate.py`, `test_token_hygiene.py` (488 telegram+media tests passed). Audit row is a redacted warning log; DB row is B1. |
+| T-02, T-03, T-04, T-05, T-06 | CLOSED | `telegram/callbacks.py`, `security/approvals.py`, guarded UPDATE; `tests/unit/telegram/test_callbacks.py` (forbidden actor/malformed/stale/unknown), `tests/integration/security/test_approval_service.py`, `tests/e2e/journey/test_journey_closure.py`. |
+| T-07 | **FIXED (P8-2)** | `ApprovalService.rehydrate`/`QuestionService.rehydrate` now expire pending rows with no committed `telegram_message_id` as `undeliverable` (`security/approvals.py`, `security/questions.py`); also `ApprovalService.revoke` skips rows expired by another reason so a racing timeout is not re-audited as `token_rotated`; regression tests `test_rehydrate_expires_a_pending_row_with_no_committed_card`, `test_rehydrate_expires_a_pending_question_with_no_committed_card`, `test_revoke_does_not_re_audit_a_row_expired_by_another_reason` (231 security tests passed). |
+| T-08 | ACCEPTED AR-2 | Dedicated token, loopback, closed six-tool set, per-call logs; `tests/e2e/mcp/test_gateway_transport.py`, `test_gateway_rotation.py` (109 e2e MCP tests passed). |
+| T-09 | CLOSED | Redaction + uniform 401 + `token_id` only (`mcp/gateway_auth.py`, `monitoring/redaction.py`), P8-2a third-party logger guard (`tests/unit/monitoring/test_monitoring_third_party_logging.py`), secret scans clean. |
+| T-10 | CLOSED (procedural) | `SECURITY.md` §3.5 + `OPERATIONS.md` §4 (no paste/commit; scan); working-tree/history scan found no real token. Human behaviour remains the inherent limit. |
+| T-11 | ACCEPTED AR-5 | Refuse-to-start on bind failure, no fallback (`gateway_server.py`, `tests/e2e/mcp/test_gateway_lifecycle.py`). |
+| T-12, T-13, T-14, T-15 | CLOSED | Config loopback refusal (`config.py` lines 1293–1297; no override), peer/Host/Origin guards before body (`gateway_server.py`), `hmac.compare_digest` without short-circuit and uniform 401 (`gateway_auth.py`); `tests/e2e/mcp/test_gateway_transport.py`, `test_gateway_app.py`. |
+| T-16 | CLOSED (unit/transport) / note | Static catalogue, no storage/network on discovery, initialize exempt from session cap/LRU (`mcp/catalog.py`, `mcp/sessions.py`); `tests/e2e/mcp/test_gateway_discovery.py`; per TEST_REPORT the `max_sessions` 429 path is unit-tested but not exercised end-to-end. |
+| T-17 | CLOSED | Rate windows + durable hourly card budget/pending caps (`mcp/state.py`, `mcp/gateway_tools.py`); `test_gateway_tools.py`, `test_journey_closure.py`. |
+| T-18 | CLOSED | 256 KiB body cap `413`, explicit timeouts, drain/shutdown (`gateway_server.py`); `test_gateway_transport.py`, `test_gateway_lifecycle.py`. |
+| T-19, T-20 | ACCEPTED AR-3 | Card attribution/scope wording, no markup/link preview, secret-shape refusal, answers-as-data; `mcp/text.py`, `mcp/gateway_tools.py`, `tests/e2e/journey/test_journey_messaging.py` scenario 8, `test_journey_approvals.py`. |
+| T-21 | CLOSED | One card budget, never truncate, fingerprint over displayed sanitised text (`mcp/text.py`, `security/cards.py`); `tests/unit/security/test_approval_predicates.py`, `tests/e2e/journey/test_journey_approvals.py`. |
+| T-22 | ACCEPTED AR-7 | Replay window + flags/warnings + `delivery_count`; `test_journey_approvals.py`, `test_journey_closure.py`, `test_approval_service.py`. |
+| T-23, T-24, T-25, T-26, T-27, T-28 | CLOSED | One-window resolvability (`security/approvals.py`, `storage/repositories/approvals.py`), guarded UPDATE rowcount, monotonic expiry, no 404 session handling; `tests/integration/security/*`, `tests/e2e/journey/test_journey_closure.py`, `tests/e2e/mcp/test_gateway_discovery.py`, `test_gateway_approvals.py`. |
+| T-29, T-30 | CLOSED | Artifact-id regex before any FS access, owner-scoped lookup, ≥128-bit CSPRNG ids (`media/egress.py`, `media/storage.py`, `storage/identifiers.py`); `tests/unit/media/test_egress.py`, `tests/e2e/mcp/test_gateway_tools.py`, `tests/unit/media/test_storage.py`. |
+| T-31, T-32 | CLOSED | Generated storage names, `resolve_contained`/no-follow/realpath, single verified egress descriptor (`media/storage.py`, `media/store.py`, `media/egress.py`); media suite (488 telegram+media tests passed), `test_validators.py`, `test_storage.py`, `test_egress.py`. |
+| T-33, T-34 | CLOSED | Magic-byte authoritative detection + allowlist, declared extension refusal, size caps before download/egress (`media/validators.py`, `media/egress.py`); `test_validators.py`, `tests/integration/media/test_media_integration.py`, `tests/e2e/journey/test_journey_messaging.py`. |
+| T-35, T-36 | CLOSED | ZIP central-directory-only limits (entries, total/per-entry size, ratio, nesting, traversal, encryption, symlink/device, macro/JAR) and PNG/GIF pixel caps (`media/validators.py`); `test_validators.py`, media fixtures. |
+| T-37 | CLOSED | No `subprocess`/`os.system`/`shell=True`/`eval`/`exec` in `security/**` or `mcp/**` (G-3 scan; only a docstring reference in `_win_acl.py`), none on media path; `tests/unit/media/test_validators.py`, `test_media_integration.py`. |
+| T-38 | CLOSED | Metadata/schema has no body/blob/secret column (`tests/integration/core/test_audit_integrity.py`, media store tests); sanitised display name only. |
+| T-39 | CLOSED (current tree/history) | `.gitignore` covers `.env*`, `config.yaml`, `secrets/`, `*.secret`, `data/`, `logs/`, `*.db*`; working-tree + history scan: only synthetic `sk-unsloth-<synthetic-fixture>` test fixtures; no token shape in tracked files, docs, logs/, data/, config.yaml (local ignored `secrets/secrets.env` is the intended store). Human force-add remains the procedural limit. |
+| T-40 | CLOSED | Fixed error vocabulary ≤300 chars, no exception body (`errors.py`, `mcp/gateway_tools.py`); `tests/unit/core/test_errors.py`, `test_gateway_tools.py`, `test_approval_predicates.py` (no card body echoed). |
+| T-41 | CLOSED | Body policy/redaction (`monitoring/logging.py`, `monitoring/redaction.py`), audit row shape has no body (`test_audit_integrity.py`), gateway debug bodies default off; `tests/unit/monitoring` 142 passed, `test_approval_service.py`/`test_question_service.py` body-marker assertions. |
+| T-42 | **LIMITED (B2) / ACCEPTED AR-8** | DB append-only triggers, immutable content columns and one-way export marker verified (`test_audit_integrity.py`, `test_audit.py`); tier-2 JSONL export/rotation/retention is missing (P8-2-B2). Same-user file edit remains AR-8. |
+| T-43 | ACCEPTED AR-2/AR-3 | Gateway is a bounded six-tool capability, no execution/path/model/training control; `catalog.py`, `gateway_tools.py`, `tests/e2e/mcp/test_gateway_tools.py`. |
+| T-44 | CLOSED | Release-gate scans: G-3 no shell/eval in `security`/`mcp`; G-4 `TOOL_NAMES` exactly 6; no new tool/ADR. |
+| T-45 | LIMITED (AR-1, ops) | Backup excludes `secrets/` and docs state no sync (`OPERATIONS.md`); directory ACLs are P8-4 ops; secret-file ACL tested. Offline/backup access remains AR-1. |
+| T-46 | ACCEPTED AR-9 | Outbound secret scan/caps/plain text, no file contents in cards; `mcp/text.py`, journey scenario 8. |
+| TM-76…TM-91 (requested suite) | CLOSED except TM-92 | Card budget/fingerprint (TM-76/77), secret scan (TM-78), one-window (TM-79), session tolerance (TM-80), revocation + wake (TM-81/89; `test_journey_closure.py`, `test_rotation_closure.py`), discovery exemption (TM-82), card cap (TM-83), loopback/mapped peer (TM-84), zero-discovery-I/O (TM-85), sentinel neutralisation (TM-86), crash-unsent-card (TM-87 fixed P8-2), descriptor/hash (TM-88), unknown Telegram user (TM-90), callback binding (TM-91) — evidence in `tests/e2e/*`, `tests/unit/security/*`, `tests/integration/security/*`, `tests/unit/telegram/*`, `tests/unit/media/*`. **TM-92 (audit completeness)** remains **OPEN** pending P8-2-B1/B2. |
+| MT-01…MT-18 (media) | CLOSED (as designed) | `tests/unit/media` + `tests/integration/media` in the 488 passed telegram+media run; ZIP inspection is central-directory metadata only (never extracts), FFmpeg/exec path absent. |
+
+### 12.4 Notes and assumptions still open
+
+- **U-1 (`_meta.ui.visibility`)** remains INFERRED (not re-verified against a live
+  Studio in this review, per the no-real-credentials constraint); it does not change
+  AR-2's blast radius, but if it fails open `ask_user` becomes scriptable and AR-3's
+  phishing exposure widens. Re-verify in the owner-run live acceptance.
+- **U-4/U-5** (Studio tool timeout / Telegram limits) are not re-measured here; values
+  are config, not code.
+- **Low observation (outside security scope):** `GatewayApp.__call__` forwards
+  non-`http` ASGI scopes (including WebSocket) to the inner MCP app after the guard
+  chain instead of explicitly refusing them; the inner streamable-HTTP app exposes no
+  WebSocket route, so no data path was found, but an explicit refusal is cleaner
+  defence in depth. Reported to `unsloth-integration-engineer`.
+- **P8-2a closure:** local `logs/` had 0 secret-shape matches, tracked files/history
+  contain only synthetic test fixtures, and the token rotation/registration
+  procedure is documented in `SECURITY.md` §1.2/§3 and `OPERATIONS.md` §4.
