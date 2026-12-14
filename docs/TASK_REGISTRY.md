@@ -87,6 +87,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-2 | Security review and threat-model closure | security-engineer | done (PASS, 2 blockers) | 231 security tests; commit `9dae637`; B1/B2 open |
 | P8-2-B1a | Gateway audit hook lossless (auth/rotation/call) | unsloth-integration-engineer | done | 375 MCP tests; commit `f38e2b5` |
 | P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | done (wiring pending) | 265 security tests; commit `2efe8bc` |
+| P8-2-B1b/B2b | Wire AuditExporter and gateway audit into Runtime | architecture-engineer | in_progress | task in `docs/tasks/P8-2-B1b-B2b-wiring.md` |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-1/P8-2/P8-4 |
 | P8-6 | Acceptance audit against REQUIREMENTS_REVISED | orchestrator | todo | P8-1..P8-5 |
 
@@ -94,8 +95,9 @@ Updated by `project-orchestrator`. One row per task; statuses:
 
 | ID | Task | Owner | Status | Evidence / depends on |
 | --- | --- | --- | --- | --- |
-| P7-7 | ADR-004, INTERFACES and `media.workspace_roots` | architecture-engineer | in_progress | task in `docs/tasks/P7-7-workspace-contract.md` |
-| P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | todo | P7-7, P5-10 |
+| P7-7 | ADR-004, INTERFACES and `media.workspace_roots` | architecture-engineer | done (Proposed) | commit `b85b1db`; error registry/guardrails `c2436f9` |
+| P7-7c | Security review of ADR-004 | security-engineer | in_progress | task in `docs/tasks/P7-7c-adr-review.md` |
+| P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | todo | P7-7c, P5-10 |
 | P7-9 | Lifecycle wiring + e2e for workspace ingress | architecture-engineer + QA | todo | P7-8 |
 
 ## Phase 5 — Media (parallel workstream)
