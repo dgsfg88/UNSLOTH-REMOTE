@@ -46,6 +46,7 @@ from unsloth_remote.config import (
     DatabaseSettings,
     GatewaySettings,
     LoggingSettings,
+    MediaSettings,
     SecuritySettings,
     Settings,
     StudioSettings,
@@ -70,8 +71,8 @@ from unsloth_remote.lifecycle import (
     build_secret_provider,
     build_telegram_transport,
 )
-from unsloth_remote.mcp import GatewayServices, GatewayStatusProvider, token_id
-from unsloth_remote.media import FileMediaStore, MediaArtifactEgress
+from unsloth_remote.mcp import TOOL_NAMES, GatewayServices, GatewayStatusProvider, token_id
+from unsloth_remote.media import FileMediaStore, MediaArtifactEgress, WorkspaceFileIngress
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.health import ComponentStatus, HealthSnapshot
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
@@ -193,6 +194,7 @@ def build_settings(
     studio_api_key: str | None = STUDIO_KEY,
     audit_dir: Path | None = None,
     redaction_extra_patterns: list[str] | None = None,
+    workspace_roots: list[Path] | None = None,
 ) -> Settings:
     """Build one valid, immutable settings snapshot rooted at ``tmp_path``.
 
@@ -211,8 +213,16 @@ def build_settings(
     real ``StudioClient`` whenever the transport or gateway is enabled (it refuses to
     exist without a credential). ``studio_api_key=None`` is the "no Studio credential"
     case a test asserts fails closed.
+
+    ``workspace_roots`` overrides ``media.workspace_roots`` when given (P7-9); an
+    explicit empty list disables workspace ingress without failing startup.
     """
     data_dir = tmp_path / "data"
+    media = (
+        MediaSettings(workspace_roots=list(workspace_roots))
+        if workspace_roots is not None
+        else MediaSettings()
+    )
     return Settings(
         app=AppSettings(
             data_dir=data_dir,
@@ -235,6 +245,7 @@ def build_settings(
             console=console,
             file=log_file or (tmp_path / "logs" / "app.jsonl"),
         ),
+        media=media,
         security=SecuritySettings(
             secret_file=tmp_path / "secrets" / "secrets.env",
             audit_dir=Path("logs") if audit_dir is None else audit_dir,
@@ -3388,6 +3399,153 @@ async def test_gateway_starts_after_telegram_and_registers_required_component(
     assert runtime.media_egress is None
 
 
+def make_workspace_gateway_runtime(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    workspace_roots: list[Path],
+    fail_start: BaseException | None = None,
+) -> GatewayWiring:
+    """Build an enabled-Telegram/gateway runtime with controlled ``media.workspace_roots``."""
+    settings = build_settings(
+        tmp_path,
+        telegram_enabled=True,
+        gateway_enabled=True,
+        workspace_roots=workspace_roots,
+    )
+    return make_gateway_runtime(tmp_path, monkeypatch, settings=settings, fail_start=fail_start)
+
+
+async def test_gateway_passes_real_workspace_ingress_and_clears_it_on_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P7-9: ``GatewayServices.workspace`` is the real resolver; stop clears it.
+
+    The seventh tool is part of the frozen ``TOOL_NAMES`` set, the gateway startup log
+    still reports seven tools, and neither the configured root nor the store layout
+    reaches any log record.
+    """
+    root = tmp_path / "workspace-private-root-marker"
+    root.mkdir()
+    wiring = make_workspace_gateway_runtime(tmp_path, monkeypatch, workspace_roots=[root])
+    runtime = wiring.runtime
+    assert runtime.workspace_ingress is None
+
+    await runtime.start()
+    try:
+        assert len(TOOL_NAMES) == 7
+        assert "send_workspace_file" in TOOL_NAMES
+        services = runtime.gateway_services
+        assert services is not None
+        ingress = runtime.workspace_ingress
+        assert isinstance(ingress, WorkspaceFileIngress)
+        assert services.workspace is ingress
+        assert wiring.gateways[0].services.workspace is ingress
+
+        # The real resolver is wired: a missing file inside the configured root yields
+        # workspace_path_not_found, not the unwired/unconfigured fail-closed code.
+        with pytest.raises(UnslothRemoteError) as excinfo:
+            await services.workspace.ingest(str(root / "missing.txt"))
+        assert excinfo.value.code == "workspace_path_not_found"
+
+        records = log_records(tmp_path)
+        started = [record for record in records if record.get("event") == "app.gateway_started"]
+        assert len(started) == 1
+        assert started[0]["tools"] == 7
+        wired = [
+            record for record in records if record.get("event") == "app.workspace_ingress_wired"
+        ]
+        assert len(wired) == 1
+        assert wired[0]["roots_configured"] == 1
+        text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        assert "workspace-private-root-marker" not in text
+        assert str(tmp_path) not in text
+        for secret in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+            assert secret not in text
+    finally:
+        await runtime.stop()
+
+    assert runtime.workspace_ingress is None
+    assert runtime.gateway_services is None
+    assert runtime.gateway is None
+    assert runtime.media_store is None
+    assert runtime.phase is RuntimePhase.STOPPED
+
+
+@pytest.mark.parametrize("root_mode", ["empty", "missing"])
+async def test_gateway_workspace_ingress_fails_closed_without_aborting_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_mode: str
+) -> None:
+    """Empty or unusable roots still start the gateway; the tool fails closed."""
+    roots: list[Path]
+    if root_mode == "empty":
+        roots = []
+    else:
+        roots = [tmp_path / "absent-workspace-root-marker"]
+    wiring = make_workspace_gateway_runtime(tmp_path, monkeypatch, workspace_roots=roots)
+    runtime = wiring.runtime
+
+    await runtime.start()
+    try:
+        assert runtime.phase is RuntimePhase.RUNNING
+        assert runtime.gateway_state == "running"
+        snapshot = await runtime.health()
+        assert snapshot.ready is True
+        assert snapshot.component(GATEWAY_COMPONENT) is not None
+        services = runtime.gateway_services
+        assert services is not None
+        assert isinstance(services.workspace, WorkspaceFileIngress)
+        assert runtime.workspace_ingress is services.workspace
+
+        with pytest.raises(UnslothRemoteError) as excinfo:
+            await services.workspace.ingest(str(tmp_path / "anything.txt"))
+        assert excinfo.value.code == "workspace_root_not_configured"
+
+        records = log_records(tmp_path)
+        wired = [
+            record for record in records if record.get("event") == "app.workspace_ingress_wired"
+        ]
+        assert len(wired) == 1
+        assert wired[0]["roots_configured"] == len(roots)
+        text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        assert "absent-workspace-root-marker" not in text
+        assert str(tmp_path) not in text
+    finally:
+        await runtime.stop()
+
+    assert runtime.workspace_ingress is None
+    assert runtime.gateway_services is None
+    assert runtime.media_store is None
+
+
+async def test_workspace_ingress_is_cleared_on_startup_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed gateway start drops the workspace ingress with every other service."""
+    root = tmp_path / "workspace-rollback-marker"
+    root.mkdir()
+    wiring = make_workspace_gateway_runtime(
+        tmp_path,
+        monkeypatch,
+        workspace_roots=[root],
+        fail_start=GatewayBindError(8790),
+    )
+    runtime = wiring.runtime
+
+    with pytest.raises(GatewayBindError):
+        await runtime.start()
+
+    assert runtime.phase is RuntimePhase.FAILED
+    assert runtime.steps[-1] is LifecycleStep.ROLLBACK
+    assert runtime.workspace_ingress is None
+    assert runtime.gateway_services is None
+    assert runtime.gateway is None
+    assert runtime.media_store is None
+    text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+    assert "workspace-rollback-marker" not in text
+    assert str(tmp_path) not in text
+
+
 async def test_disabled_gateway_is_skipped_and_exposes_no_gateway_objects(
     tmp_path: Path,
 ) -> None:
@@ -3397,6 +3555,7 @@ async def test_disabled_gateway_is_skipped_and_exposes_no_gateway_objects(
         settings=build_settings(tmp_path, telegram_enabled=True, gateway_enabled=False),
     ).runtime
     assert runtime.gateway_state == GATEWAY_DISABLED
+    assert runtime.workspace_ingress is None
     await runtime.start()
     try:
         assert runtime.steps == STARTUP_ORDER_WITH_TELEGRAM
@@ -3405,6 +3564,7 @@ async def test_disabled_gateway_is_skipped_and_exposes_no_gateway_objects(
         assert runtime.gateway_status is None
         assert runtime.studio_health is None
         assert runtime.studio_catalog is None
+        assert runtime.workspace_ingress is None
         assert runtime.approval_service is not None
         assert runtime.question_service is not None
         snapshot = await runtime.health()

@@ -10,7 +10,11 @@ health and stops. Since P5-8c the ``send_file`` port is the real
 :class:`~unsloth_remote.telegram.files.TelegramFileUploader`; the former fail-closed
 ``UnavailableArtifactEgressPort`` has been removed. When Telegram is absent the
 uploader provider resolves to ``None`` and ``send_file`` fails closed with
-``telegram_unavailable`` instead of raising.
+``telegram_unavailable`` instead of raising. Since P7-9 the gateway service bundle also
+carries the real :class:`~unsloth_remote.media.WorkspaceFileIngress` for
+``send_workspace_file`` over ``media.workspace_roots`` and the open store; it is dropped
+with the gateway/media store on stop or rollback and never aborts startup for empty or
+unusable roots (the tool fails closed with ``workspace_root_not_configured``).
 
 Startup order (``ARCHITECTURE.md`` §1.4, steps 1-6 plus health, telegram and readiness)
 ---------------------------------------------------------------------------------------
@@ -190,7 +194,7 @@ from unsloth_remote.mcp import (
     GatewayStatusProvider,
     token_id,
 )
-from unsloth_remote.media import FileMediaStore, MediaArtifactEgress
+from unsloth_remote.media import FileMediaStore, MediaArtifactEgress, WorkspaceFileIngress
 from unsloth_remote.monitoring.clock import SystemClock
 from unsloth_remote.monitoring.health import (
     CheckOutcome,
@@ -1735,6 +1739,7 @@ class Runtime:
         "_studio_health",
         "_telegram",
         "_telegram_factory",
+        "_workspace_ingress",
     )
 
     def __init__(
@@ -1767,6 +1772,7 @@ class Runtime:
         self._media_uploader: TelegramFileUploader | None = None
         self._media_egress: MediaArtifactEgress | None = None
         self._media_sweeper: _MediaCleanupSweeper | None = None
+        self._workspace_ingress: WorkspaceFileIngress | None = None
         self._bot_proxy: _LazyBotProxy | None = None
         self._card_sender: TelegramCardSender | None = None
         self._approval_service: ApprovalService | None = None
@@ -2012,6 +2018,18 @@ class Runtime:
         return self._media_egress
 
     @property
+    def workspace_ingress(self) -> WorkspaceFileIngress | None:
+        """The real ``send_workspace_file`` ingress port, or ``None`` (P7-9).
+
+        Built in the gateway step only while the media store is open and dropped when
+        the gateway stops or a failed start rolls back; a disabled gateway never
+        constructs it. Reads state only, performs no I/O and never logs a root path.
+
+        Failure modes: none; reads state only.
+        """
+        return self._workspace_ingress
+
+    @property
     def studio_health(self) -> StudioHealthWorker | None:
         """The Studio health monitor built for the gateway/status path, or ``None``.
 
@@ -2069,7 +2087,7 @@ class Runtime:
 
     @property
     def gateway_services(self) -> GatewayServices | None:
-        """The five-port bundle handed to the gateway tools, or ``None``.
+        """The service bundle handed to the gateway tools, or ``None``.
 
         Failure modes: none; reads state only.
         """
@@ -2801,6 +2819,40 @@ class Runtime:
         )
         return egress
 
+    def _ensure_workspace_ingress(self) -> WorkspaceFileIngress:
+        """Build the ``send_workspace_file`` resolver over the open media store (P7-9).
+
+        Idempotent. The ingress holds the validated root list, the open media store, the
+        settings snapshot and the owner chat id; construction performs no I/O, stats no
+        root and logs no root path. Empty or unusable roots are accepted here so startup
+        never aborts: the resolver fails closed with ``workspace_root_not_configured``
+        when the tool is called. The reference is dropped when the gateway stops, the
+        runtime stops or a failed start rolls back.
+
+        Failure modes:
+            * ``internal`` when the media store is not open (a wiring defect).
+            * ``config_invalid`` from :meth:`_owner_chat_id` when the owner chat is unset.
+            * :class:`ValueError` only for a root shape the validated settings cannot
+              produce.
+        """
+        if self._workspace_ingress is not None:
+            return self._workspace_ingress
+        store = self._media_store
+        if store is None:
+            raise _internal("the media store must be open before workspace ingress")
+        ingress = WorkspaceFileIngress(
+            roots=self._settings.media.workspace_roots,
+            store=store,
+            settings=self._settings,
+            owner_chat_id=self._owner_chat_id(),
+        )
+        self._workspace_ingress = ingress
+        _LOG.info(
+            "app.workspace_ingress_wired",
+            roots_configured=len(self._settings.media.workspace_roots),
+        )
+        return ingress
+
     async def _start_events(self) -> None:
         """Build the journal and the bus and start them as one unit (§1.4 step 6).
 
@@ -3237,7 +3289,7 @@ class Runtime:
                 _LOG.error("app.studio_catalog_stop_failed", step="stop")
 
     async def _start_gateway(self) -> bool:
-        """Build and start the upstream MCP gateway after Telegram (§1.4, P7-4a).
+        """Build and start the upstream MCP gateway after Telegram (§1.4, P7-4a, P7-9).
 
         Returns:
             ``True`` when the gateway started (the caller records the ``gateway``
@@ -3251,10 +3303,17 @@ class Runtime:
         health monitor and catalog cache are built here and started after the listener
         is serving; their failures are snapshot values, never startup failures.
 
+        Since P7-9 the service bundle also carries the real
+        :class:`~unsloth_remote.media.WorkspaceFileIngress` for ``send_workspace_file``.
+        It is built over the open media store and the validated ``media.workspace_roots``;
+        an empty or unusable root list is not a startup failure — the resolver answers
+        ``workspace_root_not_configured`` at tool time (fail closed). Only the configured
+        root count is logged, never a root path.
+
         Failure modes: ``config_secret_missing`` when ``gateway.token`` is unset (the
         server refuses to serve), :class:`GatewayBindError` when the port is taken, or
         any exception from the services/monitor construction; all abort startup and
-        roll back.
+        roll back. ``internal`` when the media store was not opened (a wiring defect).
         """
         settings = self._settings.gateway
         if not settings.enabled:
@@ -3270,6 +3329,7 @@ class Runtime:
         if approval_service is None or question_service is None:  # pragma: no cover
             raise _internal("approval/question services must exist before the gateway")
         artifact_egress = self._ensure_media_egress()
+        workspace_ingress = self._ensure_workspace_ingress()
         server_holder: list[GatewayServerPort] = []
         status = GatewayStatusProvider(
             version=PACKAGE_VERSION,
@@ -3290,6 +3350,7 @@ class Runtime:
             question=question_service,
             artifact=artifact_egress,
             status=status,
+            workspace=workspace_ingress,
         )
         self._gateway_status = status
         self._gateway_services = services
@@ -3331,6 +3392,7 @@ class Runtime:
         reference so a cancelled shutdown stays retryable.
         """
         server, self._gateway = self._gateway, None
+        self._workspace_ingress = None
         if server is None:
             return
         try:
@@ -3374,6 +3436,7 @@ class Runtime:
         self._bot_proxy = None
         self._media_egress = None
         self._media_uploader = None
+        self._workspace_ingress = None
         self._media_store = None
         self._records_rehydrated = False
 
