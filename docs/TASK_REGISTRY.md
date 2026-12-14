@@ -99,7 +99,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P7-7c | Security review of ADR-004 | security-engineer | done (CONDITIONS) | evidence `98b30e4`; C1/C2 block acceptance |
 | P7-7d | Apply ADR-004 conditions C1/C2/C5 (C3/C4/C6/C7 tracked) | architecture/media/security | in_progress | task in `docs/tasks/P7-7d-workspace-conditions.md` |
 | P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | done | 416 MCP/e2e tests; commit `6342363` |
-| P7-9 | Lifecycle wiring + e2e for workspace ingress | architecture-engineer + QA | done | 93 lifecycle + 5 journey tests; commits `16c4f3e`/`PLACEHOLDER` |
+| P7-9 | Lifecycle wiring + e2e for workspace ingress | architecture-engineer + QA | done | 93 lifecycle + 5 journey tests; commits `16c4f3e`/`4190e10` |
 
 ## Phase 5 — Media (parallel workstream)
 
