@@ -115,6 +115,7 @@ from unsloth_remote.ports import IdGenerator, IdKind, SessionStore, StudioChatCl
 
 from .access import AccessDecision, AccessPolicy, RefusalThrottle
 from .approval_ports import ApprovalDecider, CardLookup, QuestionAsker
+from .audit import AuditHook, emit_audit
 from .callbacks import make_callback_handler, make_question_reply_handler
 from .chat import CHAT_DESCRIPTION, DEFAULT_PERSONA_SLUG, ChatLimits, make_chat_handler
 from .commands import (
@@ -346,6 +347,10 @@ class TelegramBot:
         card_lookup: maps a question card message id back to its ``qst_`` id; pass
             the :class:`~unsloth_remote.telegram.cards.TelegramCardSender` instance
             to enable free-text replies to question cards.
+        audit: optional synchronous audit hook (P8-2-B1c-T). It receives
+            ``telegram.unknown_user`` (ids/enums only, never a user id or message
+            text). A failing hook is swallowed; :class:`asyncio.CancelledError`
+            propagates.
 
     Inputs: settings plus the injected collaborators. Outputs: :meth:`start`,
     :meth:`stop`, :attr:`state`, :attr:`poller`, :attr:`application`.
@@ -360,6 +365,7 @@ class TelegramBot:
         "_access",
         "_application",
         "_approvals",
+        "_audit",
         "_callback_handler",
         "_card_lookup",
         "_chat",
@@ -406,9 +412,11 @@ class TelegramBot:
         approvals: ApprovalDecider | None = None,
         questions: QuestionAsker | None = None,
         card_lookup: CardLookup | None = None,
+        audit: AuditHook | None = None,
     ) -> None:
         """Build an unstarted transport (see the class docstring)."""
         self._settings = settings
+        self._audit = audit
         self._health = health
         self._factory: Callable[[TelegramSettings], ApplicationLike] = (
             application_factory or build_application
@@ -1077,6 +1085,11 @@ class TelegramBot:
         user_id = getattr(user, "id", None)
         if decision is AccessDecision.UNKNOWN_USER:
             _LOG.warning("telegram.unknown_user", user_id=user_id)
+            emit_audit(
+                self._audit,
+                "telegram.unknown_user",
+                {"outcome": "rejected", "error_code": "forbidden_actor"},
+            )
             if user_id is not None and self._refusals.allow(user_id):
                 await reply(context, _chat_id(update), REFUSAL_TEXT)
             return

@@ -67,6 +67,7 @@ from typing import Any, Final
 from unsloth_remote.monitoring.logging import ComponentLogger, get_logger
 from unsloth_remote.ports import NotificationPort, NotifyReceipt, NotifyRequest
 
+from .audit import AuditHook, emit_audit
 from .messages import (
     DEFAULT_CHUNK_CHARS,
     TELEGRAM_MAX_MESSAGE_CHARS,
@@ -324,6 +325,11 @@ class TelegramNotificationPort(NotificationPort):
             attempt uses the caller's ``deadline_s``.
         clock: monotonic seconds source for dedupe and outbox expiry.
         logger: optional component logger; defaults to the ``telegram`` component.
+        audit: optional synchronous audit hook (P8-2-B1c-T). It receives
+            ``telegram.notification.delivered`` / ``queued`` / ``failed`` with
+            ``notification_id``, ``status``, ``error_code`` and ``outcome`` only —
+            never the message text. Outbox final outcomes emit the same events. A
+            failing hook is swallowed; :class:`asyncio.CancelledError` propagates.
 
     Inputs: :meth:`submit` with a sanitised request and a budget. Outputs: a
     receipt, plus :attr:`pending`, :meth:`drain` and :meth:`aclose` for shutdown and
@@ -338,6 +344,7 @@ class TelegramNotificationPort(NotificationPort):
     """
 
     __slots__ = (
+        "_audit",
         "_chunk_chars",
         "_clock",
         "_closed",
@@ -368,6 +375,7 @@ class TelegramNotificationPort(NotificationPort):
         send_timeout_s: float = NOTIFY_SEND_TIMEOUT_S,
         clock: Callable[[], float] = time.monotonic,
         logger: ComponentLogger | None = None,
+        audit: AuditHook | None = None,
     ) -> None:
         """Create the port (see the class docstring). Failure modes: ``ValueError``."""
         if isinstance(owner_chat_id, bool) or not isinstance(owner_chat_id, int):
@@ -384,6 +392,7 @@ class TelegramNotificationPort(NotificationPort):
         if timeout <= 0:
             raise ValueError("send_timeout_s must be > 0")
         self._owner_chat_id = owner_chat_id
+        self._audit = audit
         self._sender = sender
         self._chunk_chars = width
         self._limiter = limiter
@@ -493,6 +502,7 @@ class TelegramNotificationPort(NotificationPort):
                 dedupe_hit=False,
                 outcome="ok",
             )
+            self._audit_outcome(req.notification_id, STATUS_DELIVERED, None, "ok")
             return receipt
 
         code = result.error_code or "telegram_unavailable"
@@ -514,6 +524,7 @@ class TelegramNotificationPort(NotificationPort):
                 retry_after_s=result.retry_after_s,
                 outcome="queued",
             )
+            self._audit_outcome(req.notification_id, STATUS_QUEUED, code, "queued")
             return receipt
 
         self._log.warning(
@@ -524,6 +535,7 @@ class TelegramNotificationPort(NotificationPort):
             retry_after_s=result.retry_after_s,
             outcome="failed",
         )
+        self._audit_outcome(req.notification_id, STATUS_FAILED, code, "failed")
         return NotifyReceipt(
             ok=False,
             notification_id=req.notification_id,
@@ -584,6 +596,7 @@ class TelegramNotificationPort(NotificationPort):
                     attempts=pending.attempts,
                     outcome="ok",
                 )
+                self._audit_outcome(notification_id, STATUS_DELIVERED, None, "ok")
             elif (result.error_code or "") not in _RETRYABLE:
                 self._drop(notification_id, reason="terminal", error_code=result.error_code)
         return tuple(delivered)
@@ -614,6 +627,8 @@ class TelegramNotificationPort(NotificationPort):
                 dropped=len(dropped),
                 outcome="failed",
             )
+            for notification_id in dropped:
+                self._audit_outcome(notification_id, STATUS_FAILED, None, "failed")
         return dropped
 
     # -- internals ---------------------------------------------------------- #
@@ -738,6 +753,36 @@ class TelegramNotificationPort(NotificationPort):
             error_code=error_code,
             attempts=pending.attempts,
             outcome="failed",
+        )
+        self._audit_outcome(notification_id, STATUS_FAILED, error_code, "failed")
+
+    def _audit_outcome(
+        self,
+        notification_id: str,
+        status: str,
+        error_code: str | None,
+        outcome: str,
+    ) -> None:
+        """Emit one notification outcome to the injected audit hook (ids/enums only).
+
+        Args:
+            notification_id: the notification being reported.
+            status: ``delivered``, ``queued`` or ``failed``; also the event suffix.
+            error_code: the §4.4.2 code, when there is one.
+            outcome: ``ok``, ``queued`` or ``failed``.
+
+        Returns: ``None``. Failure modes: none surfaced; a hook failure is swallowed
+        and :class:`asyncio.CancelledError` propagates.
+        """
+        emit_audit(
+            self._audit,
+            f"telegram.notification.{status}",
+            {
+                "notification_id": notification_id,
+                "status": status,
+                "error_code": error_code,
+                "outcome": outcome,
+            },
         )
 
     def _amend(self, req: NotifyRequest, result: DeliveryResult) -> None:

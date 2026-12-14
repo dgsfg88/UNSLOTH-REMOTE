@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from .access import AccessDecision, AccessPolicy, RefusalThrottle
 from .approval_ports import ApprovalDecider, CardLookup, QuestionAsker
+from .audit import AuditHook
 from .bot import (
     ALLOWED_UPDATES,
     ALLOWED_UPDATES_WITH_CALLBACKS,
@@ -114,6 +115,7 @@ __all__ = [
     "AccessDecision",
     "AccessPolicy",
     "ApprovalDecider",
+    "AuditHook",
     "BotState",
     "CachedNotification",
     "CardLookup",
