@@ -35,9 +35,9 @@ Working tree: clean. All accepted work is committed. Everything is local; no pus
 
 ## In progress / remaining
 
-- **B1c-T** Telegram audit hooks, **B1c-M** media audit hooks (sessions
-  `ses_d897e2074ffevEgrhS1obGHu65`, `ses_d897e2073ffeNsa3QL742TjshL` if still
-  alive; otherwise re-run from `docs/tasks/P8-2-B1c-*.md`).
+- **B1c-T** Telegram audit hooks **done** (`59fd3cf`); **B1c-M** media audit
+  hooks in progress (session `ses_d897e2073ffeNsa3QL742TjshL`; otherwise re-run
+  from `docs/tasks/P8-2-B1c-media.md`).
 - **B1c-W** (next): wire Telegram/media audit hooks into Runtime and map their
   events in the audit sink.
 - Config-change audit: no hot-reload path exists; document or confirm with
