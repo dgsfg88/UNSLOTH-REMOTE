@@ -31,6 +31,8 @@ What the service guarantees
 * **Revocation (H-3).** ``revoke`` expires every pending approval with
   ``expired_reason='token_rotated'``, wakes blocked callers with an ``expired`` decision
   and audits one row per record.
+* **Durable counts.** ``pending_count`` and ``created_since`` read the repository's
+  metadata counts (§3.13 pending cap, M-2 card budget) with no caching.
 
 Persistence and restart
 -----------------------
@@ -632,6 +634,39 @@ class ApprovalService:
             self._latch.resolve(row.approval_id, self._build_decision(row, DeliveryStatus.first))
         _LOG.warning("approvals revoked: expired=%d reason=%s", expired, reason)
         return expired
+
+    # ------------------------------------------------------------------ #
+    # Durable volume counts (§3.13, M-2; P7-4f)
+    # ------------------------------------------------------------------ #
+
+    async def pending_count(self) -> int:
+        """Return the number of durably pending approval records (§3.13 pending cap).
+
+        Delegates to the repository's metadata query, so the count survives a restart,
+        crash loop or out-of-band decision/expiry. No caching and no secrets are
+        involved; only the stored state is counted.
+
+        Returns:
+            The count of rows in state ``pending``.
+
+        Failure modes: mapped storage errors only.
+        """
+        return await self._approvals.count_pending()
+
+    async def created_since(self, since_epoch: int) -> int:
+        """Count approval records created at or after a wall-clock instant (M-2).
+
+        Args:
+            since_epoch: inclusive lower bound on ``created_at`` in **wall-clock epoch
+                seconds** (not a monotonic clock reading), matching the stored column.
+
+        Returns:
+            The durable count of rows with ``created_at >= since_epoch``; derived from
+            storage so the rolling-hour card budget cannot be reset by a restart.
+
+        Failure modes: mapped storage errors only.
+        """
+        return await self._approvals.count_created_since(since_epoch)
 
     async def rehydrate(self) -> ApprovalRehydrated:
         """Fail closed after a restart and report what is still answerable (§3.15).

@@ -26,9 +26,16 @@ What the service guarantees
   refused with ``forbidden_actor`` and audited.
 * **Revocation (H-3).** ``revoke`` expires every pending question with
   ``expired_reason='token_rotated'`` and wakes blocked callers.
+* **Lazy timeout expiry report.** ``wait`` returns ``None`` for an expired question
+  without consuming the delivery mark; the first ``claim_delivery`` reports
+  ``delivery: first`` and writes the single ``QUESTION_EXPIRED`` audit row, while
+  repeats report ``repeat`` and audit nothing.
+* **Durable counts.** ``pending_count`` and ``created_since`` read the repository's
+  metadata counts (§3.13 pending cap, M-2 card budget) with no caching.
 
 Deliberately **not** here: card rendering/measurement (``mcp/text.py``, B-1), the pending
-and card-rate caps (§3.13, gateway tools), event publication, and the retention sweeper.
+and card-rate caps enforcement (§3.13, gateway tools), event publication, and the
+retention sweeper.
 """
 
 from __future__ import annotations
@@ -348,6 +355,12 @@ class QuestionService:
     async def claim_delivery(self, question_id: str) -> DeliveryStatus:
         """Mark this report as the first delivery of the answer, at most once.
 
+        A lazily expired ``timeout`` question has no answer to deliver, so the first
+        delivery claim also writes its single ``QUESTION_EXPIRED`` audit row: the mark
+        is at-most-once, so exactly one reader records the expiry, and repeats audit
+        nothing. ``undeliverable`` is audited by the failed present and
+        ``token_rotated`` by revocation, so those reasons are never audited here.
+
         Args:
             question_id: the record id.
 
@@ -356,10 +369,25 @@ class QuestionService:
 
         Raises:
             UnslothRemoteError: ``unknown_question`` when the id does not exist.
+            AuditAppendError: an unaudited expiry is not allowed (§3.16).
         """
         mark = await self._questions.mark_delivered(question_id, now=self._database.now_epoch())
         if not mark.known:
             raise error_for("unknown_question")
+        if mark.first:
+            record = await self._questions.get_row(question_id)
+            if (
+                record is not None
+                and record.state == "expired"
+                and record.expired_reason == "timeout"
+            ):
+                await self._audit.write(
+                    event=QUESTION_EXPIRED,
+                    origin=self._system_origin("mcp"),
+                    outcome=Outcome.ok,
+                    decision="expired",
+                    question_id=question_id,
+                )
         return DeliveryStatus.first if mark.first else DeliveryStatus.repeat
 
     async def wait(self, question_id: str, deadline: float) -> Answer | None:
@@ -396,10 +424,8 @@ class QuestionService:
                 await self._audit_unknown(question_id)
                 raise error_for("unknown_question")
             if record.state != "answered":
-                await self._observe_expiry(record)
                 return None
         if record.state != "answered":
-            await self._observe_expiry(record)
             return None
         return await self._answer(record)
 
@@ -528,6 +554,39 @@ class QuestionService:
         _LOG.warning("questions revoked: expired=%d reason=%s", expired, reason)
         return expired
 
+    # ------------------------------------------------------------------ #
+    # Durable volume counts (§3.13, M-2; P7-4f)
+    # ------------------------------------------------------------------ #
+
+    async def pending_count(self) -> int:
+        """Return the number of durably pending question records (§3.13 pending cap).
+
+        Delegates to the repository's metadata query, so the count survives a restart,
+        crash loop or out-of-band answer/expiry. No caching and no secrets are involved;
+        only the stored state is counted.
+
+        Returns:
+            The count of rows in state ``pending``.
+
+        Failure modes: mapped storage errors only.
+        """
+        return await self._questions.count_pending()
+
+    async def created_since(self, since_epoch: int) -> int:
+        """Count question records created at or after a wall-clock instant (M-2).
+
+        Args:
+            since_epoch: inclusive lower bound on ``created_at`` in **wall-clock epoch
+                seconds** (not a monotonic clock reading), matching the stored column.
+
+        Returns:
+            The durable count of rows with ``created_at >= since_epoch``; derived from
+            storage so the rolling-hour card budget cannot be reset by a restart.
+
+        Failure modes: mapped storage errors only.
+        """
+        return await self._questions.count_created_since(since_epoch)
+
     async def rehydrate(self) -> QuestionRehydrated:
         """Fail closed after a restart and report what is still answerable (§3.15).
 
@@ -649,30 +708,6 @@ class QuestionService:
             error_code="unknown_question",
             question_id=question_id,
         )
-
-    async def _observe_expiry(self, record: QuestionRecord) -> None:
-        """Record the first observation of an expired question (§3.10, requirement 6).
-
-        A question that expires without an answer produces no ``Answer``, so the expiry is
-        audited here, tied to the at-most-once delivery mark: exactly one reader writes
-        the row, and a question nobody ever reads is still visible in storage and in the
-        reconciliation counts.
-        """
-        if record.state != "expired" or record.delivered_at is not None:
-            return
-        if record.expired_reason != "timeout":
-            # `undeliverable` is audited by the failed present and `token_rotated` by
-            # revoke; the lazy timeout is the only transition nobody else records.
-            return
-        delivery = await self.claim_delivery(record.question_id)
-        if delivery is DeliveryStatus.first:
-            await self._audit.write(
-                event=QUESTION_EXPIRED,
-                origin=self._system_origin("mcp"),
-                outcome=Outcome.ok,
-                decision="expired",
-                question_id=record.question_id,
-            )
 
     def _system_origin(self, module: str) -> Origin:
         """Origin for an event that did not come from one MCP tool call (§4.2.3).

@@ -673,6 +673,60 @@ def test_service_implements_the_frozen_port(harness: Harness) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Durable counts (P7-4f, §3.13, M-2)
+# --------------------------------------------------------------------------- #
+
+
+async def test_durable_counts_track_pending_and_created_windows(harness: Harness) -> None:
+    first = approval_draft()
+    second = approval_draft(approval_id="apr_00000000000000a2", fingerprint="a" * 64)
+    await harness.approvals.open(first)
+    harness.clock.advance(100)
+    await harness.approvals.open(second)
+
+    created_base = int(START.timestamp())
+    assert await harness.approvals.pending_count() == 2
+    assert await harness.approvals.created_since(created_base) == 2
+    assert await harness.approvals.created_since(created_base + 100) == 1
+    assert await harness.approvals.created_since(created_base + 101) == 0
+
+    await harness.approvals.decide(first.approval_id, decision="approved", decided_by=OWNER_USER_ID)
+    assert await harness.approvals.pending_count() == 1
+
+
+async def test_durable_counts_are_visible_to_a_fresh_service_after_restart(
+    tmp_path: Path, clock: ManualClock, ids: SequenceIdGenerator
+) -> None:
+    settings = build_settings(tmp_path)
+    first_db = await open_database(settings, clock, ids)
+    first = Harness(
+        database=first_db, clock=clock, ids=ids, cards=FakeCardSender(), settings=settings
+    )
+    await first.approvals.open(approval_draft())
+    await first.approvals.open(
+        approval_draft(approval_id="apr_00000000000000a2", fingerprint="a" * 64)
+    )
+    await first.close()
+
+    restarted_clock = ManualClock(START)
+    restarted_ids = SequenceIdGenerator(start=1000)
+    restarted_db = await open_database(settings, restarted_clock, restarted_ids)
+    second = Harness(
+        database=restarted_db,
+        clock=restarted_clock,
+        ids=restarted_ids,
+        cards=FakeCardSender(),
+        settings=settings,
+    )
+    try:
+        assert await second.approvals.pending_count() == 2
+        assert await second.approvals.created_since(int(START.timestamp())) == 2
+        assert await second.approvals.created_since(int(START.timestamp()) + 1) == 0
+    finally:
+        await second.close()
+
+
+# --------------------------------------------------------------------------- #
 # No bodies, no tokens (§3.16, G-9)
 # --------------------------------------------------------------------------- #
 

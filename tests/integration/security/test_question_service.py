@@ -214,7 +214,7 @@ async def test_wait_returns_none_while_pending_and_the_row_stays_answerable(
     assert answered is not None and answered.text == "later"
 
 
-async def test_expiry_is_lazy_and_audited_once(harness: Harness) -> None:
+async def test_expiry_is_lazy_and_audited_once_on_first_claim(harness: Harness) -> None:
     draft = question_draft(ttl_s=60)
     await harness.questions.open(draft)
     harness.clock.advance(61)
@@ -227,9 +227,18 @@ async def test_expiry_is_lazy_and_audited_once(harness: Harness) -> None:
     assert stored.state == "expired"
     assert stored.expired_reason == "timeout"
     assert stored.terminal_at == stored.expires_at
+    # wait() must not consume the delivery mark or write the expiry audit.
+    assert stored.delivered_at is None
+    assert sum(1 for row in await harness.audit_rows() if row.event == QUESTION_EXPIRED) == 0
 
-    rows = await harness.audit_rows()
-    assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
+    first = await harness.questions.claim_delivery(draft.question_id)
+    assert first is DeliveryStatus.first
+    assert sum(1 for row in await harness.audit_rows() if row.event == QUESTION_EXPIRED) == 1
+
+    second = await harness.questions.claim_delivery(draft.question_id)
+    assert second is DeliveryStatus.repeat
+    assert sum(1 for row in await harness.audit_rows() if row.event == QUESTION_EXPIRED) == 1
+    assert await harness.questions.wait(draft.question_id, past(harness)) is None
 
 
 async def test_an_expired_question_becomes_unknown_after_the_window(harness: Harness) -> None:
@@ -364,6 +373,11 @@ async def test_revocation_expires_a_pending_question(harness: Harness) -> None:
     rows = await harness.audit_rows()
     assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
 
+    # Revocation already audited the expiry; the first delivery claim must not add one.
+    assert await harness.questions.claim_delivery(draft.question_id) is DeliveryStatus.first
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
+
 
 async def test_undeliverable_question_card_fails_closed(
     tmp_path: Path, clock: ManualClock, ids: SequenceIdGenerator
@@ -386,6 +400,14 @@ async def test_undeliverable_question_card_fails_closed(
         assert rows[0].event == QUESTION_REQUESTED
         assert rows[0].outcome.value == "failed"
         assert rows[0].error_code == "telegram_unavailable"
+
+        # The failed present already audited the undeliverable expiry; claiming the
+        # delivery must not add a second QUESTION_EXPIRED row.
+        assert await wired.questions.claim_delivery(opened.record.question_id) is (
+            DeliveryStatus.first
+        )
+        rows = await wired.audit_rows()
+        assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 0
     finally:
         await wired.close()
 
@@ -475,6 +497,64 @@ async def test_claim_delivery_rejects_an_unknown_question(harness: Harness) -> N
 def test_service_implements_the_frozen_port(harness: Harness) -> None:
     port: QuestionPort = harness.questions
     assert callable(port.present) and callable(port.wait) and callable(port.cancel)
+
+
+# --------------------------------------------------------------------------- #
+# Durable counts (P7-4f, §3.13, M-2)
+# --------------------------------------------------------------------------- #
+
+
+async def test_durable_counts_track_pending_and_created_windows(harness: Harness) -> None:
+    first = question_draft()
+    second = question_draft(question_id="qst_00000000000000b2")
+    await harness.questions.open(first)
+    harness.clock.advance(100)
+    await harness.questions.open(second)
+
+    created_base = int(START.timestamp())
+    assert await harness.questions.pending_count() == 2
+    assert await harness.questions.created_since(created_base) == 2
+    assert await harness.questions.created_since(created_base + 100) == 1
+    assert await harness.questions.created_since(created_base + 101) == 0
+
+    await harness.questions.answer(
+        first.question_id,
+        text=None,
+        choice_index=0,
+        choice_text="train-a",
+        decided_by=OWNER_USER_ID,
+    )
+    assert await harness.questions.pending_count() == 1
+
+
+async def test_durable_counts_are_visible_to_a_fresh_service_after_restart(
+    tmp_path: Path, clock: ManualClock, ids: SequenceIdGenerator
+) -> None:
+    settings = build_settings(tmp_path)
+    first_db = await open_database(settings, clock, ids)
+    first = Harness(
+        database=first_db, clock=clock, ids=ids, cards=FakeCardSender(), settings=settings
+    )
+    await first.questions.open(question_draft())
+    await first.questions.open(question_draft(question_id="qst_00000000000000b2"))
+    await first.close()
+
+    restarted_clock = ManualClock(START)
+    restarted_ids = SequenceIdGenerator(start=1000)
+    restarted_db = await open_database(settings, restarted_clock, restarted_ids)
+    second = Harness(
+        database=restarted_db,
+        clock=restarted_clock,
+        ids=restarted_ids,
+        cards=FakeCardSender(),
+        settings=settings,
+    )
+    try:
+        assert await second.questions.pending_count() == 2
+        assert await second.questions.created_since(int(START.timestamp())) == 2
+        assert await second.questions.created_since(int(START.timestamp()) + 1) == 0
+    finally:
+        await second.close()
 
 
 async def test_service_built_without_an_owner_refuses_answers(harness: Harness) -> None:

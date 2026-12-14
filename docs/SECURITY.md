@@ -454,6 +454,11 @@ row still exists.
 - Deliver: `UPDATE … SET delivered_at=:now, delivery_count=delivery_count+1
   WHERE approval_id=? AND delivered_at IS NULL`; `rowcount = 1` identifies the
   first report; later reads report `delivery: "repeat"`.
+- Question lazy timeout expiry: `wait` returns `None` without consuming the
+  delivery mark; the first `claim_delivery` reports `delivery: "first"` and writes
+  the single `QUESTION_EXPIRED` audit row. Repeats audit nothing, and
+  `undeliverable`/`token_rotated` expiries stay audited only by the path that
+  caused them (no double audit).
 - Expire: lazily on read plus a sweeper; monotonic. No code path may move
   `expired` or `closed` back to `pending`.
 - **Read-then-write on approval or question state is a review blocker**
@@ -478,6 +483,10 @@ row still exists.
   `wait_for_approval` 60/min, `send_file` 10/min, `get_status` 60/min; global
   120/min.
 - Pending approvals ≤ 32, pending questions ≤ 32, concurrent blocking waits ≤ 4.
+  The approval and question services expose durable `pending_count()` and
+  `created_since(since_epoch)` (wall-clock epoch seconds) wrappers over the
+  repository metadata queries, so caps can be checked from storage that survives a
+  restart or crash loop rather than only from process-local counters.
 - **Approval cards per rolling hour ≤ 30** (`gateway.approval_cards_per_hour`).
   Beyond it: `rate_limited` with `retry_after_s`, no card, audit row. This is the
   fatigue guard, not a technical cap.
