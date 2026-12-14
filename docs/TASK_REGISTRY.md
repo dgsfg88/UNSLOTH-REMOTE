@@ -119,7 +119,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P7-5 | End-to-end real-gateway journey (notify/approve/ask/send_file) | qa-engineer | done | 8 journey + 114 e2e tests; commit `623f6d9`; D-1 expiry audit gap found |
 | P7-5b | Audit lazily expired approval on first claim | security-engineer | done | 224 security tests; commit `eee848f` |
 | P7-6 | Timeout/pending/restart/token-rotation closure | qa-engineer | done | 11 new tests + 2 strict xfail; commit `9624498`; D-1/D-2/E-1 follow-ups |
-| P7-6a | Startup emergency revocation audit + token_revoked event | architecture-engineer | in_progress | P7-6 D-1 |
+| P7-6a | Startup emergency revocation audit + token_revoked event | architecture-engineer | done | 231 core/storage tests; commit `e33eb45`; xfail removal pending |
 | P7-6b | QuestionService.revoke must wake blocked latch | security-engineer | done | 228 security tests; commit `bda12ea` |
 | P7-6c | Isolate core test from repo secrets (E-1) + remove xfails | qa-engineer | done | 10 core tests; commit `4c62d33`; D-1 xfail pending fix |
 | P7-4b | Studio gateway registration helper + docs | devops-engineer | done | 24 devops tests; commit `635b62a`; live chat call remains owner-run |
