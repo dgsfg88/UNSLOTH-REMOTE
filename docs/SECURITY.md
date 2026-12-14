@@ -763,12 +763,33 @@ model-facing surface.
 `audit_logs` is append-only via the frozen triggers (`trg_audit_no_delete`,
 `trg_audit_no_update`, `trg_audit_export_once`), every content column is immutable,
 and the one-way `exported_at` marker works (`tests/integration/core/test_audit_integrity.py`).
-Two controls are **not yet implemented in the integrated product** and are open
-blockers, not accepted residual risks: (P8-2-B1) the gateway/tool/auth and other
+The tier-2 export/rotation/retention/ACL/health is implemented in
+`security/audit.py` (`AuditExporter`, P8-2-B2) and tested in
+`tests/integration/security/test_audit_export.py`: pending rows are drained in
+bounded `security.audit_export_batch` batches, oldest first (`ts_ms`, `audit_id`),
+to `security.audit_dir/audit-YYYY-MM-DD.jsonl` (UTC export date), one JSON object per
+row with the frozen §4.8.4 fields through the bounded redactor; the file is
+owner-only and append-only, flushed and `fsync`-ed on rotation/close (controlled by
+`security.audit_fsync_on_rotate`), and the one-way `exported_at` marker is moved only
+after the write succeeds. A retry rescans retained files and skips an `audit_id`
+already written, so a marker failure is idempotent; a partial trailing line from a
+crash is trimmed before append. Daily rotation closes/fsyncs the old file and opens
+the new UTC date; retention (`security.audit_retention_days`, floor 30) unlinks only
+whole `audit-YYYY-MM-DD.jsonl` files older than the window, never today's file,
+future-dated files, symlinks or unrelated names. Startup checks the directory/file
+is writable and owner-only (the same ACL policy as the secret file, Windows DACL and
+POSIX mode); a failure degrades `AuditHealth` with a path-free reason code
+(`audit_dir_unwritable`, `audit_acl_invalid`, `audit_export_failed`,
+`audit_retention_failed`) instead of raising, and pending rows stay in `audit_logs`
+(Q-4.4). `AuditHealth` is cached (no I/O on `health()`), carries only counts, a UTC
+timestamp and the reason code — no path, body or secret — and the exporter runs as a
+bounded background task with bounded retry; tier-1 `append` does no file I/O.
+**Still open (not accepted residual risks):** (P8-2-B1) the gateway/tool/auth and other
 non-approval audit events are not wired to `audit_logs` (lifecycle constructs
 `GatewayServer` without an audit sink; `gateway.call.audited`/`gateway.auth_failed`
-only reach logs), and (P8-2-B2) the tier-2 daily JSONL exporter/rotation/30-day
-retention and `AuditHealth` have no implementation. Evidence and owners are in
+only reach logs), and (P8-2-B2 wiring) `Runtime` does not yet start/stop
+`AuditExporter` nor pass it as the `AuditSink`; that lifecycle seam is reported to the
+orchestrator/architecture owner. Evidence and owners are in
 `docs/progress/P8-2_SECURITY_REVIEW.md` and `docs/THREAT_MODEL.md` §12.
 
 ### 9.2 Application logs
