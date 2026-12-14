@@ -82,7 +82,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-3a | Packaging/install skeleton: config templates, scripts, docs | devops-engineer | done | dry-run + syntax checks; commit `e63ba30` |
 | P8-3b | Console entry point, dependency audit, final packaging | devops-engineer | done | 39 devops tests; commit `f5683fc`; wheel build verified; `python -m build` absent |
 | P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | done | 68 devops tests; commit `76ed0cc`; parser/syntax checks |
-| P8-2a | Third-party logging must not leak credentials | architecture-engineer | in_progress | live-start incident; task in `docs/tasks/P8-2a-log-leak.md` |
+| P8-2a | Third-party logging must not leak credentials | architecture-engineer | done | 152 tests; commit `71db758`; SECURITY.md note queued for P8-2 review |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-4 |
 
 ## Phase 5 — Media (parallel workstream)
