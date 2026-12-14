@@ -1,6 +1,6 @@
 # Security — Operational Rules and Mandatory Controls
 
-Version: **v1.3** · Date: **2026-12-14** · Owner: `security-engineer` (tasks **P1-7**, **P8-2**)
+Version: **v1.4** · Date: **2026-12-14** · Owner: `security-engineer` (tasks **P1-7**, **P8-2**, **P7-7d**)
 Status: normative for **P2–P8**. Analysis and rationale: `docs/THREAT_MODEL.md`
 (asset IDs `A-n`, threat IDs `T-nn`, accepted risks `AR-n`, requirements `SR-nn`).
 
@@ -25,10 +25,12 @@ the Telegram bot, the media store, and the Studio-side registration.
 4. Only the owner may decide an approval or answer a question (SR-12).
 5. An approval is bound to **exactly the text the owner saw** (SR-16) and to
    nothing else; no blanket, no "always allow", no auto-approve.
-6. The gateway executes nothing. No shell, no path, no model/training control
-   (SR-20, `THREAT_MODEL.md` RR-1).
+6. The gateway executes nothing. No shell, no model/training control; no tool
+   accepts a path except the read-only, server-contained `send_workspace_file`
+   of ADR-004 when enabled (SR-20, SR-41, `THREAT_MODEL.md` RR-1).
 7. Files are bytes, never paths. Storage names are generated; ids are opaque
-   (SR-30, SR-37).
+   (SR-30, SR-37). A workspace path is resolved server-side inside an
+   owner-configured root and is never stored, logged or returned (MC-21).
 8. Nothing received is ever executed or auto-extracted (SR-35).
 9. No secret in git, logs, errors, tool results, `/healthz` or SQLite bodies
    (SR-07, SR-32, SR-34).
@@ -606,8 +608,9 @@ binaries, unknown. Refusal text must not echo the filename back.
 - Open with no-follow semantics (`O_NOFOLLOW` where available; on Windows open
   normally and then reject if `stat` shows a reparse point or the identity does
   not match the row).
-- Verify `st_dev`/`st_ino` (or `st_ino`/`st_nlink`) of the opened descriptor
-  against the row; reject symlinks, junctions, hardlinked-away files.
+- Verify `st_dev`/`st_ino` of the opened descriptor against the row; reject
+  symlinks, junctions and hard-linked files (`st_nlink > 1`). Filesystems that
+  misreport link counts are a residual (MC-21).
 - Reject `..`, drive letters, UNC prefixes (`\\`, `//`), alternate data streams
   (`name:stream`), and any name containing a path separator — at the schema
   boundary, before any filesystem call.
@@ -733,6 +736,130 @@ Test fixtures are synthetic and inert: truncated headers, a 20-byte "zip bomb"
 with a lied-about directory, a filename with `..` and a reserved name, a
 1000×1000 PNG that declares 100000×100000 in its header. No real malware, no real
 credentials, no real owner files.
+
+### MC-21 Workspace file ingress (ADR-004, `send_workspace_file`)
+
+Status: **conditional** — records the P7-7c/P7-7d security conditions (C5, with
+C1/C2/C4/C6 referenced). `send_workspace_file` is enabled only after ADR-004 is
+accepted and `INTERFACES.md` v1.1 is frozen; until then this section is the
+normative policy the implementation is tested against, and
+`media.workspace_roots: []` disables the tool.
+
+**Scope.** The tool is read-only and has one capability: open one regular file
+inside an owner-configured root, ingest it into the media store (one descriptor,
+size/MIME/quota checks) and hand the resulting artifact to the existing egress
+path. It MUST NOT write, delete, rename, list directories, expand globs, fetch a
+URL or execute anything. The model supplies only a path; it never receives the
+file bytes. The recipient is always the owner's private chat (SR-30, SR-41).
+
+**Root policy (owner-controlled).**
+
+- `media.workspace_roots` is configured by the owner only (env or `config.yaml`,
+  owner-only file, not writable through any gateway tool, not hot-reloaded;
+  restart required). Roots are never logged, entered into audit rows or echoed
+  in errors.
+- Default: the single dedicated sandbox
+  `Path.home() / ".unsloth" / "studio" / "sandbox"` (computed at runtime; no
+  home path committed). An empty list disables the tool
+  (`workspace_root_not_configured`).
+- **Dedicated narrow directories only.** A root MUST contain only files the
+  owner intends to be sendable to Telegram. A root MUST NOT be a home directory,
+  drive/filesystem root, project root containing `.env`/`.git` or credentials,
+  Studio state, OS/system directory, shared/public/temp directory, or an
+  ancestor of any of these.
+- Config validation MUST reject: more than **16** roots; the home directory
+  itself; a filesystem/drive root; any root equal to or an ancestor of
+  `Path.home()`, `Path.home()/".unsloth"`, `Path.home()/".unsloth"/"studio"` or
+  the system temp directory, and shared/public/Windows system directories (C1);
+  any root equal to, containing or contained in `app.data_dir`,
+  `app.secrets_dir`, `app.log_dir`, `security.secret_file`,
+  `security.audit_dir` or the selected config file (resolved paths, existence
+  not required); empty/whitespace, `.`, `..` components, NUL, UNC/device
+  forms, drive-relative forms, ADS/extra colons and Windows device names.
+  Validation errors name the field index only and never the path.
+- Owner misconfiguration of a *valid but broad* root (for example a folder that
+  also holds unrelated private documents) is an accepted residual (**AR-10**):
+  validation refuses known dangerous ancestors but cannot judge directory
+  content. The owner is the boundary.
+
+**Resolution and containment (fail closed, first violation wins; C2).**
+
+1. Root presence/usability: empty list, or no configured root that exists, is a
+   directory and is not a symlink/junction/reparse point →
+   `workspace_root_not_configured` before touching the requested path.
+2. Lexical validation with **zero filesystem access**: NUL/control characters,
+   `..` components (including `..` after `rstrip(" .")`), UNC/device namespace
+   forms, drive-relative forms, ADS/extra colons, Windows device names,
+   `~`/glob expansion, overlong values → `workspace_path_outside_root`
+   (schema/type/length → `invalid_argument`).
+3. Relative paths only with exactly one configured root
+   (`workspace_path_ambiguous` otherwise); absolute paths are contained via
+   `normpath`/`normcase`/`commonpath` against the most specific root.
+4. Every component below the root is `lstat`-checked: missing →
+   `workspace_path_not_found`; symlink, junction or reparse point →
+   `workspace_path_symlink`; non-regular (directory, device, FIFO/socket,
+   hard-linked file with `st_nlink > 1`) → `workspace_path_not_regular`.
+5. One descriptor start to finish: `lstat` → open once with `O_NOFOLLOW`
+   (`O_BINARY` on Windows) → `fstat` confirms regular file, `(st_dev, st_ino)`
+   matches the `lstat`, no reparse attribute, `st_nlink ≤ 1`, size ≤ the
+   effective cap (`min(media.max_upload_bytes, gateway.max_artifact_bytes,
+   Telegram bot upload limit)`; oversize → `media_too_large` before store) →
+   read once while hashing SHA-256 → magic-byte MIME detection (MC-02/MC-03) →
+   quota (`media_quota_exceeded`) → `save_artifact(...)`. No hash-then-reopen
+   swap window (same property as TM-88 for `send_file`).
+6. No path leakage: the raw path and original filename never enter SQLite, logs,
+   events, audit rows, tool results or errors. Audit carries only `args_digest`
+   (SHA-256 of canonical args), optional `artifact_id`, `sha256`, `size_bytes`
+   and outcome (C4; the audit row is mandatory before the tool is enabled and
+   depends on the P8-2-B1 audit-wiring fix).
+7. Failure before ingestion leaves no stored artifact; a post-ingest egress
+   failure returns the `artifact_id` so the caller can retry via `send_file`
+   without touching the workspace again.
+
+**Volume and egress.** `send_workspace_file` shares the
+`gateway.rate_limits.send_file` bucket (10/min) and the global 120/min limit,
+sends only to the owner chat, uses the same caption sanitise →
+sentinel-neutralise → secret-shape scan → plain-text pipeline as `send_file`
+**before** ingestion (a secret-shaped caption refuses the whole call with no
+ingestion), and dedupes on `(artifact_id, owner_chat)` for 600 s. The model
+never receives file bytes; the result carries `artifact_id`, `sha256`,
+`size_bytes`, `kind`, caption echo and status only.
+
+**Accepted residual — workspace-root exfiltration without per-file approval
+(AR-10).**
+
+- Any regular file under a configured root can be sent to the owner's Telegram
+  **without a per-file approval card**, regardless of which Studio agent or
+  session generated it (Studio transmits no session identity, AS-6).
+- A prompt-injected model, a Studio agent, or any holder of the gateway token
+  with tool access can exfiltrate **any readable file inside those roots** to
+  the owner's private chat. The gateway cannot tell a legitimate generated
+  artifact from an unrelated file that happens to sit under the root.
+- The file is then retained by Telegram's cloud and the owner's devices
+  (**AR-9**, explicitly accepted and reaffirmed: Telegram is the product's
+  transport and E2E-secret chats are unavailable to bots). File contents of
+  arbitrary type can therefore leave the machine once a root exposes them.
+- **Why accepted:** the tool is read-only, server-contained, routes only to the
+  owner's private chat, never returns bytes to the model, zeroes filesystem
+  access on schema failure and shares the `send_file` 10/min bucket; a per-file
+  approval card would recreate the noise ADR-002 removed and train the owner to
+  tap without reading (AR-6). The owner controls exposure through the roots.
+- **Mitigations that make acceptance conditional:** narrow dedicated root(s),
+  default narrow sandbox, protected-path overlap rejection, dangerous-ancestor
+  rejection (C1), max 16 roots, owner-only config, read-only/no traversal/no
+  links/hardlinks, audit row with `artifact_id`/`sha256`/`size_bytes`/`args_digest`
+  and no path (C4), shared 10/min rate limit, caption secret scan,
+  `media.workspace_roots: []` kill switch. If any mitigation is removed the
+  residual MUST be re-reviewed; per-file approval for roots **outside** the
+  default sandbox is the documented alternative if the orchestrator rejects
+  AR-10 (P7-7c).
+- **Hardlink wording (correction, C5/C7):** the resolver rejects hard-linked
+  files (`st_nlink > 1`) on both the pre-open `lstat` and the descriptor
+  `fstat`; this is not an "indistinguishable hardlink" residual. What remains
+  is only: filesystems that misreport link counts (`st_nlink` unreliable),
+  non-local/network-mapped filesystems (`st_dev`/`st_ino` semantics), Windows
+  8.3 short names/case-insensitive aliases, and a concurrent write after open
+  (the hash/size describe the bytes actually read).
 
 ---
 
@@ -957,7 +1084,9 @@ A phase touching the trust boundary MUST NOT close unless:
 `AR-3` injection/phishing and the advisory nature of a Telegram approval ·
 `AR-4` pattern-based redaction · `AR-5` port/availability within the same OS user ·
 `AR-6` approval fatigue · `AR-7` double execution inside the replay window ·
-`AR-8` audit is not tamper-evident · `AR-9` Telegram cloud retention.
+`AR-8` audit is not tamper-evident · `AR-9` Telegram cloud retention ·
+`AR-10` workspace-root file exfiltration without per-file approval (ADR-004,
+narrow-root policy MC-21; enabled only after ADR-004 acceptance and C1–C6).
 
 None of these may be weakened silently. A change that enlarges one of them
 requires a change note in `docs/THREAT_MODEL.md` and orchestrator acceptance.
@@ -968,6 +1097,7 @@ requires a change note in `docs/THREAT_MODEL.md` and orchestrator acceptance.
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
+| 2026-12-14 | v1.4 | P7-7d C5: added MC-21 workspace file ingress (ADR-004, read-only) — narrow-root policy, root guardrails, containment pipeline, audit without path, shared 10/min limit, hardlink wording (`st_nlink > 1` rejected; filesystems misreporting link counts, network/mapped filesystems, 8.3 short names/case aliases and concurrent write after open are the residuals), and the accepted residual AR-10 (any file under a configured root can be sent to owner Telegram without per-file approval; Telegram cloud retention under AR-9, explicitly reaffirmed accepted). Corrected MC-05 hardlink wording. No control weakened; ADR-004/INTERFACES status unchanged (documentation acceptance only). | `security-engineer` |
 | 2026-12-14 | v1.3 | P8-2a/P8-2: §9.2 records the third-party logging guard (`httpx`, `httpcore`, `telegram`, `telegram.ext`, `urllib3`: no propagation, `WARNING` floor, redacted handlers/`NullHandler`, idempotent setup and close that restores state) after the live-start URL/token log incident (fix `71db758`); §9.1 records the P8-2 review status: tier-1 append-only `audit_logs` implemented, audit-event wiring (P8-2-B1) and tier-2 JSONL export/rotation/retention (P8-2-B2) open blockers, not accepted risks; no control weakened. Evidence: `docs/progress/P8-2_SECURITY_REVIEW.md`, `docs/THREAT_MODEL.md` §12. | `security-engineer` |
 | 2026-12-12 | v1.2 | P2-1b: §1.1 records the implemented secret-file controls — owner-only ACL on Windows (SYSTEM/Administrators/owner plus owner-resolved `CREATOR OWNER`/`OWNER RIGHTS`; any other SID, NULL DACL, unmodelled ACE type or unreadable ACL → `config_secret_file_permissions`), the `GetExplicitEntriesFromAclW` inherited-ACE finding and raw-ACE walk, POSIX `mode & 0o077 == 0` plus owner check, symlink/`O_NOFOLLOW`/fd-identity/path-containment checks, SHA-256 + `hmac.compare_digest` distinctness including env-vs-file and previous-vs-current, file-only ACL scope, and the accepted risks (TOCTOU window, no `getfacl`/SELinux/AppArmor check, values as `str` in process memory, digests never exposed). No control weakened. | `security-engineer` |
 | 2026-12-12 | v1.1 | P1-5 alignment (O-12/O-13): `token_id` is 12 hex chars (§1.3); artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (MC-04). No control weakened. | `security-engineer` |
