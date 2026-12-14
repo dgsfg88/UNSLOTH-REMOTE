@@ -542,7 +542,9 @@ class QuestionService:
         origin = self._system_origin("main")
         for record in pending:
             row = await self._questions.get_row(record.question_id)
-            if row is None or row.state != "expired":  # pragma: no cover - raced row
+            if (
+                row is None or row.state != "expired" or row.expired_reason != reason
+            ):  # pragma: no cover - raced row (answered, or expired by another reason)
                 continue
             await self._audit.write(
                 event=QUESTION_EXPIRED,
@@ -551,6 +553,7 @@ class QuestionService:
                 decision="expired",
                 question_id=row.question_id,
             )
+            self._latch.resolve(row.question_id, self._expired_wake(row))
         _LOG.warning("questions revoked: expired=%d reason=%s", expired, reason)
         return expired
 
@@ -697,6 +700,29 @@ class QuestionService:
             choice_text=record.answer_choice_text,
             answered_at=answered_at,
             delivery=delivery,
+        )
+
+    def _expired_wake(self, record: QuestionRecord) -> Answer:
+        """Build the wake-only ``Answer`` that releases a blocked wait on revocation (D-2).
+
+        The frozen ``ResolutionLatch.resolve`` accepts only a ``Decision`` or an
+        ``Answer`` (never ``None``), while the frozen ``QuestionPort.wait`` reports an
+        expiry as ``None``. This carrier is therefore only a wake-up signal:
+        :meth:`wait` discards the latch value and re-reads storage, so a revoked
+        question returns ``None`` (the tool layer renders ``expired``) and no caller
+        ever observes this as an owner answer. It carries no text, no choice and
+        ``delivery: repeat`` so it can never claim a first delivery or an answer that
+        was never given.
+        """
+        terminal_at = _instant(record.terminal_at)
+        if terminal_at is None:  # pragma: no cover - expired rows always carry a time
+            terminal_at = self._database.clock.now()
+        return Answer(
+            text="",
+            choice_index=None,
+            choice_text=None,
+            answered_at=terminal_at,
+            delivery=DeliveryStatus.repeat,
         )
 
     async def _audit_unknown(self, question_id: str) -> None:

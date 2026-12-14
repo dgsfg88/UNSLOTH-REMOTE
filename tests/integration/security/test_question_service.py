@@ -379,6 +379,97 @@ async def test_revocation_expires_a_pending_question(harness: Harness) -> None:
     assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
 
 
+async def test_revoke_wakes_a_blocked_wait_with_expired(harness: Harness) -> None:
+    """D-2: revoke resolves the latch so a blocked wait returns expired, not timeout."""
+    draft = question_draft()
+    await harness.questions.open(draft)
+
+    waiter = asyncio.create_task(harness.questions.wait(draft.question_id, harness.deadline(30)))
+    for _ in range(200):
+        if harness.latch.pending >= 1:
+            break
+        await asyncio.sleep(0.001)
+    assert harness.latch.pending >= 1  # the waiter is blocked on the latch
+
+    assert await harness.questions.revoke() == 1
+    resolved = await asyncio.wait_for(waiter, timeout=5)
+
+    assert resolved is None  # frozen port: expired is indistinguishable from no answer
+    stored = await harness.database.questions.get_row(draft.question_id)
+    assert stored is not None
+    assert stored.state == "expired"
+    assert stored.expired_reason == "token_rotated"
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
+    assert sum(1 for row in rows if row.event == QUESTION_ANSWERED) == 0
+
+
+async def test_revoke_wakes_every_blocked_waiter_once(harness: Harness) -> None:
+    draft = question_draft()
+    await harness.questions.open(draft)
+
+    first = asyncio.create_task(harness.questions.wait(draft.question_id, harness.deadline(30)))
+    second = asyncio.create_task(harness.questions.wait(draft.question_id, harness.deadline(30)))
+    for _ in range(200):
+        if harness.latch.pending >= 1:
+            break
+        await asyncio.sleep(0.001)
+    await asyncio.sleep(0.01)  # let the second waiter attach to the same latch key
+    assert harness.latch.pending == 1  # one retained key with two waiters
+
+    assert await harness.questions.revoke() == 1
+    assert await asyncio.wait_for(first, timeout=5) is None
+    assert await asyncio.wait_for(second, timeout=5) is None
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
+
+
+async def test_a_stale_answer_after_revoke_changes_nothing(harness: Harness) -> None:
+    draft = question_draft()
+    await harness.questions.open(draft)
+    assert await harness.questions.revoke() == 1
+
+    stale = await harness.questions.answer(
+        draft.question_id,
+        text="too late",
+        choice_index=None,
+        choice_text=None,
+        decided_by=OWNER_USER_ID,
+    )
+
+    assert stale is None
+    stored = await harness.database.questions.get_row(draft.question_id)
+    assert stored is not None
+    assert stored.state == "expired"
+    assert stored.expired_reason == "token_rotated"
+    assert stored.answer_text is None
+    assert stored.answer_choice_index is None
+    assert stored.answer_choice_text is None
+    assert stored.answered_at is None
+    assert stored.decided_by is None
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == QUESTION_ANSWERED) == 0
+    assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
+    rejected = [row for row in rows if row.event == QUESTION_REJECTED]
+    assert rejected and rejected[-1].error_code == "callback_rejected"
+
+
+async def test_repeat_revoke_is_idempotent(harness: Harness) -> None:
+    draft = question_draft()
+    await harness.questions.open(draft)
+
+    assert await harness.questions.revoke() == 1
+    assert await harness.questions.revoke() == 0
+
+    stored = await harness.database.questions.get_row(draft.question_id)
+    assert stored is not None
+    assert stored.state == "expired"
+    assert stored.expired_reason == "token_rotated"
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == QUESTION_EXPIRED) == 1
+    assert await harness.questions.wait(draft.question_id, past(harness)) is None
+
+
 async def test_undeliverable_question_card_fails_closed(
     tmp_path: Path, clock: ManualClock, ids: SequenceIdGenerator
 ) -> None:
