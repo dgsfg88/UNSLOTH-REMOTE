@@ -24,7 +24,7 @@ lists with `action`/`resource`/`effect`, `instructions`, `experimental.todo`).
 | `media-engineer` | subagent | bidirectional media, validation, conversion, storage, cleanup | `src/unsloth_remote/media/**`, related tests/fixtures, `docs/MEDIA_PIPELINE.md` |
 | `security-engineer` | subagent | allowlist, secrets, approvals, file safety, rate limits, audit, MCP security review | `src/unsloth_remote/security/**`, related tests, `docs/SECURITY.md`, `docs/THREAT_MODEL.md` |
 | `qa-engineer` | subagent | test strategy and suite, mocks, regression evidence | `tests/**`, `docs/TESTING.md`, `docs/TEST_REPORT.md`, `docs/progress/**` |
-| `devops-engineer` | subagent | packaging, bootstrap package, install/update scripts, config templates, logging, health, backups | `pyproject.toml`, bootstrap package files, `scripts/**`, install/ops docs, `config.example.yaml`, `.env.example`, `README.md` |
+| `devops-engineer` | subagent | packaging, bootstrap package, install/update scripts, config templates, logging, health, backups | `pyproject.toml`, `src/unsloth_remote/cli.py`, `src/unsloth_remote/__init__.py`, `src/unsloth_remote/py.typed`, `scripts/**`, `tests/unit/devops/**`, install/ops docs, `config.example.yaml`, `.env.example`, `README.md` |
 
 ## Shared file ownership
 

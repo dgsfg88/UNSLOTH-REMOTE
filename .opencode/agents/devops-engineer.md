@@ -19,6 +19,12 @@ permissions:
     resource: "src/unsloth_remote/py.typed"
     effect: allow
   - action: edit
+    resource: "src/unsloth_remote/cli.py"
+    effect: allow
+  - action: edit
+    resource: "tests/unit/devops/**"
+    effect: allow
+  - action: edit
     resource: "scripts/**"
     effect: allow
   - action: edit
