@@ -510,7 +510,7 @@ async def test_the_hourly_card_budget_refuses_the_third_card() -> None:
     assert refused.is_error is True
     assert text.startswith("Error: rate limited")
     assert structured["error"]["code"] == "rate_limited"
-    assert structured["error"]["retry_after_s"] == 3_600
+    assert structured["error"]["retry_after_s"] == 60
 
 
 async def test_a_card_over_the_budget_names_the_field_and_sends_nothing() -> None:

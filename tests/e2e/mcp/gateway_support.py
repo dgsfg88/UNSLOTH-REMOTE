@@ -424,6 +424,18 @@ class FakeApprovalPort(ApprovalBackend):
             expired += 1
         return expired
 
+    async def pending_count(self) -> int:
+        """Return the durable count of pending approval rows (§3.13, P7-4g).
+
+        Mirrors the storage repository's metadata query: only ``state == 'pending'``
+        rows are counted, with no lazy expiry, so the fake behaves like SQLite.
+        """
+        return sum(1 for row in self._records.values() if row.state == "pending")
+
+    async def created_since(self, since_epoch: int) -> int:
+        """Count approval rows created at or after ``since_epoch`` (M-2, P7-4g)."""
+        return sum(1 for row in self._records.values() if row.created_at >= since_epoch)
+
     def decide(
         self,
         approval_id: str,
@@ -692,6 +704,18 @@ class FakeQuestionPort(QuestionBackend):
             self._events.setdefault(question_id, asyncio.Event()).set()
             expired += 1
         return expired
+
+    async def pending_count(self) -> int:
+        """Return the durable count of pending question rows (§3.13, P7-4g).
+
+        Mirrors the storage repository's metadata query: only ``state == 'pending'``
+        rows are counted, with no lazy expiry, so the fake behaves like SQLite.
+        """
+        return sum(1 for row in self._records.values() if row.state == "pending")
+
+    async def created_since(self, since_epoch: int) -> int:
+        """Count question rows created at or after ``since_epoch`` (M-2, P7-4g)."""
+        return sum(1 for row in self._records.values() if row.created_at >= since_epoch)
 
     def answer(
         self,
