@@ -365,6 +365,105 @@ def _validate_timezone(value: str) -> str:
     return candidate
 
 
+_PATH_SPLIT_RE: Final[re.Pattern[str]] = re.compile(r"[\\/]+")
+_WORKSPACE_ROOT_DEVICE_NAMES: Final[frozenset[str]] = frozenset(
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+    + [f"COM{i}" for i in range(1, 10)]
+    + [f"LPT{i}" for i in range(1, 10)]
+)
+
+
+def _default_workspace_roots() -> list[Path]:
+    """Return the generic workspace sandbox root, resolved at runtime.
+
+    Inputs: none.
+    Outputs: a one-element list containing ``Path.home() / ".unsloth" / "studio" / "sandbox"``.
+        The user name is never written in source or examples (task P7-7).
+    Failure modes: propagates :class:`RuntimeError` from :meth:`Path.home` only when the
+        platform cannot determine a home directory; Pydantic converts that to a config error.
+    """
+    return [Path.home() / ".unsloth" / "studio" / "sandbox"]
+
+
+def _validate_workspace_root(raw: Any, index: int) -> Path:
+    """Validate, expand ``~`` and absolutise one ``media.workspace_roots`` entry.
+
+    Args:
+        raw: one configured entry (string from YAML/env, or :class:`Path` at runtime).
+        index: zero-based position, used to name the field without echoing the value.
+
+    Returns:
+        An absolute, expanded :class:`Path`. The directory itself is **not** required to
+        exist here; existence is checked by the workspace resolver at tool time.
+
+    Raises:
+        ValueError: the entry is not a path, is empty, is ``.``, contains NUL or ``..``,
+            is a UNC/device path, contains a Windows ADS/drive-relative colon, names a
+            Windows device, has an unexpandable ``~``, or expands to a relative path that
+            cannot be made absolute. Messages name only the field index, never the path.
+    """
+    field = f"media.workspace_roots[{index}]"
+    if isinstance(raw, Path):
+        raw_text = str(raw)
+    elif isinstance(raw, str):
+        raw_text = raw
+    else:
+        raise ValueError(f"{field} must be a path string")
+    if "\x00" in raw_text:
+        raise ValueError(f"{field} must not contain NUL characters")
+    text = raw_text.strip()
+    if not text:
+        raise ValueError(f"{field} must not be empty")
+    if text == ".":
+        raise ValueError(f"{field} must not be '.'; configure an explicit directory")
+    if text.startswith("\\") or text.startswith("//"):
+        raise ValueError(f"{field} must not be a UNC or device path")
+    for position, character in enumerate(text):
+        if character != ":":
+            continue
+        if position == 1 and text[0].isalpha():
+            if len(text) < 3 or text[2] not in "\\/":
+                raise ValueError(f"{field} must be absolute after a drive letter")
+        else:
+            raise ValueError(f"{field} must not contain ':' (ADS or drive-relative path)")
+    parts = [part for part in _PATH_SPLIT_RE.split(text) if part]
+    for part in parts:
+        if part == "..":
+            raise ValueError(f"{field} must not contain '..' path components")
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WORKSPACE_ROOT_DEVICE_NAMES:
+            raise ValueError(f"{field} must not name a Windows device")
+    try:
+        expanded = Path(text).expanduser()
+    except (KeyError, RuntimeError, ValueError):
+        raise ValueError(f"{field} home directory could not be expanded") from None
+    if str(expanded).startswith("~"):
+        raise ValueError(f"{field} contains an unexpanded '~' home reference")
+    if not expanded.is_absolute():
+        expanded = Path.cwd() / expanded
+    return Path(os.path.abspath(str(expanded)))
+
+
+def _validate_workspace_roots(value: Any) -> list[Path]:
+    """Validate the ``media.workspace_roots`` list, preserving order.
+
+    Args:
+        value: the raw list from YAML/env or the default factory. An empty list is legal
+            and disables workspace file ingress (the tool reports
+            ``workspace_root_not_configured``).
+
+    Returns:
+        A new list of validated absolute :class:`Path` entries.
+
+    Raises:
+        ValueError: the value is not a list/tuple, or any entry fails
+            :func:`_validate_workspace_root`. Messages never contain a path value.
+    """
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("media.workspace_roots must be a list of paths")
+    return [_validate_workspace_root(item, index) for index, item in enumerate(value)]
+
+
 def _validate_patterns(values: list[str], field: str) -> list[str]:
     """Compile every configured regular expression so a bad pattern fails at startup.
 
@@ -580,7 +679,14 @@ class GatewaySettings(BaseModel):
 
 
 class MediaSettings(BaseModel):
-    """``media.*`` — sizes, quotas and directories (directories stay under ``app.data_dir``)."""
+    """``media.*`` — sizes, quotas and directories (directories stay under ``app.data_dir``).
+
+    ``workspace_roots`` lists the owner-configured directories that
+    ``send_workspace_file`` may read from (ADR-004, task P7-7). Roots may live outside
+    ``app.data_dir`` by design, are expanded/absolutised at load time, may be missing on
+    disk (checked at tool time), and are never logged or echoed in validation errors.
+    An empty list disables workspace file ingress.
+    """
 
     model_config = _FROZEN
 
@@ -600,6 +706,12 @@ class MediaSettings(BaseModel):
     zip_max_total_uncompressed: int = Field(default=209715200, ge=1048576, le=1073741824)
     zip_max_ratio: int = Field(default=100, ge=1, le=1000)
     ffmpeg_path: Path | None = None
+    workspace_roots: list[Path] = Field(default_factory=_default_workspace_roots)
+
+    @field_validator("workspace_roots", mode="before")
+    @classmethod
+    def _check_workspace_roots(cls, value: Any) -> list[Path]:
+        return _validate_workspace_roots(value)
 
     @field_validator("root", "tmp_root")
     @classmethod
