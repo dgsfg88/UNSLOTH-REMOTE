@@ -596,6 +596,10 @@ class GatewayServer:
         self._port = int(port if port is not None else settings.port)
         #: The last port bound; ``None`` before the first successful bind.
         self._bound: int | None = None
+        #: The optional audit hook handed to the runtime and the token authority. It is
+        #: kept so the lazily built authority forwards the same events a pre-built
+        #: runtime receives.
+        self._audit = audit
         self._runtime = (
             runtime
             if runtime is not None
@@ -607,6 +611,10 @@ class GatewayServer:
                 audit=audit,
             )
         )
+        if runtime is not None and audit is not None:
+            # An injected runtime may have been built without the hook; honour the
+            # server-level audit argument for tool calls as well as auth events.
+            self._runtime.attach_audit(audit)
         self._authority = authority
         self._readiness = readiness
         self._log = _LOG
@@ -759,15 +767,30 @@ class GatewayServer:
         """Return the audit hook for the token authority.
 
         Inputs: none. Outputs: a callable that emits one redacted log record per auth
-        event; the fields carry a ``token_id`` and a peer address, never a token.
-        Failure modes: none; the returned hook never raises.
+        event **and** forwards the same ``(event, fields)`` pair to the audit hook the
+        server was constructed with, so ``gateway.auth_failed``,
+        ``gateway.auth_ok``, ``gateway.token_rotated`` and ``gateway.token_revoked``
+        are not log-only when a sink is provided. The fields carry token ids, a peer
+        address and enum reasons, never a token value or header.
+        Failure modes: none; the returned hook never raises, so a failing audit sink
+        cannot break authentication.
         """
 
         def hook(event: str, fields: Mapping[str, Any]) -> None:
-            if event == "gateway.auth_ok":
-                _LOG.debug(event, **dict(fields))
-            else:
-                _LOG.warning(event, **dict(fields))
+            try:
+                if event == "gateway.auth_ok":
+                    _LOG.debug(event, **dict(fields))
+                else:
+                    _LOG.warning(event, **dict(fields))
+            except Exception:
+                pass
+            sink = self._audit
+            if sink is None:
+                return
+            try:
+                sink(event, fields)
+            except Exception:
+                pass
 
         return hook
 

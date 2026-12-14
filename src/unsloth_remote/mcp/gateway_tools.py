@@ -556,6 +556,17 @@ class GatewayRuntime:
         """The process-local store (rate windows, wait permit, UI-hint counters)."""
         return self._state
 
+    def attach_audit(self, audit: Any) -> None:
+        """Install or replace the audit hook used by every subsequent event.
+
+        Inputs: an optional ``(event, fields) -> None`` callable, or ``None`` to detach.
+        Outputs: ``None``. This is what lets a server that was handed a pre-built
+        runtime still route events to its own sink; the hook never sees a token, body
+        or path, and a hook failure is swallowed in :meth:`_emit`.
+        Failure modes: none.
+        """
+        self._audit = audit
+
     @property
     def shutting_down(self) -> bool:
         """``True`` once shutdown began; blocked calls then return ``pending`` fast."""

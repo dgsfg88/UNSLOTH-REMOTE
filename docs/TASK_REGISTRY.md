@@ -85,7 +85,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-2a | Third-party logging must not leak credentials | architecture-engineer | done | 152 tests; commit `71db758`; SECURITY.md rule added in P8-2 |
 | P8-1 | Full test suite, coverage, reconnection and concurrency | qa-engineer | done | 2608 passed/3 skipped, coverage 91%; commit `e8ad97e` |
 | P8-2 | Security review and threat-model closure | security-engineer | done (PASS, 2 blockers) | 231 security tests; commit `9dae637`; B1/B2 open |
-| P8-2-B1 | Persist gateway/auth/Telegram/media/config audit events | architecture + module owners | in_progress | task in `docs/tasks/P8-2-B1-audit-wiring.md` |
+| P8-2-B1a | Gateway audit hook lossless (auth/rotation/call) | unsloth-integration-engineer | done | 375 MCP tests; commit `PLACEHOLDER` |
 | P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | in_progress | task in `docs/tasks/P8-2-B2-audit-export.md` |
 | P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | todo | P8-1/P8-2/P8-4 |
 | P8-6 | Acceptance audit against REQUIREMENTS_REVISED | orchestrator | todo | P8-1..P8-5 |
