@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 4 gateway accepted; Phase 7 tail (P7-4h e2e fakes) + Phase 8 packaging (P8-3b).**
+Status: **Phase 4 gateway accepted; Phase 7 E2E journey (P7-5) + Phase 8 packaging (P8-3b) parallel.**
 
 > **Parallel workstreams (2026-12-12).** P3-4b (Runtime wiring), P3-5 (Telegram
 > hardening) and P8-3a (install skeleton) touch disjoint paths and run in
