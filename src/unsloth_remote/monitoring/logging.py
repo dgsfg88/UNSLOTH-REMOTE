@@ -60,6 +60,25 @@ Two paths, one pipeline
 Startup order matters: :func:`configure_logging` is step 2 of the
 ``ARCHITECTURE.md`` §3.5 sequence, before any other component logs. Before it runs,
 :class:`ComponentLogger` still redacts (pattern-only) but has no handler.
+
+Third-party loggers (P8-2a)
+---------------------------
+
+``httpx``, ``httpcore``, ``telegram``/``telegram.ext`` and ``urllib3`` format
+request URLs containing credentials (for example a Telegram bot token or a Studio
+querystring) directly in their own records. Those records are foreign to the
+``unsloth_remote`` logger tree, so without a boundary they would propagate to the
+root logger (or to ``logging.lastResort``) and bypass redaction. :func:`configure_logging`
+therefore installs a guard on :data:`GUARDED_LOGGER_NAMES`:
+
+* ``propagate = False``, so no root handler (including one installed later by
+  ``logging.basicConfig()``) ever sees their records;
+* a floor of :data:`THIRD_PARTY_LOG_FLOOR` (``WARNING``, or a stricter pre-existing
+  handler level), so INFO/DEBUG request lines are dropped before formatting;
+* the same redacted handlers as our own records (or a ``NullHandler`` when no sink
+  is configured), so a WARNING+ record is rendered only after :class:`Redactor`.
+
+:meth:`LoggingSetup.close` restores the original handler/propagation/level state.
 """
 
 from __future__ import annotations
@@ -67,7 +86,7 @@ from __future__ import annotations
 import logging
 import sys
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -86,9 +105,11 @@ __all__ = [
     "BODY_CAP_CHARS",
     "BODY_FIELDS",
     "CONTEXT_FIELDS",
+    "GUARDED_LOGGER_NAMES",
     "LOG_FIELDS",
     "MSG_CAP_CHARS",
     "ROOT_LOGGER_NAME",
+    "THIRD_PARTY_LOG_FLOOR",
     "ComponentLogger",
     "LoggingSetup",
     "bind_context",
@@ -102,6 +123,22 @@ __all__ = [
 #: its handlers; ``propagate`` is switched off so a host application's root config
 #: cannot add a second, unredacted sink.
 ROOT_LOGGER_NAME: Final[str] = "unsloth_remote"
+
+#: Third-party loggers that can put a credential-bearing URL or header into a record.
+#: Each is guarded by :func:`configure_logging` (P8-2a): no propagation, a WARNING floor
+#: and the shared redacted handlers. ``telegram.ext`` is a child of ``telegram``; it is
+#: listed explicitly so the guard does not rely on ancestor traversal alone.
+GUARDED_LOGGER_NAMES: Final[tuple[str, ...]] = (
+    "httpx",
+    "httpcore",
+    "telegram",
+    "telegram.ext",
+    "urllib3",
+)
+
+#: Lowest level a guarded third-party logger may emit. A stricter pre-existing level
+#: (``ERROR``, ``CRITICAL``) is preserved; anything below this is dropped.
+THIRD_PARTY_LOG_FLOOR: Final[int] = logging.WARNING
 
 #: Cap for the human sentence of a record (never a message body, §4.8.3).
 MSG_CAP_CHARS: Final[int] = 2000
@@ -181,6 +218,12 @@ LOG_FIELDS: Final[tuple[str, ...]] = (
 _RESERVED_FIELD_KEYS: Final[frozenset[str]] = frozenset(
     {"component", "event", "level", "logger", "msg", "ts"}
 )
+
+#: Fields whose values are code-supplied tokens and are therefore not redacted. The
+#: message carrier (``event``) and ``msg`` are deliberately **not** exempt: a foreign
+#: stdlib record puts its rendered message in ``event`` before the final processor
+#: renames it, and that text can contain a URL with a credential.
+_REDACTION_EXEMPT_KEYS: Final[frozenset[str]] = frozenset({"component", "level", "logger", "ts"})
 
 #: structlog/ProcessorFormatter internals that must be dropped before rendering.
 _INTERNAL_KEYS: Final[frozenset[str]] = frozenset(
@@ -405,7 +448,7 @@ def _redact_fields(redactor: Redactor) -> Processor:
 
     def _apply(logger: WrappedLogger, method_name: str, event_dict: EventDict) -> EventDict:
         for key in list(event_dict):
-            if key in _RESERVED_FIELD_KEYS or key in {"_record", "_from_structlog"}:
+            if key in _REDACTION_EXEMPT_KEYS or key in {"_record", "_from_structlog"}:
                 continue
             event_dict[key] = redactor.value(event_dict[key])
         return event_dict
@@ -867,6 +910,107 @@ def context(**fields: Any) -> Any:
 
 
 # --------------------------------------------------------------------------- #
+# Third-party logger guards (P8-2a)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardOriginal:
+    """The pre-guard state of one third-party logger, restored on close."""
+
+    level: int
+    propagate: bool
+    handlers: tuple[logging.Handler, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _GuardInstallation:
+    """The handlers one :func:`configure_logging` attached to a guarded logger."""
+
+    name: str
+    handlers: tuple[logging.Handler, ...]
+
+
+_GUARD_LOCK: Final[threading.Lock] = threading.Lock()
+_GUARD_ORIGINALS: dict[str, _GuardOriginal] = {}
+
+
+def _install_guards(handlers: Sequence[logging.Handler]) -> tuple[_GuardInstallation, ...]:
+    """Isolate credential-bearing third-party loggers from the root logger.
+
+    Args:
+        handlers: the already-configured, redacting handlers of our own pipeline;
+            they are shared with each guarded logger so a WARNING+ record is rendered
+            by the same redacting formatter.
+
+    Returns:
+        One :class:`_GuardInstallation` per guarded logger. A ``NullHandler`` is
+        always attached so no record can fall through to ``logging.lastResort``.
+
+    Failure modes: none. The first installation remembers the logger's original
+    handlers/level/propagate so :func:`_restore_guards` can put them back; repeated
+    calls replace the previous guard without losing that original.
+    """
+    installs: list[_GuardInstallation] = []
+    with _GUARD_LOCK:
+        for name in GUARDED_LOGGER_NAMES:
+            logger = logging.getLogger(name)
+            if name not in _GUARD_ORIGINALS:
+                _GUARD_ORIGINALS[name] = _GuardOriginal(
+                    level=logger.level,
+                    propagate=logger.propagate,
+                    handlers=tuple(logger.handlers),
+                )
+            for existing in list(logger.handlers):
+                logger.removeHandler(existing)
+            original = _GUARD_ORIGINALS[name]
+            logger.setLevel(max(original.level, THIRD_PARTY_LOG_FLOOR))
+            logger.propagate = False
+            null_handler = logging.NullHandler()
+            null_handler._ur_guard = True  # type: ignore[attr-defined]
+            attached: list[logging.Handler] = [null_handler]
+            logger.addHandler(null_handler)
+            for handler in handlers:
+                if handler not in attached:
+                    logger.addHandler(handler)
+                    attached.append(handler)
+            installs.append(_GuardInstallation(name=name, handlers=tuple(attached)))
+    return tuple(installs)
+
+
+def _restore_guards(installs: Sequence[_GuardInstallation]) -> None:
+    """Detach the guard handlers and restore the original logger state.
+
+    Args:
+        installs: the installations returned by :func:`_install_guards`.
+
+    Returns:
+        ``None``.
+
+    Failure modes: none; a missing original (a second setup already restored the
+    logger) leaves the logger detached from this setup's guard handlers only.
+    """
+    with _GUARD_LOCK:
+        for installation in installs:
+            logger = logging.getLogger(installation.name)
+            for handler in installation.handlers:
+                logger.removeHandler(handler)
+                if getattr(handler, "_ur_guard", False):
+                    try:
+                        handler.close()
+                    except Exception:  # noqa: BLE001 - closing a guard cannot fail shutdown
+                        pass
+            original = _GUARD_ORIGINALS.pop(installation.name, None)
+            if original is None:
+                continue
+            logger.setLevel(original.level)
+            logger.propagate = original.propagate
+            for handler in original.handlers:
+                if handler not in logger.handlers:
+                    logger.addHandler(handler)
+
+
+# --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
 
@@ -883,7 +1027,7 @@ class LoggingSetup:
     Failure modes: none; closing twice is a no-op.
     """
 
-    __slots__ = ("_closed", "_file_path", "_handlers", "_logger")
+    __slots__ = ("_closed", "_file_path", "_guards", "_handlers", "_logger")
 
     def __init__(
         self,
@@ -891,11 +1035,13 @@ class LoggingSetup:
         handlers: Iterable[logging.Handler],
         *,
         file_path: Path | None,
+        guards: Sequence[_GuardInstallation] = (),
     ) -> None:
         """Wrap the installed handlers (called by :func:`configure_logging`)."""
         self._logger = logger
         self._handlers = list(handlers)
         self._file_path = file_path
+        self._guards = tuple(guards)
         self._closed = False
 
     @property
@@ -937,13 +1083,15 @@ class LoggingSetup:
             handler.setLevel(numeric)
 
     def close(self) -> None:
-        """Detach and close every handler and reset the structlog defaults.
+        """Detach and close every handler, restore third-party guards, reset structlog.
 
         Returns: ``None``. Failure modes: none; a second call does nothing.
         """
         if self._closed:
             return
         self._closed = True
+        _restore_guards(self._guards)
+        self._guards = ()
         for handler in self._handlers:
             self._logger.removeHandler(handler)
             try:
@@ -1131,4 +1279,5 @@ def configure_logging(
             handlers.append(file_handler)
             file_path = settings.logging.file
 
-    return LoggingSetup(parent, handlers, file_path=file_path)
+    guards = _install_guards(handlers)
+    return LoggingSetup(parent, handlers, file_path=file_path, guards=guards)
