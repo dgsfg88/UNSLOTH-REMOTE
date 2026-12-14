@@ -244,8 +244,8 @@ async def test_get_status_returns_a_read_only_snapshot() -> None:
         assert structured["telegram"]["reachable"] is True
         assert structured["studio"]["model_loaded"] is True
         # Purely a read: no record was created and only the status port was consulted.
-        assert gateway.runtime.state.approvals == {}
-        assert gateway.runtime.state.questions == {}
+        assert gateway.services.approval.records == ()
+        assert gateway.services.question.records == ()
         assert gateway.services.notification.requests == []
         assert gateway.services.approval.presented == []
         assert gateway.services.status.calls == 2
@@ -410,8 +410,8 @@ async def test_invalid_arguments_name_the_offending_field(
     assert gateway.services.approval.presented == []
     assert gateway.services.question.presented == []
     assert gateway.services.artifact.calls == []
-    assert gateway.runtime.state.approvals == {}
-    assert gateway.runtime.state.questions == {}
+    assert gateway.services.approval.records == ()
+    assert gateway.services.question.records == ()
 
 
 async def test_all_six_frozen_tools_are_callable_through_a_real_client() -> None:
@@ -462,5 +462,5 @@ async def test_an_unknown_tool_is_a_jsonrpc_error_not_a_probeable_result() -> No
     assert "Unknown tool" in raised.value.message
     assert raw.status_code == 200
     assert raw.json()["error"]["code"] == -32602
-    assert gateway.runtime.state.approvals == {}
+    assert gateway.services.approval.records == ()
     assert gateway.services.notification.requests == []

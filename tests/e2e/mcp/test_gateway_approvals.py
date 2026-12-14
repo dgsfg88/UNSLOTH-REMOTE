@@ -109,7 +109,8 @@ async def test_request_approval_blocks_and_returns_the_owners_approval() -> None
 
         assert len(approval.presented) == 1
         assert approval.presented[0].action_fingerprint
-        record = gateway.runtime.state.approvals[approval_id]
+        record = await gateway.services.approval.get(approval_id)
+        assert record is not None
         assert record.decided_by == 7_171_717_171
         assert approval.cancelled == []
 
@@ -126,7 +127,8 @@ async def test_the_card_is_complete_and_binds_the_exact_action() -> None:
 
         request = approval.presented[0]
         card = request.card_text
-        record = gateway.runtime.state.approvals[request.approval_id]
+        record = await gateway.services.approval.get(request.approval_id)
+        assert record is not None
 
     lines = card.splitlines()
     assert lines[0] == "Studio agent request via Unsloth Remote"
@@ -189,7 +191,9 @@ async def test_request_approval_returns_pending_at_the_budget_and_resumes() -> N
             assert "Call wait_for_approval with this id." in text
             assert structured["status"] == "pending"
             assert structured["waited_s"] >= 0
-            assert gateway.runtime.state.approvals[approval_id].pending is True
+            pending_record = await gateway.services.approval.get(approval_id)
+            assert pending_record is not None
+            assert pending_record.state == "pending"
 
             approval.decide(approval_id)
             resumed = await session.call_tool("wait_for_approval", {"approval_id": approval_id})
@@ -212,7 +216,8 @@ async def test_an_expired_approval_is_reported_then_forgotten_after_the_window()
             gateway.clock.advance(901)
             expired = await session.call_tool("wait_for_approval", {"approval_id": approval_id})
             expired_text, expired_structured = text_and_structured(expired)
-            record = gateway.runtime.state.approvals[approval_id]
+            record = await gateway.services.approval.get(approval_id)
+            assert record is not None
             assert record.expired_reason == "timeout"
 
             gateway.clock.advance(301)
@@ -291,8 +296,10 @@ async def test_a_material_change_to_the_action_creates_a_new_approval() -> None:
 
         assert len(approval.presented) == 2
         assert changed_structured["approval_id"] != first_structured["approval_id"]
-        first_record = gateway.runtime.state.approvals[first_structured["approval_id"]]
-        changed_record = gateway.runtime.state.approvals[changed_structured["approval_id"]]
+        first_record = await gateway.services.approval.get(first_structured["approval_id"])
+        changed_record = await gateway.services.approval.get(changed_structured["approval_id"])
+        assert first_record is not None
+        assert changed_record is not None
         assert first_record.action_fingerprint != changed_record.action_fingerprint
         # The new card carried the new text, not the old one.
         assert approval.presented[1].card_text != approval.presented[0].card_text
@@ -329,7 +336,8 @@ async def test_a_double_click_changes_nothing_and_is_reported_as_a_repeat() -> N
             approval.decide(approval_id, ApprovalState.denied)
             after = await session.call_tool("wait_for_approval", {"approval_id": approval_id})
             text, structured = text_and_structured(after)
-            record = gateway.runtime.state.approvals[approval_id]
+            record = await gateway.services.approval.get(approval_id)
+            assert record is not None
 
     assert structured["status"] == "approved"  # the first tap wins
     assert record.decided_by == 7_171_717_171
@@ -344,7 +352,7 @@ async def test_a_card_that_cannot_be_delivered_fails_closed() -> None:
         async with mcp_session(gateway) as session:
             result = await session.call_tool("request_approval", dict(APPROVAL))
             text, structured = text_and_structured(result)
-            records = dict(gateway.runtime.state.approvals)
+            records = gateway.services.approval.records
 
             # §3.9/SR-25: no answerable state survives a card that never arrived.
             leftover = await session.call_tool(
@@ -356,7 +364,7 @@ async def test_a_card_that_cannot_be_delivered_fails_closed() -> None:
     assert text.startswith("Error: Telegram is not reachable")
     assert structured["error"]["code"] == "telegram_unavailable"
     assert len(records) == 1
-    record = next(iter(records.values()))
+    record = records[0]
     assert record.state == "expired"
     assert record.expired_reason == "undeliverable"
     assert leftover_structured["error"]["code"] == "unknown_approval"
@@ -368,7 +376,7 @@ async def test_a_raising_card_transport_also_fails_closed() -> None:
         async with mcp_session(gateway) as session:
             result = await session.call_tool("request_approval", dict(APPROVAL))
         text, structured = text_and_structured(result)
-        records = list(gateway.runtime.state.approvals.values())
+        records = gateway.services.approval.records
 
     assert result.is_error is True
     assert structured["error"]["code"] == "telegram_unavailable"
@@ -402,7 +410,8 @@ async def test_joiners_share_one_pending_approval_up_to_the_cap() -> None:
         payloads = [response.json()["result"] for response in responses]
         statuses = [payload["structuredContent"].get("status") for payload in payloads]
         codes = [payload["structuredContent"].get("error", {}).get("code") for payload in payloads]
-        record = gateway.runtime.state.approvals[approval_id]
+        record = await gateway.services.approval.get(approval_id)
+        assert record is not None
 
     assert len(approval.presented) == 1, "joiners must not create a second card"
     assert record.join_count == 2
@@ -649,7 +658,9 @@ async def test_a_question_expires_then_becomes_unknown() -> None:
                 "ask_user", {"question": "Still there?", "question_id": question_id}
             )
             expired_text, expired_structured = text_and_structured(expired)
-            assert gateway.runtime.state.questions[question_id].expired_reason == "timeout"
+            expired_record = await gateway.services.question.get(question_id)
+            assert expired_record is not None
+            assert expired_record.expired_reason == "timeout"
 
             gateway.clock.advance(301)
             forgotten = await session.call_tool(
@@ -706,8 +717,9 @@ async def test_an_expiry_uses_the_deterministic_clock_not_wall_time() -> None:
         async with mcp_session(gateway) as session:
             pending = await session.call_tool("request_approval", dict(APPROVAL))
             _, structured = text_and_structured(pending)
-            record = gateway.runtime.state.approvals[structured["approval_id"]]
-        assert record.created_at == FAKE_NOW
+            record = await gateway.services.approval.get(structured["approval_id"])
+            assert record is not None
+        assert record.created_at == int(FAKE_NOW.timestamp())
         assert structured["expires_at"].startswith("2026-12-12T10:56:07")
 
 

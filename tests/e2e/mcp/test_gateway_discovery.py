@@ -131,7 +131,9 @@ async def test_discovery_touches_no_port_and_no_state() -> None:
             "question": len(gateway.services.question.presented),
             "artifact": len(gateway.services.artifact.calls),
         }
-        state_empty = gateway.runtime.state.approvals == gateway.runtime.state.questions == {}
+        state_empty = (
+            gateway.services.approval.records == () and gateway.services.question.records == ()
+        )
 
         # Control: the fakes do observe a real call, so the zeros above are meaningful.
         async with mcp_session(gateway) as control:

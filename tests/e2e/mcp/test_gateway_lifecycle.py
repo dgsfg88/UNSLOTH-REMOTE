@@ -26,6 +26,7 @@ from gateway_support import (
     make_clock,
     make_services,
     make_settings,
+    mcp_session,
     open_http,
     record_text,
     running_gateway,
@@ -237,7 +238,8 @@ async def test_shutdown_drains_a_blocked_call_into_pending_and_keeps_the_record(
             response = await asyncio.wait_for(blocked, timeout=10.0)
 
         payload = response.json()["result"]
-        record = gateway.runtime.state.approvals[approval_id]
+        record = await gateway.services.approval.get(approval_id)
+        assert record is not None
 
     assert response.status_code == 200
     assert payload["isError"] is False
@@ -271,6 +273,40 @@ async def test_a_decision_that_arrives_before_the_drain_wins() -> None:
     payload = response.json()["result"]
     assert payload["isError"] is False
     assert payload["structuredContent"]["status"] == "approved"
+
+
+async def test_a_pending_approval_survives_a_gateway_restart_and_resumes() -> None:
+    """§3.15: a new runtime over the same persisted service resolves a pending wait."""
+    approval = FakeApprovalPort(block=False)
+    services = make_services(approval=approval)
+    settings = make_settings()
+    clock = make_clock()
+
+    async with running_gateway(settings=settings, services=services, clock=clock) as first:
+        async with mcp_session(first) as session:
+            pending = await session.call_tool(
+                "request_approval",
+                {"action": "Do the thing", "summary": "Because.", "timeout_s": 5},
+            )
+            structured = dict(pending.structured_content or {})
+            approval_id = structured["approval_id"]
+
+    approval.decide(approval_id, ApprovalState.approved)
+
+    async with running_gateway(settings=settings, services=services, clock=clock) as second:
+        async with mcp_session(second) as session:
+            resumed = await session.call_tool("wait_for_approval", {"approval_id": approval_id})
+            text = resumed.content[0].text
+            resumed_structured = dict(resumed.structured_content or {})
+
+    assert resumed.is_error is False
+    assert text.startswith(f"Approved. approval_id {approval_id}")
+    assert resumed_structured["status"] == "approved"
+    assert resumed_structured["replay"] is True
+    assert len(approval.presented) == 1, "restart must not send a second card"
+    record = await services.approval.get(approval_id)
+    assert record is not None
+    assert record.state == "approved"
 
 
 # --------------------------------------------------------------------------- #

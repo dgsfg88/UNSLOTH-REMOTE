@@ -410,24 +410,30 @@ def test_manual_clock_advances_wall_and_monotonic_together() -> None:
     assert IdKind.APPROVAL.value == "approval"
 
 
-async def test_an_expired_record_is_replayed_inside_its_window(
+async def test_an_expired_record_is_not_replayed_and_a_new_card_is_created(
     database: Database, clock: ManualClock
 ) -> None:
-    """A re-request within the window reports the expired record, not a new card."""
+    """After expiry the same fingerprint creates a fresh pending record (§3.7.2, TM-37A)."""
     first = await _create(database, clock, ttl_s=60, replay_window_s=300)
     assert first.record is not None
     approval_id = first.record.approval_id
 
     clock.advance(61)
-    replay = await _create(database, clock, ttl_s=60, replay_window_s=300)
+    repeat = await _create(database, clock, ttl_s=60, replay_window_s=300)
 
-    assert replay.outcome == ADMISSION_REPLAYED
-    assert replay.record is not None
-    assert replay.record.approval_id == approval_id
-    assert replay.record.state == "expired"
-    assert replay.record.expired_reason == "timeout"
-    assert await count_rows(database, "gateway_approvals") == 1
-    assert await database.approvals.count_pending() == 0
+    assert repeat.outcome == ADMISSION_CREATED
+    assert repeat.record is not None
+    assert repeat.record.approval_id != approval_id
+    assert repeat.record.state == "pending"
+    assert await count_rows(database, "gateway_approvals") == 2
+    assert await database.approvals.count_pending() == 1
+
+    # The old expired id still answers expired inside its own resolvability window.
+    expired = await database.approvals.get(approval_id, now=clock.epoch(), replay_window_s=300)
+    assert expired is not None
+    assert expired.approval_id == approval_id
+    assert expired.state == "expired"
+    assert expired.expired_reason == "timeout"
 
 
 async def test_retention_closes_a_record_and_it_then_discloses_nothing(
