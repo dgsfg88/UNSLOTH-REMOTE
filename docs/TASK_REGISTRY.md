@@ -118,7 +118,10 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P7-4h | Update e2e fakery for durable count methods | qa-engineer | done | 106 e2e MCP tests; commit `1c5ffb4` |
 | P7-5 | End-to-end real-gateway journey (notify/approve/ask/send_file) | qa-engineer | done | 8 journey + 114 e2e tests; commit `623f6d9`; D-1 expiry audit gap found |
 | P7-5b | Audit lazily expired approval on first claim | security-engineer | done | 224 security tests; commit `eee848f` |
-| P7-6 | Timeout/pending/restart/token-rotation closure | qa-engineer | in_progress | P7-2..P7-5b; task in `docs/tasks/P7-6-closure.md` |
+| P7-6 | Timeout/pending/restart/token-rotation closure | qa-engineer | done | 11 new tests + 2 strict xfail; commit `9624498`; D-1/D-2/E-1 follow-ups |
+| P7-6a | Startup emergency revocation audit + token_revoked event | architecture-engineer | in_progress | P7-6 D-1 |
+| P7-6b | QuestionService.revoke must wake blocked latch | security-engineer | in_progress | P7-6 D-2 |
+| P7-6c | Isolate core test from repo secrets (E-1) + remove xfails | qa-engineer | in_progress | P7-6 E-1 |
 | P7-4b | Studio gateway registration helper + docs | devops-engineer | done | 24 devops tests; commit `635b62a`; live chat call remains owner-run |
 | P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | blocked | split into P7-4a/P7-4b |
 | P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
