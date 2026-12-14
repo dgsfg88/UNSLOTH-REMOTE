@@ -10,6 +10,7 @@ token.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 
@@ -544,6 +545,158 @@ async def test_cancel_is_best_effort_and_never_raises(harness: Harness) -> None:
     await harness.approvals.cancel(draft.approval_id, "token_rotated")
 
     assert harness.cards.cancelled == [(draft.approval_id, "token_rotated")]
+
+
+# --------------------------------------------------------------------------- #
+# Lazy timeout expiry audit, both report paths (P7-5b, defect D-1)
+# --------------------------------------------------------------------------- #
+
+
+async def test_expiry_observed_by_blocking_wait_audits_exactly_once(harness: Harness) -> None:
+    """A blocking ``wait`` that observes the lazy timeout writes one expiry row."""
+    draft = approval_draft(ttl_s=60)
+    await harness.approvals.open(draft)
+
+    waiter = asyncio.create_task(harness.approvals.wait(draft.approval_id, future(harness, 0.05)))
+    for _ in range(200):
+        if harness.latch.pending == 1:
+            break
+        await asyncio.sleep(0.001)
+    assert harness.latch.pending == 1  # the call is blocked on the pending record
+
+    harness.clock.advance(61)  # the approval expires while the call is blocked
+    expired = await asyncio.wait_for(waiter, timeout=5)
+
+    assert expired is not None
+    assert expired.state is ApprovalState.expired
+    assert expired.decided_by == 0  # nobody decided it
+    assert expired.delivery is DeliveryStatus.first
+
+    rows = await harness.audit_rows()
+    expired_rows = [row for row in rows if row.event == APPROVAL_EXPIRED]
+    assert len(expired_rows) == 1
+    assert expired_rows[0].approval_id == draft.approval_id
+    assert expired_rows[0].decision == "expired"
+    assert expired_rows[0].outcome.value == "ok"
+
+    stored = await harness.database.approvals.get_row(draft.approval_id)
+    assert stored is not None
+    assert stored.state == "expired"
+    assert stored.expired_reason == "timeout"
+    assert stored.delivered_at is not None
+
+    # A repeat report after the expiry adds no second expiry audit.
+    repeat = await harness.approvals.wait(draft.approval_id, past(harness))
+    assert repeat is not None
+    assert repeat.state is ApprovalState.expired
+    assert repeat.delivery is DeliveryStatus.repeat
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 1
+
+
+async def test_expiry_observed_by_get_and_claim_delivery_audits_exactly_once(
+    harness: Harness,
+) -> None:
+    """The ``wait_for_approval`` resume path (``get`` + ``claim_delivery``) audits once."""
+    draft = approval_draft(ttl_s=60)
+    await harness.approvals.open(draft)
+    harness.clock.advance(61)
+
+    record = await harness.approvals.get(draft.approval_id)
+    assert record is not None
+    assert record.state == "expired"
+    assert record.expired_reason == "timeout"
+    # The lazy read alone writes no expiry audit row.
+    assert sum(1 for row in await harness.audit_rows() if row.event == APPROVAL_EXPIRED) == 0
+
+    first = await harness.approvals.claim_delivery(draft.approval_id)
+    assert first is DeliveryStatus.first
+    rows = await harness.audit_rows()
+    expired_rows = [row for row in rows if row.event == APPROVAL_EXPIRED]
+    assert len(expired_rows) == 1
+    assert expired_rows[0].approval_id == draft.approval_id
+    assert expired_rows[0].decision == "expired"
+    assert expired_rows[0].outcome.value == "ok"
+
+    # A repeated resume reports ``repeat`` and audits nothing new.
+    again = await harness.approvals.get(draft.approval_id)
+    assert again is not None and again.state == "expired"
+    second = await harness.approvals.claim_delivery(draft.approval_id)
+    assert second is DeliveryStatus.repeat
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 1
+    assert sum(1 for row in rows if row.event == APPROVAL_REQUESTED) == 1
+
+
+@pytest.mark.parametrize("decision", ["approved", "denied"])
+async def test_decided_approvals_keep_their_audit_without_expiry_rows(
+    harness: Harness, decision: str
+) -> None:
+    """Decided paths are unchanged: one decision row, no expiry row, repeats quiet."""
+    draft = approval_draft()
+    await harness.approvals.open(draft)
+    await harness.approvals.decide(draft.approval_id, decision=decision, decided_by=OWNER_USER_ID)
+
+    first = await harness.approvals.wait(draft.approval_id, past(harness))
+    assert first is not None
+    assert first.state is ApprovalState(decision)
+    assert first.delivery is DeliveryStatus.first
+    repeat = await harness.approvals.wait(draft.approval_id, past(harness))
+    assert repeat is not None and repeat.delivery is DeliveryStatus.repeat
+
+    rows = await harness.audit_rows()
+    decided = [row for row in rows if row.event == APPROVAL_DECIDED]
+    assert len(decided) == 1
+    assert decided[0].decision == decision
+    assert decided[0].decided_by == OWNER_USER_ID
+    assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 0
+
+
+async def test_revoked_expiry_is_not_re_audited_on_first_delivery(harness: Harness) -> None:
+    """``token_rotated`` is audited by revoke only, never again by claim_delivery."""
+    draft = approval_draft()
+    await harness.approvals.open(draft)
+    assert await harness.approvals.revoke() == 1
+
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 1
+
+    assert await harness.approvals.claim_delivery(draft.approval_id) is DeliveryStatus.first
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 1
+
+    # The wait path converges on the same claim and also adds no row.
+    decision = await harness.approvals.wait(draft.approval_id, past(harness))
+    assert decision is not None
+    assert decision.state is ApprovalState.expired
+    assert decision.delivery is DeliveryStatus.repeat
+    rows = await harness.audit_rows()
+    assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 1
+
+
+async def test_undeliverable_expiry_is_not_re_audited_on_first_delivery(
+    tmp_path: Path, clock: ManualClock, ids: SequenceIdGenerator
+) -> None:
+    """``undeliverable`` is audited by the failed present only, not by claim_delivery."""
+    settings = build_settings(tmp_path)
+    database = await open_database(settings, clock, ids)
+    cards = FakeCardSender(fail=True)
+    wired = Harness(database=database, clock=clock, ids=ids, cards=cards, settings=settings)
+    try:
+        opened = await wired.approvals.open(approval_draft())
+        assert opened.card.ok is False
+
+        assert await wired.approvals.claim_delivery(opened.record.approval_id) is (
+            DeliveryStatus.first
+        )
+        rows = await wired.audit_rows()
+        assert sum(1 for row in rows if row.event == APPROVAL_EXPIRED) == 0
+        requested = [row for row in rows if row.event == APPROVAL_REQUESTED]
+        assert len(requested) == 1
+        assert requested[0].outcome.value == "failed"
+        assert requested[0].error_code == "telegram_unavailable"
+    finally:
+        await wired.close()
 
 
 # --------------------------------------------------------------------------- #

@@ -451,6 +451,12 @@ class ApprovalService:
     async def claim_delivery(self, approval_id: str) -> DeliveryStatus:
         """Mark this report as the first delivery of the decision, at most once.
 
+        A lazily expired ``timeout`` approval has no decision to deliver, so the first
+        delivery claim also writes its single ``APPROVAL_EXPIRED`` audit row: the mark
+        is at-most-once, so exactly one reader records the expiry, and repeats audit
+        nothing. ``undeliverable`` is audited by the failed present and
+        ``token_rotated`` by revocation, so those reasons are never audited here.
+
         Args:
             approval_id: the record id.
 
@@ -460,10 +466,29 @@ class ApprovalService:
 
         Raises:
             UnslothRemoteError: ``unknown_approval`` when the id does not exist.
+            AuditAppendError: an unaudited expiry is not allowed (§3.16).
         """
         mark = await self._approvals.mark_delivered(approval_id, now=self._database.now_epoch())
         if not mark.known:
             raise error_for("unknown_approval")
+        if mark.first:
+            record = await self._approvals.get_row(approval_id)
+            if (
+                record is not None
+                and record.state == "expired"
+                and record.expired_reason == "timeout"
+            ):
+                # A lazy expiry is a transition no caller performed explicitly (the
+                # storage read did), so the first report records it. `undeliverable`
+                # is audited by the failed present and `token_rotated` by revoke;
+                # auditing again here would duplicate the same fact.
+                await self._audit.write(
+                    event=APPROVAL_EXPIRED,
+                    origin=self._system_origin("mcp"),
+                    outcome=Outcome.ok,
+                    decision="expired",
+                    approval_id=approval_id,
+                )
         return DeliveryStatus.first if mark.first else DeliveryStatus.repeat
 
     async def wait(self, approval_id: str, deadline: float) -> Decision | None:
@@ -780,28 +805,12 @@ class ApprovalService:
     async def _decision(self, record: ApprovalRecord) -> Decision:
         """Build the decision for a terminal, resolvable record and claim its delivery.
 
-        The first report of an ``expired`` record also writes its audit row: the delivery
-        mark is at-most-once, so exactly one reader records the expiry, and a record that
-        nobody ever reads is still visible as ``expired`` in storage and in the
-        reconciliation counts.
+        The single lazy-timeout expiry audit row is written by :meth:`claim_delivery`
+        when the delivery mark flips ``first`` (the one place both the blocking ``wait``
+        and the ``get`` + ``claim_delivery`` resume paths converge), so the two report
+        paths can never disagree or double-audit.
         """
         delivery = await self.claim_delivery(record.approval_id)
-        if (
-            delivery is DeliveryStatus.first
-            and record.state == "expired"
-            and record.expired_reason == "timeout"
-        ):
-            # A lazy expiry is a transition no caller performed explicitly (the storage
-            # read did), so the first report records it. `undeliverable` is audited by
-            # the failed present and `token_rotated` by revoke; auditing again here would
-            # duplicate the same fact.
-            await self._audit.write(
-                event=APPROVAL_EXPIRED,
-                origin=self._system_origin("mcp"),
-                outcome=Outcome.ok,
-                decision="expired",
-                approval_id=record.approval_id,
-            )
         return self._build_decision(record, delivery)
 
     def _build_decision(self, record: ApprovalRecord, delivery: DeliveryStatus) -> Decision:
