@@ -18,19 +18,21 @@ owner-scoped async ``get`` immediately before ``open_for_egress``.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import io
 import logging
 import os
 import stat
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, BinaryIO, Final, cast
 
 from unsloth_remote.config import Settings
 from unsloth_remote.errors import UnslothRemoteError
+from unsloth_remote.media.audit import MediaAuditHook, emit_media_audit
 from unsloth_remote.media.errors import (
     artifact_checksum_mismatch,
     artifact_missing,
@@ -218,6 +220,7 @@ class FileMediaStore:
         ids: IdGenerator,
         cwd: Path | None = None,
         quota_bytes: int | None = None,
+        audit: MediaAuditHook | None = None,
     ) -> None:
         """Bind the store to its settings, metadata repository and injected ids/clock.
 
@@ -229,12 +232,16 @@ class FileMediaStore:
             cwd: base for relative ``media.root``/``media.tmp_root``.
             quota_bytes: optional explicit quota override for tests; production
                 uses ``settings.media.quota_bytes``.
+            audit: optional synchronous audit hook ``(event, fields) -> None``;
+                it receives ids/enums/digests only and its failures are swallowed.
+                May also be set later through :attr:`audit_hook`.
         """
         self._settings = settings
         self._media = settings.media
         self._repo = repository
         self._clock = clock
         self._ids = ids
+        self._audit = audit
         base = Path.cwd() if cwd is None else Path(cwd)
         base = base if base.is_absolute() else Path.cwd() / base
         root = self._media.root if self._media.root.is_absolute() else base / self._media.root
@@ -249,6 +256,20 @@ class FileMediaStore:
             int(quota_bytes) if quota_bytes is not None else int(self._media.quota_bytes)
         )
         self._records: dict[str, MediaFileRecord] = {}
+
+    @property
+    def audit_hook(self) -> MediaAuditHook | None:
+        """Return the currently configured media audit hook, if any."""
+        return self._audit
+
+    @audit_hook.setter
+    def audit_hook(self, hook: MediaAuditHook | None) -> None:
+        """Attach or clear the audit hook (allows late wiring by the runtime)."""
+        self._audit = hook
+
+    def _emit_audit(self, event: str, fields: Mapping[str, Any]) -> None:
+        """Emit one media audit event through the injected hook (never raises)."""
+        emit_media_audit(self._audit, event, fields)
 
     # ------------------------------------------------------------------ #
     # MediaStore: ingest / save / get
@@ -316,14 +337,17 @@ class FileMediaStore:
             if direction == "ingress"
             else self._media.max_upload_bytes
         )
-        if declared_size_bytes is not None and declared_size_bytes > limit:
-            raise media_too_large(declared_size_bytes, limit)
-
-        temporary = create_private_temp(self.layout.tmp_root, prefix="media-stage-")
-        stage_path = temporary.path
+        temporary: TemporaryFile | None = None
+        stage_path: Path | None = None
         final_path: Path | None = None
         row_created = False
+        committed = False
         try:
+            if declared_size_bytes is not None and declared_size_bytes > limit:
+                raise media_too_large(declared_size_bytes, limit)
+
+            temporary = create_private_temp(self.layout.tmp_root, prefix="media-stage-")
+            stage_path = temporary.path
             size_bytes, sha256 = await self._stream_to_temp(stream_obj, temporary, max_bytes=limit)
             stage = self._open_staging(stage_path)
             try:
@@ -405,6 +429,7 @@ class FileMediaStore:
                 raise
 
             self._records[new_artifact_id] = row
+            committed = True
             _LOG.info(
                 "media.ingested",
                 extra={
@@ -415,14 +440,38 @@ class FileMediaStore:
                     "has_origin": origin is not None,
                 },
             )
+            self._emit_audit(
+                "media.ingested",
+                {
+                    "artifact_id": new_artifact_id,
+                    "sha256": sha256,
+                    "size_bytes": size_bytes,
+                    "detected_mime": detected.mime,
+                    "direction": direction,
+                    "outcome": "ok",
+                },
+            )
             return _to_media_record(row)
-        except BaseException:
-            if final_path is not None:
-                remove_file_quietly(final_path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = exc.code if isinstance(exc, UnslothRemoteError) else "internal"
+            self._emit_audit(
+                "media.ingest_failed",
+                {
+                    "error_code": code,
+                    "direction": direction,
+                    "outcome": "failed",
+                },
+            )
             raise
         finally:
-            temporary.close()
-            remove_file_quietly(stage_path)
+            if not committed and final_path is not None:
+                remove_file_quietly(final_path)
+            if temporary is not None:
+                temporary.close()
+            if stage_path is not None:
+                remove_file_quietly(stage_path)
 
     async def _stream_to_temp(
         self, stream_obj: object, temporary: TemporaryFile, *, max_bytes: int
@@ -609,11 +658,13 @@ class FileMediaStore:
         freed_bytes = 0
         failures = 0
         skipped_referenced: set[str] = set()
+        expired_ids: set[str] = set()
 
         await self._repo.sweep_expired_sends(now=ts)
         await self._repo.reconcile_refs(now=ts)
 
         skipped_referenced.update(await self._referenced_expired(ts))
+        expired_ids.update(skipped_referenced)
 
         seen: set[str] = set()
         while True:
@@ -623,6 +674,7 @@ class FileMediaStore:
                 break
             for candidate in pending:
                 seen.add(candidate.artifact_id)
+                expired_ids.add(candidate.artifact_id)
                 outcome = await self._delete_artifact(candidate.artifact_id)
                 if outcome == "skipped":
                     skipped_referenced.add(candidate.artifact_id)
@@ -643,12 +695,24 @@ class FileMediaStore:
         failures += quota_failures
         skipped_referenced.update(quota_skipped)
 
-        return CleanupReport(
+        report = CleanupReport(
             deleted=deleted,
             freed_bytes=freed_bytes,
             skipped_referenced=len(skipped_referenced),
             failures=failures,
         )
+        self._emit_audit(
+            "media.swept",
+            {
+                "deleted": deleted,
+                "expired": len(expired_ids),
+                "skipped": len(skipped_referenced),
+                "failed": failures,
+                "freed_bytes": freed_bytes,
+                "outcome": "ok" if failures == 0 else "partial",
+            },
+        )
+        return report
 
     async def _referenced_expired(self, ts: int) -> set[str]:
         """Find expired ready artifacts currently held by a pending send."""

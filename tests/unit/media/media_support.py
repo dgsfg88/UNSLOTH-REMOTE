@@ -16,6 +16,7 @@ from unsloth_remote.config import (
     MediaSettings,
     Settings,
 )
+from unsloth_remote.media.audit import MediaAuditHook
 from unsloth_remote.media.store import FileMediaStore
 from unsloth_remote.monitoring.clock import ManualClock
 from unsloth_remote.monitoring.ids import SequenceIdGenerator
@@ -109,6 +110,7 @@ async def media_env(
     gateway: GatewaySettings | None = None,
     quota_bytes: int | None = None,
     now: datetime = START,
+    audit: MediaAuditHook | None = None,
 ) -> AsyncIterator[MediaEnv]:
     """Open a migrated database and a FileMediaStore, closing both on exit."""
     overrides = dict(media_overrides or {})
@@ -127,6 +129,7 @@ async def media_env(
         ids=ids,
         cwd=tmp_path,
         quota_bytes=quota_bytes,
+        audit=audit,
     )
     try:
         yield MediaEnv(

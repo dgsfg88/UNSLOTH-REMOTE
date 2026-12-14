@@ -27,11 +27,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 from unsloth_remote.config import Settings
 from unsloth_remote.errors import UnslothRemoteError
+from unsloth_remote.media.audit import MediaAuditHook, emit_media_audit
 from unsloth_remote.media.validators import validate_egress_mime
 from unsloth_remote.ports import (
     ArtifactState,
@@ -81,14 +83,42 @@ class MediaArtifactEgress:
         ids: IdGenerator,
         settings: Settings,
         repository: MediaRepository | None = None,
+        audit: MediaAuditHook | None = None,
     ) -> None:
-        """Bind the egress port to its store, injected uploader and settings."""
+        """Bind the egress port to its store, injected uploader and settings.
+
+        Args:
+            store: owner-scoped media store.
+            uploader: injected Telegram file uploader (never the Bot API here).
+            clock: injected clock.
+            ids: injected id generator.
+            settings: frozen settings snapshot.
+            repository: optional ``media_sends`` repository for reservation/dedupe.
+            audit: optional synchronous audit hook ``(event, fields) -> None``;
+                receives ids/enums/digests only and its failures are swallowed.
+                May also be set later through :attr:`audit_hook`.
+        """
         self._store = store
         self._uploader = uploader
         self._clock = clock
         self._ids = ids
         self._settings = settings
         self._repository = repository
+        self._audit = audit
+
+    @property
+    def audit_hook(self) -> MediaAuditHook | None:
+        """Return the currently configured egress audit hook, if any."""
+        return self._audit
+
+    @audit_hook.setter
+    def audit_hook(self, hook: MediaAuditHook | None) -> None:
+        """Attach or clear the audit hook (allows late wiring by the runtime)."""
+        self._audit = hook
+
+    def _emit_audit(self, event: str, fields: Mapping[str, Any]) -> None:
+        """Emit one media egress audit event through the injected hook (never raises)."""
+        emit_media_audit(self._audit, event, fields)
 
     def effective_upload_limit_bytes(self) -> int:
         """Return the active egress size cap (configured caps and Telegram ceiling)."""
@@ -137,48 +167,96 @@ class MediaArtifactEgress:
         """Verify and upload one stored artifact to the owner (``ArtifactEgressPort``)."""
         send_id = self._ids.new(IdKind.SEND)
         try:
-            if not isinstance(artifact_id, str) or ARTIFACT_ID.fullmatch(artifact_id) is None:
-                return self._failure("invalid_argument", send_id)
-
-            record = await self._store.get(artifact_id, owner_chat_id)
-            if record is None:
-                return self._failure("artifact_missing", send_id)
-            if record.state is ArtifactState.ingesting:
-                return self._failure("artifact_not_ready", send_id, record=record, retry_after_s=2)
-            if record.state is not ArtifactState.ready:
-                return self._failure("artifact_missing", send_id, record=record)
-            if not validate_egress_mime(record.detected_mime):
-                return self._failure("media_type_rejected", send_id, record=record)
-            limit = self.effective_upload_limit_bytes()
-            if record.size_bytes > limit:
-                return self._failure("artifact_too_large", send_id, record=record)
-
-            try:
-                handle_context = self._store.open_for_egress(artifact_id, owner_chat_id)
-            except UnslothRemoteError as exc:
-                return self._failure(
-                    exc.code, send_id, record=record, retry_after_s=exc.retry_after_s
-                )
-            except OSError:
-                return self._failure("artifact_missing", send_id, record=record)
-
-            with handle_context as handle:
-                return await self._send_verified(
-                    record=record,
-                    handle=handle,
-                    owner_chat_id=owner_chat_id,
-                    caption=caption,
-                    deadline_s=deadline_s,
-                    candidate_send_id=send_id,
-                    limit=limit,
-                )
+            receipt = await self._send_once(
+                artifact_id=artifact_id,
+                owner_chat_id=owner_chat_id,
+                caption=caption,
+                deadline_s=deadline_s,
+                send_id=send_id,
+            )
         except asyncio.CancelledError:
             raise
         except UnslothRemoteError as exc:
-            return self._failure(exc.code, send_id, retry_after_s=exc.retry_after_s)
+            receipt = self._failure(exc.code, send_id, retry_after_s=exc.retry_after_s)
         except Exception:
             _LOG.warning("media.egress.internal_error")
-            return self._failure("internal", send_id)
+            receipt = self._failure("internal", send_id)
+        self._emit_egress_audit(receipt, artifact_id)
+        return receipt
+
+    async def _send_once(
+        self,
+        *,
+        artifact_id: str,
+        owner_chat_id: int,
+        caption: str | None,
+        deadline_s: float,
+        send_id: str,
+    ) -> SendReceipt:
+        """Run the validation/upload pipeline once for the pre-minted ``send_id``."""
+        if not isinstance(artifact_id, str) or ARTIFACT_ID.fullmatch(artifact_id) is None:
+            return self._failure("invalid_argument", send_id)
+
+        record = await self._store.get(artifact_id, owner_chat_id)
+        if record is None:
+            return self._failure("artifact_missing", send_id)
+        if record.state is ArtifactState.ingesting:
+            return self._failure("artifact_not_ready", send_id, record=record, retry_after_s=2)
+        if record.state is not ArtifactState.ready:
+            return self._failure("artifact_missing", send_id, record=record)
+        if not validate_egress_mime(record.detected_mime):
+            return self._failure("media_type_rejected", send_id, record=record)
+        limit = self.effective_upload_limit_bytes()
+        if record.size_bytes > limit:
+            return self._failure("artifact_too_large", send_id, record=record)
+
+        try:
+            handle_context = self._store.open_for_egress(artifact_id, owner_chat_id)
+        except UnslothRemoteError as exc:
+            return self._failure(exc.code, send_id, record=record, retry_after_s=exc.retry_after_s)
+        except OSError:
+            return self._failure("artifact_missing", send_id, record=record)
+
+        with handle_context as handle:
+            return await self._send_verified(
+                record=record,
+                handle=handle,
+                owner_chat_id=owner_chat_id,
+                caption=caption,
+                deadline_s=deadline_s,
+                candidate_send_id=send_id,
+                limit=limit,
+            )
+
+    def _emit_egress_audit(self, receipt: SendReceipt, requested_artifact_id: object) -> None:
+        """Emit one egress outcome event with ids/enums/digests only.
+
+        A malformed/path-shaped requested id is never copied into the event; only an
+        id matching the frozen artifact schema is reported.
+        """
+        if not receipt.ok:
+            event = "media.egress.failed"
+        elif receipt.status == "delivered":
+            event = "media.egress.delivered"
+        else:
+            event = "media.egress.queued"
+        artifact_id: str | None = None
+        if (
+            isinstance(requested_artifact_id, str)
+            and ARTIFACT_ID.fullmatch(requested_artifact_id) is not None
+        ):
+            artifact_id = requested_artifact_id
+        self._emit_audit(
+            event,
+            {
+                "send_id": receipt.send_id,
+                "artifact_id": artifact_id,
+                "status": receipt.status,
+                "error_code": receipt.error_code,
+                "size_bytes": receipt.size_bytes,
+                "sha256": receipt.sha256,
+            },
+        )
 
     async def _send_verified(
         self,

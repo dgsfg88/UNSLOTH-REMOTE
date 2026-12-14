@@ -21,6 +21,7 @@ Public surface:
 
 from __future__ import annotations
 
+from unsloth_remote.media.audit import MediaAuditHook, emit_media_audit
 from unsloth_remote.media.egress import (
     TELEGRAM_BOT_API_UPLOAD_LIMIT_BYTES,
     MediaArtifactEgress,
@@ -55,11 +56,13 @@ __all__ = [
     "DetectedType",
     "FileMediaStore",
     "MediaArtifactEgress",
+    "MediaAuditHook",
     "OpenEgressHandle",
     "WorkspaceFileIngress",
     "ZipInspection",
     "detect_media_type",
     "detect_mime_bytes",
+    "emit_media_audit",
     "extension_for_mime",
     "inspect_zip",
     "is_denied_extension",

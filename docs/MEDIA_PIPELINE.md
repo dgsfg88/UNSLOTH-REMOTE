@@ -17,6 +17,7 @@ Normative controls: `docs/SECURITY.md` §8 (MC-01…MC-20), `docs/INTERFACES.md`
 | `src/unsloth_remote/media/store.py` | `FileMediaStore` (`ports.MediaStore`) and `OpenEgressHandle` (`ports.EgressHandle`); metadata via the storage `media_files` repository. |
 | `src/unsloth_remote/media/egress.py` | `MediaArtifactEgress` (`ports.ArtifactEgressPort`), dedupe/reuse through `media_sends`, injected `TelegramFileUploader`. |
 | `src/unsloth_remote/media/workspace.py` | `WorkspaceFileIngress` (P5-10): safe resolver/ingest over configured workspace roots for the future `send_workspace_file` tool. |
+| `src/unsloth_remote/media/audit.py` | `MediaAuditHook` (`Callable[[str, Mapping[str, Any]], None]`) and `emit_media_audit`: optional injected audit hook for media events (P8-2-B1c-M), failure-isolated. |
 
 Media imports only `config`, `monitoring`, `storage`, `errors` and `ports`
 (§4.1.2). It **never imports `telegram`**; the upload seam is the injected
@@ -367,13 +368,19 @@ artifact files and temp files in `deleted`/`freed_bytes`.
 
 ## 8. API summary
 
-- `FileMediaStore(settings, repository, clock, ids, cwd=None, quota_bytes=None)`
+- `FileMediaStore(settings, repository, clock, ids, cwd=None, quota_bytes=None,
+  audit=None)`
   - protocol: `ingest(req, origin)`, `get(id, owner)`, `open_for_egress(id,
     owner)`, `quarantine(id, reason)`, `sweep(now)`;
-  - additive: `save_artifact(data, owner_chat_id, direction="egress", ...)`.
-- `MediaArtifactEgress(store, uploader, clock, ids, settings, repository=None)`
+  - additive: `save_artifact(data, owner_chat_id, direction="egress", ...)`;
+  - property: `audit_hook` (get/set) for late wiring of the optional hook.
+- `MediaArtifactEgress(store, uploader, clock, ids, settings, repository=None,
+  audit=None)`
   - protocol: `send(artifact_id, owner_chat_id, caption, deadline_s)`;
-  - helper: `effective_upload_limit_bytes()`.
+  - helper: `effective_upload_limit_bytes()`;
+  - property: `audit_hook` (get/set).
+- `media.audit`: `MediaAuditHook` (type alias) and
+  `emit_media_audit(hook, event, fields)`.
 - `media.validators`: `detect_media_type`, `detect_mime_bytes`, `inspect_zip`,
   `sanitize_filename`, `is_denied_extension`, `validate_egress_mime`,
   `extension_for_mime`, `kind_for_mime`, constants `ALLOWED_INGEST_MIME`,
@@ -384,6 +391,42 @@ artifact files and temp files in `deleted`/`freed_bytes`.
 - `WorkspaceFileIngress(roots, store, settings, owner_chat_id)`
   - `async ingest(path, *, declared_name=None, declared_mime=None) -> MediaRecord`;
   - helper: `effective_limit_bytes()`.
+
+### 8a. Audit hooks (P8-2-B1c-M)
+
+`FileMediaStore` and `MediaArtifactEgress` accept an optional synchronous hook
+`audit: Callable[[str, Mapping[str, Any]], None]` (constructor keyword `audit=`,
+also settable later through the `audit_hook` property). Media never writes an
+audit table row itself; the composition root supplies the hook adapter.
+
+Emitted events carry only ids, enums, digests and counts — never a filesystem
+path, workspace root, original filename, display name, caption, message body or
+file bytes:
+
+| Event | Fields |
+| --- | --- |
+| `media.ingested` | `artifact_id`, `sha256`, `size_bytes`, `detected_mime`, `direction` (`ingress`/`egress`), `outcome="ok"` |
+| `media.ingest_failed` | `error_code`, `direction`, `outcome="failed"` (for store ingest pre-check/validation/quota/commit errors and for workspace pre-store resolution/MIME rejects; no artifact id/digest/size/path is reported) |
+| `media.swept` | `deleted`, `expired`, `skipped`, `failed`, `freed_bytes`, `outcome` (`ok` when `failed == 0`, else `partial`) |
+| `media.egress.delivered` | `send_id`, `artifact_id`, `status="delivered"`, `error_code=None`, `size_bytes`, `sha256` |
+| `media.egress.queued` | same fields with `status="queued"` (live dedupe row, no upload) |
+| `media.egress.failed` | same fields with `status="failed"` and the failure `error_code`; a malformed/path-shaped requested id is reported as `artifact_id=None`, never echoed |
+
+Guarantees:
+
+- A normal exception raised by the hook is swallowed and logged as
+  `media.audit_hook_failed` with the event name and error class only; it never
+  breaks ingest, sweep or send.
+- `asyncio.CancelledError` propagates; a cancelled operation emits no failure
+  event.
+- `WorkspaceFileIngress` takes no separate hook: successful workspace ingests
+  and store-level failures are audited through the store's hook
+  (`direction="egress"`), and workspace pre-store rejections (path resolution,
+  magic-byte validation) emit `media.ingest_failed` through
+  `store.audit_hook` with `error_code` only.
+- This task implements the media-side hook only. Persisting these events to
+  `audit_logs` requires the lifecycle audit adapter to map the event names and
+  pass the hook (owned by architecture/lifecycle; see §9).
 
 Error codes emitted by media: `media_too_large`, `media_type_rejected`,
 `media_quarantined`, `media_quota_exceeded`, `media_disk_full`,
@@ -434,11 +477,21 @@ Error codes emitted by media: `media_too_large`, `media_type_rejected`,
   `MediaArtifactEgress` always calls the owner-scoped async `get` immediately
   before `open_for_egress`. A direct caller of `open_for_egress` after a
   restart (without `get`) receives `artifact_missing`.
-- **No audit sink injection in media.** `ingest`/`sweep` log structured events
-  without filenames/contents; `send_file` returns `SendReceipt` and the gateway
-  owns the audit row (`artifact_id`, `sha256`, `size`, `send_id`, outcome).
-  `OpenEgressHandle.__exit__` swallows a close error after logging is left to
-  the caller (no audit sink parameter is part of the frozen media protocols).
+- **Audit hook lifecycle wiring is not done here.** `FileMediaStore` and
+  `MediaArtifactEgress` accept the optional `audit` hook (and expose the
+  `audit_hook` property; events listed in §8a), but `lifecycle.py` does not yet
+  pass an adapter that maps `media.ingested`/`media.ingest_failed`,
+  `media.swept` and `media.egress.*` to `audit_logs`. Exact seam:
+  `lifecycle.py::_open_media_store()` constructs `FileMediaStore` before
+  `_start_audit()` starts the sink, so the wiring must either set
+  `store.audit_hook` after the sink exists (or pass a late-bound callable);
+  `_ensure_media_egress()` constructs `MediaArtifactEgress` after `_start_audit()`
+  and can pass `audit=` directly. `WorkspaceFileIngress` needs no new argument
+  because it uses the store's hook. Without wiring the events are simply not
+  emitted anywhere; the structured logs and the gateway's own `SendReceipt`
+  audit remain unchanged. `OpenEgressHandle.__exit__` still swallows a close
+  error after logging is left to the caller (no audit parameter is part of the
+  frozen media protocols).
 - **GIF/CP437 ZIP names.** `zipfile` decodes stored names; the raw byte
   mismatch check uses `orig_filename` and rejects altered representations.
 - **No `queued`/background outbox in media egress.** Upload is synchronous
@@ -495,6 +548,15 @@ Suites:
 - `tests/integration/media/test_workspace_integration.py` — workspace ingest →
   egress send end-to-end with fake uploader, owner scoping, bytes/filename/MIME
   round-trip.
+- `tests/unit/media/test_media_audit.py` — audit hook: ingest success exact
+  fields, rejected ingest (wrong magic and declared-size precheck) error-code
+  only, sweep counts/outcome, egress delivered/queued/failed events, malformed
+  id not echoed, caption/path/filename/body absent, failing hook ignored,
+  `CancelledError` propagation and cancelled-stream silence, workspace ingest
+  success/rejection audit without path/filename, late `audit_hook` property.
+- `tests/integration/media/test_media_audit_integration.py` — ingest → egress →
+  sweep emits the ordered audit event sequence with ids/enums/digests only and
+  no caption/path/filename/PNG body.
 
 Commands and recorded results are in the task report / `docs/TASK_REGISTRY.md`
 (updated by the orchestrator).

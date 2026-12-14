@@ -42,6 +42,7 @@ protected by the owner-only workspace ACL (MC-17).
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import logging
 import os
@@ -52,6 +53,8 @@ from pathlib import Path
 from typing import BinaryIO, Final
 
 from unsloth_remote.config import Settings
+from unsloth_remote.errors import UnslothRemoteError
+from unsloth_remote.media.audit import emit_media_audit
 from unsloth_remote.media.egress import TELEGRAM_BOT_API_UPLOAD_LIMIT_BYTES
 from unsloth_remote.media.errors import (
     media_too_large,
@@ -432,24 +435,35 @@ class WorkspaceFileIngress:
                 ``media_quota_exceeded`` or ``media_disk_full``. No message,
                 user message or context carries the path or the file body.
         """
-        if not isinstance(path, str):
-            raise workspace_path_outside_root()
-        data, fallback_name = self._read_source(path)
-        limit = self.effective_limit_bytes()
+        try:
+            if not isinstance(path, str):
+                raise workspace_path_outside_root()
+            data, fallback_name = self._read_source(path)
+            limit = self.effective_limit_bytes()
 
-        effective_name = declared_name
-        if effective_name is None:
-            effective_name = fallback_name
-        elif not isinstance(effective_name, str):
-            effective_name = None
+            effective_name = declared_name
+            if effective_name is None:
+                effective_name = fallback_name
+            elif not isinstance(effective_name, str):
+                effective_name = None
 
-        # Magic-byte detection with the existing validators (MC-02).
-        detect_mime_bytes(
-            data,
-            settings=self._settings.media,
-            declared_name=effective_name,
-            size_limit=limit,
-        )
+            # Magic-byte detection with the existing validators (MC-02).
+            detect_mime_bytes(
+                data,
+                settings=self._settings.media,
+                declared_name=effective_name,
+                size_limit=limit,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = exc.code if isinstance(exc, UnslothRemoteError) else "internal"
+            emit_media_audit(
+                self._store.audit_hook,
+                "media.ingest_failed",
+                {"error_code": code, "direction": "egress", "outcome": "failed"},
+            )
+            raise
 
         record = await self._store.save_artifact(
             data,
