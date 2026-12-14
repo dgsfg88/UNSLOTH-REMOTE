@@ -1,10 +1,10 @@
-"""Process-local volume controls of the gateway (P7-4c, §3.13).
+"""Process-local volume controls of the gateway (P7-4c/P7-4g, §3.13).
 
-Approval/question record transitions now live in the storage-backed
-``ApprovalService``/``QuestionService`` and are covered by the security integration
-suite and the MCP storage-backed tool tests; ``GatewayState`` owns only the
-non-persistent rate windows, the rolling-hour card budget, the wait permit and the
-pending counters.
+Approval/question record transitions and the durable pending-cap/card-budget counts
+live in the storage-backed ``ApprovalService``/``QuestionService`` and are covered by
+the security integration suite and the MCP storage-backed tool tests; ``GatewayState``
+owns only the non-persistent request-rate windows, the wait permit, the dedupe caches
+and the non-authoritative pending counters.
 """
 
 from __future__ import annotations
@@ -42,12 +42,10 @@ def test_rate_window_rejects_a_degenerate_configuration() -> None:
         RateWindow(1, window_s=0)
 
 
-def test_card_budget_is_a_rolling_hour() -> None:
+def test_state_no_longer_keeps_a_local_card_budget() -> None:
+    """P7-4g: the hourly card budget is enforced from durable service counts."""
     state = GatewayState(make_settings(approval_cards_per_hour=2), make_clock())
-    assert state.check_card_budget(1_000.0) is None
-    assert state.check_card_budget(1_001.0) is None
-    assert state.check_card_budget(1_002.0) == 3598
-    assert state.check_card_budget(4_601.0) is None
+    assert not hasattr(state, "check_card_budget")
 
 
 def test_per_tool_and_global_windows_are_independent() -> None:

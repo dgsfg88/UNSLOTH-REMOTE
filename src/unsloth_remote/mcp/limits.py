@@ -4,14 +4,15 @@ Four independent controls live here, all in memory and all clock-driven so a tes
 advance a :class:`~unsloth_remote.monitoring.clock.ManualClock` instead of sleeping:
 
 * :class:`RateWindow` — a sliding window of ``limit`` events per ``window_s`` used for
-  the per-tool and global request limits and for the rolling-hour interactive-card
-  budget (M-2, ``gateway.approval_cards_per_hour``). A breach is always an explicit
+  the per-tool and global request limits (§3.5). A breach is always an explicit
   ``rate_limited`` error carrying ``retry_after_s``; nothing is ever queued silently
-  (P1-3 §8.4.6).
+  (P1-3 §8.4.6). The rolling-hour interactive-card budget (M-2) is **not** enforced
+  here: since P7-4g it is derived from durable service counts (§3.13, SR-28).
 * :class:`DedupeCache` — the ``dedupe_key``/artifact idempotency windows
   (``gateway.notify_dedupe_window_s``, ``gateway.artifact_dedupe_window_s``).
-* :class:`PendingCounters` — live counts of pending approvals/questions and of the
-  blocking calls currently in flight, so a cap is enforced without scanning records.
+* :class:`PendingCounters` — non-authoritative UI hints (``get_status``, tests) for
+  pending approvals/questions and in-flight blocking calls; caps are enforced from
+  durable service counts since P7-4g.
 * :class:`ConcurrencyGate` — the server-wide ``max_concurrent_waits`` permit
   (§3.13): acquired before a call blocks and released in a ``finally``.
 
@@ -187,11 +188,13 @@ class DedupeCache(Generic[T]):
 
 @dataclass(slots=True)
 class PendingCounters:
-    """Live counts behind the caps of §3.13.
+    """Process-local pending hints for ``get_status`` and tests (non-authoritative).
 
-    The counters are the authority for ``pending_limit_reached`` and for the
-    ``get_status`` snapshot; they are never derived from the record tables by a scan,
-    so a report stays O(1) and I/O-free.
+    Since P7-4g the ``pending_limit_reached`` caps of §3.13 are enforced from the
+    services' durable ``pending_count()``, never from these counters: they are a
+    best-effort process-only approximation that a restart or out-of-band decision
+    cannot update (documented in ``docs/MCP_TOOLS.md``). They are retained only as a
+    UI hint so a status read stays O(1) and I/O-free.
 
     Failure modes: none; a negative release is clamped to zero rather than raising on
     a shutdown path.

@@ -1,23 +1,26 @@
-"""Process-local gateway volume controls (§3.5, §3.13, H-3, P7-4c).
+"""Process-local gateway volume controls (§3.5, §3.13, H-3, P7-4c/P7-4g).
 
 Approval and question records are **not** kept here: since P7-4c the authoritative
 record store is the storage-backed ``ApprovalService`` / ``QuestionService`` (SQLite,
-P7-2), reached through :class:`~unsloth_remote.mcp.services.GatewayServices`. This
-module keeps only the non-persistent volume controls that are legitimately
-process-local:
+P7-2), reached through :class:`~unsloth_remote.mcp.services.GatewayServices`. Since
+P7-4g the pending caps (``max_pending_approvals``/``max_pending_questions``, §3.13)
+and the rolling-hour interactive-card budget (M-2, ``gateway.approval_cards_per_hour``,
+SR-28) are enforced there too, from the services' durable counts
+(``pending_count`` / ``created_since``), so a restart, crash loop or out-of-band
+decision cannot reset them.
 
-* the per-tool and global request-rate windows (§3.5, §3.17);
-* the rolling-hour interactive-card budget (M-2, ``gateway.approval_cards_per_hour``);
+This module keeps only the genuinely process-local controls:
+
+* the per-tool and global request-rate windows (§3.5, §3.17) — short-window flood
+  protection, not a record-volume cap;
 * the server-wide blocking-wait permit (``gateway.max_concurrent_waits``, §3.13);
 * the ``notify_user``/``send_file`` dedupe caches;
 * best-effort pending counters for the process (§3.13 / ``get_status``).
 
-The pending counters are a *non-persistent* approximation: a decision or expiry
+The pending counters are a *non-authoritative* UI hint: a decision or expiry
 performed out of band (Telegram callback, startup rehydration, another process) cannot
-update them, and a restart starts them at zero. They therefore never determine record
-state and never grant authority; they are volume hints only. The storage repository
-exposes durable counts (``count_pending`` / ``count_created_since``) that a
-security/lifecycle follow-up can wire in if exact caps are required across restarts.
+update them, and a restart starts them at zero. They never enforce a cap and never
+override the durable counts; a cap refusal is decided solely by the services.
 
 Concurrency
 -----------
@@ -48,7 +51,6 @@ class GatewayState:
     """
 
     __slots__ = (
-        "_cards",
         "_global",
         "_per_tool",
         "clock",
@@ -75,7 +77,6 @@ class GatewayState:
             "get_status": RateWindow(limits.get_status),
         }
         self._global = RateWindow(limits.global_)
-        self._cards = RateWindow(settings.approval_cards_per_hour, window_s=3600.0)
         self.notify_dedupe: DedupeCache[tuple[str, str]] = DedupeCache(
             window_s=float(settings.notify_dedupe_window_s)
         )
@@ -107,18 +108,6 @@ class GatewayState:
         if window is None:
             return None
         return window.take(now)
-
-    def check_card_budget(self, now: float) -> int | None:
-        """Charge one interactive card against the rolling-hour guard (M-2).
-
-        Args:
-            now: a monotonic reading in seconds.
-
-        Returns:
-            ``None`` when a card may be rendered, else ``retry_after_s``.
-        Failure modes: none. Over the cap no card is created and nothing is queued.
-        """
-        return self._cards.take(now)
 
     def begin_wait(self) -> bool:
         """Take one server-wide blocking-wait permit (§3.13).

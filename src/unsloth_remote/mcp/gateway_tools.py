@@ -26,11 +26,15 @@ Contract points that are load-bearing, and where each is implemented:
 * **Joiners (L-6)** — a concurrent call reusing a pending fingerprint joins the same
   record (no second card) up to ``max_joiners_per_approval``; beyond it,
   ``rate_limited``.
-* **Storage authority (P7-4c)** — approval and question records, fingerprint reuse,
-  the one-window rule, first decision/answer, revocation and delivery marks all live
-  in ``ApprovalService``/``QuestionService`` over SQLite; this layer builds the
+* **Storage authority (P7-4c, P7-4g)** — approval and question records, fingerprint
+  reuse, the one-window rule, first decision/answer, revocation, delivery marks and
+  the durable pending/card-volume counts all live in
+  ``ApprovalService``/``QuestionService`` over SQLite; this layer builds the
   sanitised draft, calls ``open``/``get``/``wait``/``claim_delivery``/``revoke`` and
-  keeps only process-local volume controls in :class:`GatewayState`.
+  enforces the pending caps (§3.13) and rolling-hour card budget (M-2, SR-28) from
+  ``pending_count``/``created_since``. :class:`GatewayState` keeps only the
+  process-local request-rate windows, the blocking-wait permit, the dedupe caches
+  and non-authoritative pending counters (UI hints for ``get_status``).
 * **No oracle** — every error is a §3.14.2 sentence of at most 300 characters with no
   token, path, exception class, stack trace or upstream body.
 """
@@ -135,6 +139,15 @@ _JOINER_RETRY_S: Final[int] = 30
 
 #: Pending-cap hint (§3.13).
 _PENDING_RETRY_S: Final[int] = 30
+
+#: Rolling-hour window of the shared interactive-card budget (M-2, §3.13).
+_CARD_WINDOW_S: Final[int] = 3600
+
+#: Fixed retry hint when the durable rolling-hour card budget is exhausted (M-2).
+#: The services expose only ``created_since`` counts, not the oldest ``created_at``, so
+#: the exact time until a slot frees is unknown; 60 s is a positive, conservative
+#: estimate that stops the model looping while the next card ages out of the hour.
+_CARD_BUDGET_RETRY_S: Final[int] = 60
 
 #: ``notify_user`` is a bounded send, not a wait (§3.5).
 _NOTIFY_BUDGET_S: Final[float] = 2.0
@@ -540,7 +553,7 @@ class GatewayRuntime:
 
     @property
     def state(self) -> GatewayState:
-        """The volume-control store, for counters and tests. Never raises."""
+        """The process-local store (rate windows, wait permit, UI-hint counters)."""
         return self._state
 
     @property
@@ -821,8 +834,8 @@ class GatewayRuntime:
         # storage-backed service is authoritative for creation/join/replay, the card
         # receipt and the one-window rule; a failed card fails closed inside the service.
         with self._waiting():
-            self._enforce_pending_cap()
-            self._enforce_card_budget()
+            await self._enforce_pending_cap()
+            await self._enforce_card_budget()
             opened = await self._open_approval(draft)
             record = opened.record
             self._remember_join_count(record)
@@ -1136,8 +1149,8 @@ class GatewayRuntime:
         # The permit is taken before the record exists and before the card is sent: a
         # call that cannot block must not leave an answerable card behind (§3.13).
         with self._waiting():
-            self._enforce_pending_cap(questions=True)
-            self._enforce_card_budget()
+            await self._enforce_pending_cap(questions=True)
+            await self._enforce_card_budget()
             opened = await self._open_question(draft)
             if not opened.card.ok:
                 raise ToolFailure(_mapped_code(opened.card.error_code))
@@ -1517,21 +1530,52 @@ class GatewayRuntime:
             self._counted_questions.discard(question_id)
             self._state.counters.questions = max(0, self._state.counters.questions - 1)
 
-    def _enforce_pending_cap(self, *, questions: bool = False) -> None:
-        """Refuse a new record when the pending cap of §3.13 is reached."""
-        counters = self._state.counters
-        if questions:
-            if counters.questions >= self._settings.max_pending_questions:
-                raise ToolFailure("pending_limit_reached", retry_after_s=_PENDING_RETRY_S)
-            return
-        if counters.approvals >= self._settings.max_pending_approvals:
+    async def _enforce_pending_cap(self, *, questions: bool = False) -> None:
+        """Refuse a new record when the durable pending cap of §3.13 is reached.
+
+        Inputs: ``questions`` selects the question service/cap instead of the approval
+        one. Outputs: ``None`` when below the cap.
+        Failure modes: :class:`ToolFailure` ``pending_limit_reached`` with
+        ``retry_after_s: 30`` before any record or card exists; a mapped service/storage
+        error from the durable count; propagates cancellation. Process-local counters are
+        never consulted, so a restart or an out-of-band decision cannot reset the cap.
+        """
+        try:
+            pending = (
+                await self._services.question.pending_count()
+                if questions
+                else await self._services.approval.pending_count()
+            )
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+        limit = (
+            self._settings.max_pending_questions
+            if questions
+            else self._settings.max_pending_approvals
+        )
+        if pending >= limit:
             raise ToolFailure("pending_limit_reached", retry_after_s=_PENDING_RETRY_S)
 
-    def _enforce_card_budget(self) -> None:
-        """Refuse a new interactive card above the rolling-hour fatigue guard (M-2)."""
-        retry = self._state.check_card_budget(self._clock.monotonic())
-        if retry is not None:
-            raise ToolFailure("rate_limited", retry_after_s=retry)
+    async def _enforce_card_budget(self) -> None:
+        """Refuse a new interactive card above the durable rolling-hour guard (M-2).
+
+        The budget is shared by approvals **and** questions (§3.13) and read from
+        storage over the inclusive wall-clock window ``now - 3600 s``, so a restart or
+        crash loop cannot reset it.
+        Inputs: none. Outputs: ``None`` when a card may be created.
+        Failure modes: :class:`ToolFailure` ``rate_limited`` with
+        ``retry_after_s: 60`` (the services do not expose the oldest timestamp, so the
+        hint is a documented estimate) before any record or card exists; a mapped
+        service/storage error from the durable counts; propagates cancellation.
+        """
+        since = int(self._clock.now().timestamp()) - _CARD_WINDOW_S
+        try:
+            approvals = await self._services.approval.created_since(since)
+            questions = await self._services.question.created_since(since)
+        except UnslothRemoteError as exc:
+            raise _tool_failure_for(exc) from None
+        if approvals + questions >= self._settings.approval_cards_per_hour:
+            raise ToolFailure("rate_limited", retry_after_s=_CARD_BUDGET_RETRY_S)
 
     async def _race(self, waiter: Awaitable[_T]) -> _T | None:
         """Await ``waiter`` or the shutdown signal, whichever comes first.

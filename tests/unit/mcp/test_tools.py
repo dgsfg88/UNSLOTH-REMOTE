@@ -25,6 +25,7 @@ from mcp_support import (
 )
 
 from unsloth_remote.config import GatewayRateLimits
+from unsloth_remote.errors import UnslothRemoteError
 from unsloth_remote.mcp.gateway_tools import (
     GatewayRuntime,
     ToolResult,
@@ -399,6 +400,166 @@ async def test_request_approval_enforces_the_rolling_hour_card_budget() -> None:
     assert _error_code(second) == "rate_limited"
     assert second.structured["error"]["retry_after_s"] >= 1
     assert len(services.approval.presented) == 1  # type: ignore[attr-defined]
+
+
+async def test_pending_cap_reads_durable_rows_not_a_fresh_process_counter() -> None:
+    """P7-4g: a fresh runtime starts with zero hints but still sees stored pending rows."""
+    clock = make_clock()
+    services = make_services(approval=FakeApprovalPort(block=False, clock=clock), clock=clock)
+    settings = make_settings(max_pending_approvals=1)
+    first_runtime = make_runtime(settings=settings, services=services, clock=clock)
+    created = await call(first_runtime, "request_approval", _approval_args())
+    assert created.structured["status"] == "pending"
+    assert first_runtime.state.counters.approvals == 1
+
+    fresh = make_runtime(settings=settings, services=services, clock=clock)
+    assert fresh.state.counters.approvals == 0  # UI hint reset, durable count not
+    refused = await call(
+        fresh,
+        "request_approval",
+        _approval_args(action="Delete another run", summary="Frees 4 GB."),
+    )
+    assert _error_code(refused) == "pending_limit_reached"
+    assert refused.structured["error"]["retry_after_s"] == 30
+    assert len(services.approval.presented) == 1  # type: ignore[attr-defined]
+    assert await services.approval.pending_count() == 1  # type: ignore[attr-defined]
+
+
+async def test_question_pending_cap_reads_durable_rows_not_a_fresh_process_counter() -> None:
+    clock = make_clock()
+    services = make_services(question=FakeQuestionPort(block=False, clock=clock), clock=clock)
+    settings = make_settings(max_pending_questions=1)
+    first_runtime = make_runtime(settings=settings, services=services, clock=clock)
+    created = await call(first_runtime, "ask_user", {"question": "Continue?"})
+    assert created.structured["status"] == "pending"
+    assert first_runtime.state.counters.questions == 1
+
+    fresh = make_runtime(settings=settings, services=services, clock=clock)
+    assert fresh.state.counters.questions == 0
+    refused = await call(fresh, "ask_user", {"question": "Ask again?"})
+    assert _error_code(refused) == "pending_limit_reached"
+    assert refused.structured["error"]["retry_after_s"] == 30
+    assert len(services.question.presented) == 1  # type: ignore[attr-defined]
+    assert await services.question.pending_count() == 1  # type: ignore[attr-defined]
+
+
+async def test_thirty_first_interactive_card_is_rate_limited_across_approvals_and_questions() -> (
+    None
+):
+    clock = make_clock()
+    services = make_services(
+        approval=FakeApprovalPort(block=False, clock=clock),
+        question=FakeQuestionPort(block=False, clock=clock),
+        clock=clock,
+    )
+    runtime = make_runtime(services=services, clock=clock)
+    for index in range(10):
+        approval = await call(
+            runtime,
+            "request_approval",
+            _approval_args(action=f"Delete checkpoint {index}", summary="Frees 4 GB."),
+        )
+        assert approval.structured["status"] == "pending"
+        question = await call(runtime, "ask_user", {"question": f"Continue run {index}?"})
+        assert question.structured["status"] == "pending"
+    clock.advance(61)  # clear the per-tool minute windows, stay inside the rolling hour
+    for index in range(10, 15):
+        approval = await call(
+            runtime,
+            "request_approval",
+            _approval_args(action=f"Delete checkpoint {index}", summary="Frees 4 GB."),
+        )
+        assert approval.structured["status"] == "pending"
+        question = await call(runtime, "ask_user", {"question": f"Continue run {index}?"})
+        assert question.structured["status"] == "pending"
+    assert len(services.approval.presented) == 15  # type: ignore[attr-defined]
+    assert len(services.question.presented) == 15  # type: ignore[attr-defined]
+
+    refused = await call(runtime, "ask_user", {"question": "One more question?"})
+    assert _error_code(refused) == "rate_limited"
+    assert refused.structured["error"]["retry_after_s"] == 60
+    assert len(services.question.presented) == 15  # type: ignore[attr-defined]
+    assert await services.question.created_since(0) == 15  # type: ignore[attr-defined]
+    assert await services.approval.created_since(0) == 15  # type: ignore[attr-defined]
+
+
+async def test_card_budget_records_older_than_one_hour_fall_out() -> None:
+    clock = make_clock()
+    services = make_services(
+        approval=FakeApprovalPort(block=False, clock=clock),
+        question=FakeQuestionPort(block=False, clock=clock),
+        clock=clock,
+    )
+    runtime = make_runtime(
+        settings=make_settings(approval_cards_per_hour=1), services=services, clock=clock
+    )
+    first = await call(runtime, "request_approval", _approval_args())
+    assert first.structured["status"] == "pending"
+    blocked = await call(runtime, "ask_user", {"question": "Continue?"})
+    assert _error_code(blocked) == "rate_limited"
+
+    clock.advance(3600)  # inclusive boundary: created_at == since still counts
+    still_blocked = await call(runtime, "ask_user", {"question": "Continue?"})
+    assert _error_code(still_blocked) == "rate_limited"
+
+    clock.advance(1)
+    admitted = await call(runtime, "ask_user", {"question": "Continue?"})
+    assert admitted.structured["status"] == "pending"
+
+
+async def test_out_of_band_decision_does_not_reset_the_card_budget() -> None:
+    clock = make_clock()
+    services = make_services(approval=FakeApprovalPort(block=False, clock=clock), clock=clock)
+    settings = make_settings(max_pending_approvals=1, approval_cards_per_hour=1)
+    runtime = make_runtime(settings=settings, services=services, clock=clock)
+    created = await call(runtime, "request_approval", _approval_args())
+    approval_id = str(created.structured["approval_id"])
+
+    # The decision is applied out of band; the runtime never observes a terminal result.
+    services.approval.decide(approval_id, ApprovalState.approved)  # type: ignore[attr-defined]
+    assert await services.approval.pending_count() == 0  # type: ignore[attr-defined]
+    assert runtime.state.counters.approvals == 1  # stale UI hint only
+
+    refused = await call(
+        runtime,
+        "request_approval",
+        _approval_args(action="Delete another run", summary="Frees 4 GB."),
+    )
+    assert _error_code(refused) == "rate_limited"
+    assert refused.structured["error"]["retry_after_s"] == 60
+    assert len(services.approval.presented) == 1  # type: ignore[attr-defined]
+
+
+async def test_a_durable_pending_count_failure_maps_to_internal_without_a_body() -> None:
+    class _FailingApproval(FakeApprovalPort):
+        async def pending_count(self) -> int:
+            raise UnslothRemoteError("storage_unavailable", message="SELECT secret body")
+
+    services = make_services(approval=_FailingApproval(block=False))
+    result = await call(make_runtime(services=services), "request_approval", _approval_args())
+    assert result.is_error is True
+    assert _error_code(result) == "internal"
+    assert result.text == (
+        "Error: internal gateway error. Retry once; if it repeats, tell the owner."
+    )
+    assert "SELECT" not in result.text
+    assert services.approval.presented == []  # type: ignore[attr-defined]
+
+
+async def test_a_durable_card_count_failure_maps_to_internal_without_a_body() -> None:
+    class _FailingQuestion(FakeQuestionPort):
+        async def created_since(self, since_epoch: int) -> int:
+            raise RuntimeError("count query exploded")
+
+    services = make_services(
+        approval=FakeApprovalPort(block=False), question=_FailingQuestion(block=False)
+    )
+    result = await call(make_runtime(services=services), "request_approval", _approval_args())
+    assert result.is_error is True
+    assert _error_code(result) == "internal"
+    assert "exploded" not in result.text
+    assert services.approval.presented == []  # type: ignore[attr-defined]
+    assert services.question.presented == []  # type: ignore[attr-defined]
 
 
 async def test_request_approval_fails_closed_when_the_card_cannot_be_delivered() -> None:

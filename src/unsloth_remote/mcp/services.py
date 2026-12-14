@@ -14,9 +14,13 @@ Task P7-4c adds two structural backend protocols (:class:`ApprovalBackend` and
 methods (``present``/``wait``/``cancel``) with the record-keeping methods the P7-2
 services expose (``open``/``get``/``claim_delivery``/``revoke``), so the gateway tool
 layer talks to the storage-backed ``ApprovalService``/``QuestionService`` as the
-authoritative record store without depending on their concrete classes. The protocols
-are structural: the real services satisfy them without an explicit base class, and
-the unit-suite fakes implement the same surface.
+authoritative record store without depending on their concrete classes. Task P7-4g
+adds the durable volume counts (``pending_count``/``created_since``) that back the
+pending caps and the rolling-hour card budget (§3.13, M-2, SR-28): a restart or an
+out-of-band decision cannot reset either control because the counts are read from
+storage, never from process memory. The protocols are structural: the real services
+satisfy them without an explicit base class, and the unit-suite fakes implement the
+same surface.
 """
 
 from __future__ import annotations
@@ -84,6 +88,25 @@ class ApprovalBackend(ApprovalPort, Protocol):
         """
         ...
 
+    async def pending_count(self) -> int:
+        """Return the durable count of pending approval records (§3.13, P7-4g).
+
+        Inputs: none. Outputs: the number of stored rows in state ``pending``, read from
+        storage so a restart or out-of-band decision cannot reset the pending cap.
+        Failure modes: mapped storage errors only.
+        """
+        ...
+
+    async def created_since(self, since_epoch: int) -> int:
+        """Count approval records created at or after a wall-clock instant (M-2, P7-4g).
+
+        Inputs: ``since_epoch`` — inclusive lower bound on ``created_at`` in epoch
+        seconds (wall clock, not monotonic). Outputs: the durable count backing the
+        shared rolling-hour interactive-card budget. Failure modes: mapped storage
+        errors only.
+        """
+        ...
+
 
 class QuestionBackend(QuestionPort, Protocol):
     """The question service slice the gateway tools rely on (P7-2, §3.10, §3.7.4).
@@ -124,6 +147,25 @@ class QuestionBackend(QuestionPort, Protocol):
 
         Inputs: the frozen expiry reason. Outputs: how many rows were expired.
         Failure modes: ``ValueError`` for a reason outside the closed enum.
+        """
+        ...
+
+    async def pending_count(self) -> int:
+        """Return the durable count of pending question records (§3.13, P7-4g).
+
+        Inputs: none. Outputs: the number of stored rows in state ``pending``, read from
+        storage so a restart or out-of-band answer cannot reset the pending cap.
+        Failure modes: mapped storage errors only.
+        """
+        ...
+
+    async def created_since(self, since_epoch: int) -> int:
+        """Count question records created at or after a wall-clock instant (M-2, P7-4g).
+
+        Inputs: ``since_epoch`` — inclusive lower bound on ``created_at`` in epoch
+        seconds (wall clock, not monotonic). Outputs: the durable count backing the
+        shared rolling-hour interactive-card budget. Failure modes: mapped storage
+        errors only.
         """
         ...
 

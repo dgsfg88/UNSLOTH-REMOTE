@@ -10,10 +10,11 @@ Module map (``docs/INTERFACES.md`` §4.1.1 ``mcp`` row, owner
 ``mcp.text``                  sanitising, sentinel neutralisation (M-7), the
                               outbound secret-shape scan (B-2), canonical
                               fingerprinting and card rendering (§3.6.3).
-``mcp.state``                 process-local volume controls: rate windows, card
-                              budget, wait permits and pending counters (§3.13).
-``mcp.limits``                sliding windows, the rolling-hour card budget and
-                              the blocking-wait gate (§3.13).
+``mcp.state``                 process-local volumes: request-rate windows, wait
+                              permits, dedupe caches and UI-hint counters (§3.13;
+                              pending caps and the card budget are durable).
+``mcp.limits``                sliding request windows, dedupe cache, wait gate and
+                              non-authoritative counters (§3.13).
 ``mcp.services``              the injected five-port bundle and the structural
                               approval/question backend protocols (§3.18).
 ``mcp.gateway_auth``          constant-time bearer check, rotation and the

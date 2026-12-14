@@ -695,11 +695,42 @@ record store for `request_approval`, `wait_for_approval` and `ask_user`:
 - **Revocation** — pending rows are expired through the services'
   `revoke(reason="token_rotated")`; `GatewayRuntime.revoke_pending()` is now async
   (`await` it from lifecycle code).
-- **Process-local state** — `GatewayState` retains only volume controls (per-tool/global
-  request windows, rolling-hour card budget, blocking-wait permits, notification/send
-  dedupe caches and best-effort pending counters). Pending counters are closures for
-  the process only; exact pending-cap counts across restarts and out-of-band decisions
-  remain a security/lifecycle follow-up because the services expose no count method.
+- **Process-local state** — `GatewayState` retains only the per-tool/global request
+  windows, blocking-wait permits, notification/send dedupe caches and best-effort
+  pending counters. Since P7-4g the pending caps and the rolling-hour card budget are
+  enforced from durable service counts (see §8.8); the pending counters are
+  non-authoritative UI hints for `get_status` only and never override those counts.
+
+### 8.8 P7-4g behavior clarification — durable pending caps and card budget
+
+The tool schemas, result shapes and error codes above are unchanged. Enforcement of
+the §3.13 volume limits now reads the services' durable counts
+(`ApprovalService`/`QuestionService.pending_count()` and `created_since(since_epoch)`,
+the same metadata queries P7-4f added) instead of process-local windows/counters:
+
+- **Pending caps (§3.13)** — before creating an approval/question, the runtime calls
+  `await service.pending_count()`; at `>= gateway.max_pending_approvals` /
+  `gateway.max_pending_questions` it returns `pending_limit_reached` with
+  `retry_after_s: 30`, and no card or record is created. Because the count is read
+  from SQLite, a fresh runtime after a restart/crash loop sees the same pending rows,
+  and an out-of-band Telegram decision frees the slot immediately.
+- **Rolling-hour card budget (M-2, SR-28)** — approvals and questions share one
+  budget. Before creating either card the runtime computes
+  `since = int(clock.now().timestamp()) - 3600` and sums
+  `await approval.created_since(since) + await question.created_since(since)`
+  (inclusive `created_at >= since`). At
+  `>= gateway.approval_cards_per_hour` (default 30) it returns `rate_limited` with
+  `retry_after_s: 60` and no card or record is created. The services expose no oldest
+  `created_at`, so 60 s is a documented positive estimate, not the exact wait until
+  the oldest card ages out. Rows older than one hour are excluded by the window, and
+  neither a restart nor an out-of-band decision removes a stored row from the count.
+- **Durable-count failure** — a query error maps like any other service/storage
+  failure (`internal` unless the service error maps to a §3.14.2 code); no raw
+  exception text or storage body reaches the tool result, and no card/record is
+  created.
+- **Non-authoritative hints** — `GatewayState.counters` still tracks the process's
+  own pending approvals/questions for `get_status`/tests, but it is never consulted
+  for a cap decision and may be stale or zero after a restart.
 
 ---
 

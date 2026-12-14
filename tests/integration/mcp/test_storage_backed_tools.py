@@ -554,3 +554,174 @@ async def test_revoke_pending_expires_records_through_the_services(tmp_path: Pat
         assert waited_question.structured["status"] == "expired"
     finally:
         await h.close()
+
+
+# --------------------------------------------------------------------------- #
+# Durable pending caps and rolling-hour card budget (P7-4g, §3.13, M-2, SR-28)
+# --------------------------------------------------------------------------- #
+
+
+async def test_pending_caps_count_durable_rows_after_a_restart(tmp_path: Path) -> None:
+    """A fresh runtime sees the stored pending rows; process-local hints are zero."""
+    first = await open_harness(tmp_path, max_pending_approvals=2, max_pending_questions=1)
+    try:
+        first.runtime.begin_shutdown()
+        for index in range(2):
+            created = await call(
+                first.runtime,
+                "request_approval",
+                {**APPROVAL_ARGS, "action": f"Delete checkpoint {index}"},
+            )
+            assert created.structured["status"] == "pending"
+        question = await call(first.runtime, "ask_user", {"question": "Continue?", "timeout_s": 5})
+        assert question.structured["status"] == "pending"
+        assert await first.approvals.pending_count() == 2
+        assert await first.questions.pending_count() == 1
+    finally:
+        await first.close()
+
+    second = await open_harness(
+        tmp_path,
+        ids=SequenceIdGenerator(start=1000),
+        cards=RecordingCardSender(),
+        max_pending_approvals=2,
+        max_pending_questions=1,
+    )
+    try:
+        assert second.runtime.state.counters.approvals == 0
+        assert second.runtime.state.counters.questions == 0
+        refused_approval = await call(
+            second.runtime,
+            "request_approval",
+            {**APPROVAL_ARGS, "action": "Delete checkpoint 99"},
+        )
+        assert error_code(refused_approval) == "pending_limit_reached"
+        assert refused_approval.structured["error"]["retry_after_s"] == 30
+        refused_question = await call(second.runtime, "ask_user", {"question": "Still there?"})
+        assert error_code(refused_question) == "pending_limit_reached"
+        assert refused_question.structured["error"]["retry_after_s"] == 30
+        assert second.cards.presented == []
+        assert await second.approvals.pending_count() == 2
+        assert await second.questions.pending_count() == 1
+    finally:
+        await second.close()
+
+
+async def test_thirty_first_interactive_card_is_rate_limited_across_both_kinds(
+    tmp_path: Path,
+) -> None:
+    """The shared M-2 budget counts approvals and questions over SQLite."""
+    h = await open_harness(tmp_path)
+    try:
+        h.runtime.begin_shutdown()
+        for index in range(10):
+            approval = await call(
+                h.runtime,
+                "request_approval",
+                {**APPROVAL_ARGS, "action": f"Delete checkpoint {index}"},
+            )
+            assert approval.structured["status"] == "pending"
+            question = await call(
+                h.runtime,
+                "ask_user",
+                {"question": f"Continue run {index}?", "timeout_s": 5},
+            )
+            assert question.structured["status"] == "pending"
+        h.clock.advance(61)  # clear the per-tool minute windows, stay inside the rolling hour
+        for index in range(10, 15):
+            approval = await call(
+                h.runtime,
+                "request_approval",
+                {**APPROVAL_ARGS, "action": f"Delete checkpoint {index}"},
+            )
+            assert approval.structured["status"] == "pending"
+            question = await call(
+                h.runtime,
+                "ask_user",
+                {"question": f"Continue run {index}?", "timeout_s": 5},
+            )
+            assert question.structured["status"] == "pending"
+        assert len(h.cards.presented) == 30
+        assert await h.approvals.created_since(0) == 15
+        assert await h.questions.created_since(0) == 15
+
+        refused = await call(
+            h.runtime,
+            "request_approval",
+            {**APPROVAL_ARGS, "action": "Delete checkpoint 31"},
+        )
+        assert error_code(refused) == "rate_limited"
+        assert refused.structured["error"]["retry_after_s"] == 60
+        refused_question = await call(
+            h.runtime, "ask_user", {"question": "One more question?", "timeout_s": 5}
+        )
+        assert error_code(refused_question) == "rate_limited"
+        assert refused_question.structured["error"]["retry_after_s"] == 60
+
+        assert len(h.cards.presented) == 30
+        assert await h.approvals.created_since(0) == 15
+        assert await h.questions.created_since(0) == 15
+        assert await h.approvals.pending_count() == 15
+        assert await h.questions.pending_count() == 15
+    finally:
+        await h.close()
+
+
+async def test_records_older_than_one_hour_fall_out_of_the_card_budget(tmp_path: Path) -> None:
+    h = await open_harness(tmp_path, approval_cards_per_hour=1)
+    try:
+        h.runtime.begin_shutdown()
+        first = await call(h.runtime, "request_approval", dict(APPROVAL_ARGS))
+        assert first.structured["status"] == "pending"
+        blocked = await call(h.runtime, "ask_user", {"question": "Continue?", "timeout_s": 5})
+        assert error_code(blocked) == "rate_limited"
+
+        h.clock.advance(3600)  # inclusive boundary still counts the row created at START
+        still_blocked = await call(h.runtime, "ask_user", {"question": "Continue?", "timeout_s": 5})
+        assert error_code(still_blocked) == "rate_limited"
+
+        h.clock.advance(1)
+        admitted = await call(h.runtime, "ask_user", {"question": "Continue?", "timeout_s": 5})
+        assert admitted.structured["status"] == "pending"
+        since_after = int(START.timestamp()) + 1
+        assert await h.approvals.created_since(since_after) == 0
+        assert await h.questions.created_since(since_after) == 1
+    finally:
+        await h.close()
+
+
+async def test_out_of_band_decision_and_restart_do_not_reset_the_card_budget(
+    tmp_path: Path,
+) -> None:
+    first = await open_harness(tmp_path, max_pending_approvals=1, approval_cards_per_hour=1)
+    try:
+        first.runtime.begin_shutdown()
+        created = await call(first.runtime, "request_approval", dict(APPROVAL_ARGS))
+        approval_id = str(created.structured["approval_id"])
+        await first.approvals.decide(approval_id, decision="approved", decided_by=OWNER_USER_ID)
+        assert await first.approvals.pending_count() == 0
+        assert first.runtime.state.counters.approvals == 1  # stale UI hint only
+        assert await first.approvals.created_since(0) == 1
+    finally:
+        await first.close()
+
+    second = await open_harness(
+        tmp_path,
+        ids=SequenceIdGenerator(start=1000),
+        cards=RecordingCardSender(),
+        max_pending_approvals=1,
+        approval_cards_per_hour=1,
+    )
+    try:
+        assert second.runtime.state.counters.approvals == 0
+        refused = await call(
+            second.runtime,
+            "request_approval",
+            {**APPROVAL_ARGS, "action": "Delete another run"},
+        )
+        assert error_code(refused) == "rate_limited"
+        assert refused.structured["error"]["retry_after_s"] == 60
+        assert second.cards.presented == []
+        assert await second.approvals.created_since(0) == 1
+    finally:
+        await second.close()
