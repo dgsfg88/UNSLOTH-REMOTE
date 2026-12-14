@@ -24,6 +24,9 @@ permissions:
   - action: edit
     resource: "docs/THREAT_MODEL.md"
     effect: allow
+  - action: edit
+    resource: "docs/progress/**"
+    effect: allow
   - action: shell
     resource: "git push*"
     effect: deny
