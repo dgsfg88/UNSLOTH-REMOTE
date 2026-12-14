@@ -83,7 +83,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-3b | Console entry point, dependency audit, final packaging | devops-engineer | done | 39 devops tests; commit `f5683fc`; wheel build verified; `python -m build` absent |
 | P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | done | 68 devops tests; commit `76ed0cc`; parser/syntax checks |
 | P8-2a | Third-party logging must not leak credentials | architecture-engineer | done | 152 tests; commit `71db758`; SECURITY.md rule added in P8-2 |
-| P8-1 | Full test suite, coverage, reconnection and concurrency | qa-engineer | in_progress | task in `docs/tasks/P8-1-full-gate.md` |
+| P8-1 | Full test suite, coverage, reconnection and concurrency | qa-engineer | done | 2608 passed/3 skipped, coverage 91%; commit `e8ad97e` |
 | P8-2 | Security review and threat-model closure | security-engineer | done (PASS, 2 blockers) | 231 security tests; commit `9dae637`; B1/B2 open |
 | P8-2-B1 | Persist gateway/auth/Telegram/media/config audit events | architecture + module owners | in_progress | task in `docs/tasks/P8-2-B1-audit-wiring.md` |
 | P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | in_progress | task in `docs/tasks/P8-2-B2-audit-export.md` |
