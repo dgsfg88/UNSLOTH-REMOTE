@@ -67,7 +67,8 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P4-3 | Chat non-streaming + streaming + cancellation | unsloth-integration-engineer | done | 1664 tests; commit `ac54732` |
 | P4-4 | Jobs/training status read paths | unsloth-integration-engineer | todo | P4-1 |
 | P4-5 | Optional downstream MCP client | unsloth-integration-engineer | todo | P4-1, P1-3 |
-| P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | in_progress | P4-1..P4-3; task in `docs/tasks/P4-6.md` |
+| P4-6 | Health/capability snapshot and reconnect/backoff | unsloth-integration-engineer | done | 251 studio tests; commit `33b1bdf` |
+| P4-6b | Wire health monitor/catalog cache into Runtime | architecture-engineer | todo | P4-6; part of P7-4 wiring |
 | P4-7 | Bridge tests with MockTransport and fake Studio | unsloth-integration-engineer + QA | todo | P4-1..P4-6 |
 | P4-8 | Upstream MCP gateway server | unsloth-integration-engineer | done | 245 MCP tests; commit `e7c1866` |
 | P4-9 | Gateway tools: notify/approval/wait/ask/send_file | unsloth-integration-engineer | done | same task/commit `e7c1866` |
