@@ -19,6 +19,7 @@ Telegram  <-- outbound long polling --  unsloth-remote (this repo)
 | Telegram transport: bootstrap, long polling, `/start`, `/help`, `/status`, `/settings` | implemented (P3-1, P3-1b, P3-2) |
 | Studio REST client, upstream MCP gateway, approvals, media storage/egress | implemented (Phases 4, 5 and 7); Telegram media download and some media validators/extractors are still open (P5-2, P5-4, P5-5, P5-7) |
 | Studio gateway registration | helper script and this page (§6); a real Studio chat calling a gateway tool is verified by the owner / P7-5 |
+| Console entry point (`unsloth-remote`) | implemented (P8-3b); `--version` prints only the package version |
 | Install/update/backup/autostart scripts | this page covers the install skeleton; update, backups and autostart are P8-4 |
 
 So an install today gives you: a working virtual environment, a validated
@@ -319,11 +320,29 @@ offline tests with a fake Studio transport (`tests/unit/devops/`).
 
 ```powershell
 # Windows, from the repository root
-.\.venv\Scripts\python.exe -m unsloth_remote.main
+.\.venv\Scripts\unsloth-remote.exe
+# optional: confirm the installed version only (no config or secrets are loaded)
+.\.venv\Scripts\unsloth-remote.exe --version
 ```
 
 ```bash
 # Linux / macOS, from the repository root
+./.venv/bin/unsloth-remote
+# optional: confirm the installed version only (no config or secrets are loaded)
+./.venv/bin/unsloth-remote --version
+```
+
+`unsloth-remote` is the primary start command: the editable/local install creates
+it as a console entry point (`unsloth_remote.cli:main`), which runs the same async
+runtime as the module entry point. The development fallback is unchanged:
+
+```powershell
+# Windows
+.\.venv\Scripts\python.exe -m unsloth_remote.main
+```
+
+```bash
+# Linux / macOS
 ./.venv/bin/python -m unsloth_remote.main
 ```
 
@@ -332,13 +351,16 @@ Telegram bot starts long polling, and the process runs until `Ctrl+C`.
 
 Exit codes: `0` clean shutdown after a signal, `1` a startup step failed (the log
 names the step), `2` the configuration was invalid before logging existed (a
-one-line, value-free message on stderr, e.g. `config_secret_missing`).
+one-line, value-free message on stderr, e.g. `config_secret_missing`), `64` an
+unrecognized command-line argument (usage is printed; only `--version` is
+accepted), `130` interrupted with `Ctrl+C` before a clean shutdown. The wrapper
+never prints secrets or configuration.
 
 From Telegram, as the owner: `/start`, `/help`, `/status`, `/settings`. Any other
 sender is rejected by the allowlist before routing.
 
-There is no console entry point yet (`unsloth-remote` as a command is P8-3b), so
-always start it with `python -m unsloth_remote.main`.
+Starting automatically (systemd user unit / Windows Task Scheduler), updating,
+backups and health-check scripts are **P8-4** and not part of this install.
 
 ## 8. Verify and troubleshoot
 

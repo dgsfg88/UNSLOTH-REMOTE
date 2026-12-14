@@ -44,7 +44,7 @@ Copy-Item .env.example secrets\secrets.env
 notepad secrets\secrets.env      # fill the three secrets, then:
 icacls secrets\secrets.env /inheritance:r /grant:r "$env:USERNAME:(R,W)"
 notepad config.yaml              # fill telegram.owner_user_id / owner_chat_id
-.\.venv\Scripts\python.exe -m unsloth_remote.main
+.\.venv\Scripts\unsloth-remote.exe              # dev fallback: .\.venv\Scripts\python.exe -m unsloth_remote.main
 ```
 
 ```bash
@@ -55,11 +55,17 @@ cp .env.example secrets/secrets.env
 chmod 600 secrets/secrets.env
 $EDITOR secrets/secrets.env      # fill the three secrets
 $EDITOR config.yaml              # fill telegram.owner_user_id / owner_chat_id
-./.venv/bin/python -m unsloth_remote.main
+./.venv/bin/unsloth-remote                      # dev fallback: ./.venv/bin/python -m unsloth_remote.main
 ```
 
 Then message the bot from your account: `/start`, `/help`, `/status`, `/settings`.
-Everyone else is rejected by the allowlist.
+Everyone else is rejected by the allowlist. `.\.venv\Scripts\unsloth-remote.exe --version`
+(Linux/macOS: `./.venv/bin/unsloth-remote --version`) prints only the package
+version and does not load config or secrets.
+
+`unsloth-remote` is the primary start command (installed as a console entry point by
+`pip install -e ".[dev]"`); `python -m unsloth_remote.main` stays available as a
+development fallback. Service/autostart/update scripts are still P8-4.
 
 For automation, both installers accept a non-interactive mode and a dry run:
 

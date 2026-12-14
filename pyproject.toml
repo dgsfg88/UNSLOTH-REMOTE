@@ -4,7 +4,8 @@
 # Every runtime dependency below is required by a frozen contract in
 # docs/INTERFACES.md §4 or by AGENTS.md "Architecture constraints"; the reason is
 # recorded next to each entry. Nothing is added "for convenience" (AGENTS.md rule 10).
-# No console entry point yet: P2-5 adds one when src/unsloth_remote/main.py exists.
+# The console entry point (`unsloth-remote`, P8-3b) is a thin sync wrapper around
+# src/unsloth_remote/main.py; see src/unsloth_remote/cli.py.
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -28,9 +29,10 @@ classifiers = [
 # Runtime dependencies. Keep this list minimal: one entry per verified need.
 dependencies = [
     # §4.5 settings models and §4.2 carrier validation (schemas/config: Pydantic).
+    # P8-3b dependency audit removed `pydantic-settings`: config.py merges env >
+    # secret file > config.yaml > default itself and never imports it (no module,
+    # test or script imports `pydantic_settings`).
     "pydantic>=2.7,<3",
-    # §4.5.1 precedence env > secret file > config.yaml > default; SecretStr masking.
-    "pydantic-settings>=2.2,<3",
     # §4.6 frozen SQLite schema and typed table models; §4.6.1 keeps the engine
     # synchronous (SQLAlchemy over the stdlib `sqlite3` driver) behind the
     # single-writer executor, so no asyncio extension or `greenlet` is required.
@@ -68,6 +70,12 @@ dependencies = [
     # and NOT an extra web framework: 2.x already declares starlette, sse-starlette
     # and uvicorn for its own streamable-HTTP server.
     "mcp>=2.3,<3",
+    # §3.1/§3.3 gateway wire types (P4-0b): `catalog.py` and `gateway_server.py`
+    # import `mcp_types` directly (`Tool`, `CallToolResult`, `TextContent`,
+    # `INVALID_PARAMS`, `MCPError`). `mcp` 2.3 pins `mcp-types==2.3.0` itself, but
+    # by the same rule as `uvicorn` below a direct import must be declared rather
+    # than relied on transitively. Range tracks the `mcp` 2.x line.
+    "mcp-types>=2.3,<3",
     # §3.2.1/§3.2.2 gateway lifecycle (P4-0b): the ASGI server for the single
     # 127.0.0.1:8790 listener. `mcp` 2.3 declares `uvicorn>=0.31.1` itself, but we
     # import it directly, so it must be a declared dependency rather than a
@@ -99,6 +107,11 @@ dev = [
     # (P2-1 dependency fix). Stubs only; no runtime code.
     "types-PyYAML>=6.0,<7",
 ]
+
+# Console entry point (P8-3b). `main` is a sync wrapper that runs the async
+# runtime entry point via asyncio.run and exits with its code.
+[project.scripts]
+unsloth-remote = "unsloth_remote.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
