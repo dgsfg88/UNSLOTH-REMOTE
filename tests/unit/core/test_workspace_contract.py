@@ -34,13 +34,16 @@ WORKSPACE_ERROR_CODES = (
 )
 
 
-def test_adr_004_exists_and_is_proposed() -> None:
+def test_adr_004_exists_and_is_accepted() -> None:
     assert ADR_004.is_file()
-    text = ADR_004.read_text(encoding="utf-8")
-    assert "Proposed" in text
-    assert "send_workspace_file" in text
-    assert "workspace_roots" in text
-    assert "base64" in text.lower()
+    adr = ADR_004.read_text(encoding="utf-8")
+    interfaces = INTERFACES.read_text(encoding="utf-8")
+
+    assert "- Status: **Accepted** (2026-12-14)" in adr
+    assert "Version: **v1.1 — ACCEPTED**" in interfaces
+    assert "send_workspace_file" in adr
+    assert "workspace_roots" in adr
+    assert "base64" in adr.lower()
 
 
 def test_interfaces_declares_seventh_tool_schema_and_config() -> None:
@@ -63,11 +66,26 @@ def test_interfaces_error_table_contains_every_required_code_and_field() -> None
         assert field in text, f"missing error field {field}"
 
 
-def test_interfaces_records_proposed_change_note() -> None:
-    text = INTERFACES.read_text(encoding="utf-8")
+def test_interfaces_and_adr_record_accepted_v1_1() -> None:
+    interfaces = INTERFACES.read_text(encoding="utf-8")
+    adr = ADR_004.read_text(encoding="utf-8")
 
-    assert "v1.1-proposed" in text
-    assert "P7-7" in text
+    assert "Version: **v1.1 — ACCEPTED**" in interfaces
+    assert "ACCEPTED 2026-12-14" in interfaces
+    assert "P7-7" in interfaces
+
+    assert "- Status: **Accepted** (2026-12-14)" in adr
+    for condition in ("C1 (High) — CLOSED", "C2 (High) — CLOSED", "C5 (Medium) — CLOSED"):
+        assert condition in adr
+    for condition in (
+        "C3 (High) — OPEN",
+        "C4 (High) — OPEN",
+        "C6 (Medium) — OPEN",
+        "C7 (Low) — OPEN",
+    ):
+        assert condition in adr
+    for commit in ("68a4bc9", "2fad6fb", "76ff8fb"):
+        assert commit in adr
 
 
 def test_docs_record_p7_7b_guardrails() -> None:
