@@ -1,12 +1,15 @@
 # Threat Model — Unsloth Remote
 
-Version: **v1.1** · Date: **2026-12-14** · Owner: `security-engineer` (task **P1-7**, **P8-2** closure, **P7-7d**)
-Status: **closed with two explicit audit blockers** — P8-2 review (2026-12-14)
-walked AR-1…AR-9 and the TM rows against code/tests; the trust-boundary controls
-and accepted risks are reviewed in §12. AR-1…AR-9 remain accepted by the
-orchestrator (2026-12-12). Two audit-completeness controls are NOT closed and are
-tracked as blockers P8-2-B1/P8-2-B2 in §12.1 (not accepted residual risks).
-The original v0 analysis is retained unchanged below for traceability.
+Version: **v1.2** · Date: **2026-12-15** · Owner: `security-engineer` (task **P1-7**, **P8-2** closure, **P7-7d**)
+Status: **closed** — P8-2 closure (2026-12-15) verified **P8-2-B1 and P8-2-B2
+implemented, wired and tested**; TM-92, SR-32 and SR-33 are closed (§12.6). The
+P8-2 review (2026-12-14) walked AR-1…AR-9 and the TM rows against code/tests; the
+trust-boundary controls and accepted risks are reviewed in §12. AR-1…AR-9 remain
+accepted by the orchestrator (2026-12-12); AR-10 (workspace-root exfiltration
+without per-file approval) is accepted per §12.5. The two audit-completeness
+blockers were open during the original P8-2 review and are closed in §12.6 with
+evidence pointers. The original v0 analysis is retained unchanged below for
+traceability.
 
 Contract reviewed: `docs/INTERFACES.md` §3 **FROZEN-1.0 (candidate)** + ADR-003
 (Proposed). Evidence base: `docs/MCP_TOOLS.md` (P1-3, referenced as **P1-3 §x**),
@@ -396,6 +399,7 @@ artifact".
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
+| 2026-12-15 | v1.2 | **P8-2 closure — P8-2-B1 and P8-2-B2 CLOSED.** Verified gateway auth/call/rotation/revocation, Telegram unknown-user/notification, media ingest/sweep/egress and workspace-ingest audit rows (`lifecycle.py::_GatewayAuditSink`, `mcp/gateway_server.py`, `telegram/audit.py`+`bot.py`+`notifier.py`, `media/audit.py`+`store.py`+`egress.py`+`workspace.py`, commits `f38e2b5`, `dca2f04`, `fe03a11`, `59fd3cf`, `207ea86`, `5992348`); verified tier-2 `AuditExporter` rotation/fsync/retention/ACL/health wiring (`2efe8bc`, `dca2f04`, `5992348`); `config.reloaded` has no producer (not applicable); TM-92/SR-32/SR-33 closed; added §12.6. No accepted risk weakened. | `security-engineer` |
 | 2026-12-14 | v1.1 | **P7-7d C5 (ADR-004 documentation acceptance).** Added A-13 workspace-root files, TB-8 workspace-root trust boundary, T-47…T-51 (exfiltration without per-file approval, broad-root misconfiguration, path/link escape, path leakage, memory amplification), SR-41/SR-42 and TM-93…TM-96; recorded accepted residual **AR-10** (orchestrator direction 2026-12-14) with the narrow-root policy and reaffirmed **AR-9** Telegram cloud retention as accepted; corrected hardlink wording (`st_nlink > 1` rejected by the resolver; residual is filesystems that misreport link counts, network/mapped filesystems, 8.3 short names/case aliases, concurrent write after open). ADR-004/INTERFACES status unchanged; C3/C4/C6 remain prerequisites before enabling the tool. | `security-engineer` |
 | 2026-12-14 | v1.0 | **P8-2 closure review.** Added §12: trust-boundary verification with evidence pointers, AR-1…AR-9 review, per-threat closure status, explicit open blockers P8-2-B1 (audit-event wiring absent in the composition root / gateway tools) and P8-2-B2 (tier-2 audit JSONL export/rotation/retention absent), fixed TM-87 restart fail-closed gap in `security/approvals.py`/`security/questions.py` and the approval revocation duplicate-audit race (+3 integration tests), recorded P8-2a logging-guard closure. No accepted risk weakened; the two blockers are not accepted risks. | `security-engineer` |
 | 2026-12-12 | v0.1 | P1-5 alignment (O-12/O-13): artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (T-29, T-30, M-3 partially closed); `token_id` is 12 hex chars (T-09, L-3 closed). No control weakened. | `security-engineer` |
@@ -403,24 +407,31 @@ artifact".
 
 ## 12. P8-2 closure review (2026-12-14)
 
-**Verdict: conditional pass.** The trust boundaries, secret handling, gateway
+**Verdict: PASS (closed 2026-12-15).** The trust boundaries, secret handling, gateway
 authentication/rotation, Telegram gate/callbacks, approval/question state machines,
 media rules and redaction are verified with code and executed tests (exact commands
 and results in `docs/progress/P8-2_SECURITY_REVIEW.md`). One security-owned
 fail-closed defect was found and fixed (TM-87: a pending row with no committed
 `telegram_message_id` survived `rehydrate`; both services now expire it as
-`undeliverable`; two integration tests added). **Two audit-completeness blockers
-remain open and are NOT accepted residual risks** — they are listed in §12.1 with
-an owner and a required change. They do not create an execution, secret-disclosure
-or approval-bypass path, but SR-32/SR-33 and TM-92 cannot be marked closed until
-they are fixed and wired.
+`undeliverable`; two integration tests added). The two audit-completeness blockers
+(**P8-2-B1** event wiring and **P8-2-B2** tier-2 export) were implemented, wired
+and tested and are **CLOSED** as of 2026-12-15 (§12.6); SR-32/SR-33 and TM-92 are
+closed. The original blocker descriptions are retained in §12.1 for traceability.
 
-### 12.1 Open blockers (not accepted risks)
+### 12.1 Resolved blockers (not accepted risks; CLOSED 2026-12-15)
 
-| ID | Severity | Finding and evidence | Owner / required change |
+> **Resolution (2026-12-15):** both original blockers are **CLOSED**. P8-2-B1 was
+> closed by `f38e2b5` (gateway audit hook), `dca2f04` (lifecycle sink + exporter
+> wiring), `fe03a11` (artifact ids/digests), `59fd3cf` (Telegram hooks), `207ea86`
+> (media/workspace hooks) and `5992348` (Telegram/media hook wiring); P8-2-B2 was
+> closed by `2efe8bc` (tier-2 exporter/health) and the `dca2f04`/`5992348` lifecycle
+> wiring. Evidence: `docs/progress/P8-2_SECURITY_REVIEW.md` §9, `SECURITY.md` §9.1,
+> and §12.6 below. No remaining audit blocker.
+
+| ID | Severity | Original finding and evidence | Owner / required change (fulfilled) |
 | --- | --- | --- | --- |
-| **P8-2-B1** | High (audit completeness, SR-32/TM-92) | The composition root constructs `GatewayServer` without an audit sink (`lifecycle.py::_start_gateway`), so `GatewayRuntime._audit` is `None`; `gateway.call.audited` is emitted to nothing (`gateway_tools.py::_emit` calls the hook and deliberately does not log that event), and `gateway.auth_failed`/`gateway.token_rotated` reach only WARNING/INFO logs via `gateway_server.py::_audit_hook`. Unknown Telegram users (`telegram.unknown_user`), notification sends, artifact sends, media ingest/cleanup and config changes are not persisted to `audit_logs` either. Approval/question creation/decision/expiry and startup revocation ARE persisted (`security/approvals.py`, `security/questions.py`, `lifecycle.py::_audit_startup_revocation`). | `architecture-engineer` (lifecycle wiring + audit sink adapter), `unsloth-integration-engineer` (gateway server/runtime hook), with `telegram-engineer`/`media-engineer` for their events. Wire every listed event to a transactional `audit_logs` append with ids/digests only; add an integration test that one `notify_user` and one wrong-token request each create exactly one row. |
-| **P8-2-B2** | Medium-High (audit retention, SR-33/TM-92) | Tier-2 daily JSONL export is not implemented: `logs/audit-YYYY-MM-DD.jsonl`, daily rotation with `fsync`, ≥ 30 d retention (`security.audit_retention_days`), owner-only ACL, startup writability check, and `AuditHealth` are described in `SECURITY.md` §9.1 and `INTERFACES.md` §4.8.4 but absent from `src/` (storage `pending_export`/`mark_exported` and the one-way marker exist and are tested; the exporter/health does not). DB `audit_logs` is append-only via triggers and permanent for the DB lifetime, so no committed decision is lost. | `security-engineer` (implement the exporter/`AuditSink` health in `security/audit.py`), `architecture-engineer` (wire it into startup/shutdown and health). Add rotation/fsync/retention tests and a health-degraded path that never fails an already-made decision (Q-4.4). |
+| **P8-2-B1 — CLOSED (2026-12-15)** | High (audit completeness, SR-32/TM-92) | The composition root constructed `GatewayServer` without an audit sink (`lifecycle.py::_start_gateway`), so `GatewayRuntime._audit` was `None`; `gateway.call.audited` reached nothing (`gateway_tools.py::_emit`) and `gateway.auth_failed`/`gateway.token_rotated` reached only WARNING/INFO logs (`gateway_server.py::_audit_hook`). Unknown Telegram users (`telegram.unknown_user`), notification sends, artifact sends, media ingest/cleanup were not persisted to `audit_logs`; approval/question lifecycle and startup revocation were. | Closed: `mcp/gateway_server.py` forwards auth/rotation/revocation to the injected sink; `lifecycle.py::_GatewayAuditSink` persists gateway, Telegram and media/workspace events with ids/enums/digests/sizes only; `TelegramBot`/`TelegramNotificationPort`, `FileMediaStore`/`MediaArtifactEgress`/`WorkspaceFileIngress` receive the hook. Tests: `tests/unit/mcp/test_gateway_audit.py`, `tests/unit/core/test_lifecycle.py`, `tests/unit/telegram/test_telegram_audit.py`, `tests/integration/telegram/test_audit_wiring.py`, `tests/unit/media/test_media_audit.py`, `tests/integration/media/test_media_audit_integration.py`. |
+| **P8-2-B2 — CLOSED (2026-12-15)** | Medium-High (audit retention, SR-33/TM-92) | Tier-2 daily JSONL export (`logs/audit-YYYY-MM-DD.jsonl`, daily rotation, `fsync`, ≥ 30 d retention from `security.audit_retention_days`, owner-only ACL, startup writable check, `AuditHealth`) was not implemented in `src/` (storage `pending_export`/`mark_exported` and the one-way marker existed and were tested). | Closed: `security/audit.py::AuditExporter` implements bounded batch export, rotation/fsync/retention/ACL/health; `Runtime._start_audit`/`_stop_audit` construct, start, expose and stop it (optional `audit` health component, degraded path). Tests: `tests/unit/security/test_audit_export_policy.py`, `tests/integration/security/test_audit_export.py`, `tests/unit/core/test_lifecycle.py`. |
 
 **Deferred contract note (not a blocker):** `audit_logs` has no `join_count` column
 (L-6) and no per-record `expired_reason` column; `security/audit.py` records this as
@@ -441,7 +452,7 @@ compensating controls still match the accepted wording and no control was weaken
 | AR-5 | Accepted, unchanged | `GatewayBindError` / no fallback port (`tests/e2e/mcp/test_gateway_lifecycle.py`), loopback literal validation. | Same-user process can still bind/kill the port. |
 | AR-6 | Accepted, unchanged | Per-tool/global rate limits, durable hourly card cap, pending caps, explicit `rate_limited` (`tests/e2e/mcp/test_gateway_tools.py`, `tests/e2e/journey/test_journey_closure.py`). | Attention/fatigue remains a human residual. |
 | AR-7 | Accepted, unchanged | One-window rule `terminal_at + approval_replay_window_s` (300 s default), `delivery`/`replay` flags, double-tap guards (`tests/e2e/journey/*`, `tests/integration/security/*`). | A misbehaving agent can still act twice inside the window; explicit warning text and `delivery_count`. |
-| AR-8 | Accepted, with open P8-2-B2 | DB append-only triggers and one-way marker (`tests/integration/core/test_audit_integrity.py`); id/digest-only audit row shape (`security/audit.py`). | A same-user attacker can edit local files; tier-2 rotation/retention (B2) and event wiring (B1) are open blockers, not accepted risks. |
+| AR-8 | Accepted, B1/B2 closed 2026-12-15 | DB append-only triggers and one-way marker (`tests/integration/core/test_audit_integrity.py`); id/digest-only audit row shape and tier-2 export/rotation/fsync/retention/ACL/health (`security/audit.py`, `tests/unit/security/test_audit_export_policy.py`, `tests/integration/security/test_audit_export.py`); lifecycle wiring (`tests/unit/core/test_lifecycle.py`, `tests/integration/core`). | A same-user attacker can edit local files (AR-8); the former audit blockers (B1/B2) are closed, not residual. |
 | AR-9 | Accepted, unchanged (reaffirmed 2026-12-14 for workspace files) | Secret-shape outbound scan (`mcp/text.py`, `media/egress.py`), body caps, plain text/no preview, journey scenario 8. | Telegram cloud/device retention is inherent to the transport; applies equally to files sent from workspace roots under AR-10. |
 
 AR-10 (workspace-root exfiltration without per-file approval) was recorded after
@@ -455,7 +466,7 @@ remains; **FIXED (P8-2)** = defect found and corrected in this review.
 
 | Threat IDs | Status | Evidence (code + executed tests) |
 | --- | --- | --- |
-| T-01 | CLOSED (control) / LIMITED (audit row, B1) | `telegram/access.py`, `telegram/bot.py` group-`-1` gate + double check; `tests/unit/telegram/test_access.py`, `test_bot_gate.py`, `test_token_hygiene.py` (488 telegram+media tests passed). Audit row is a redacted warning log; DB row is B1. |
+| T-01 | CLOSED | `telegram/access.py`, `telegram/bot.py` group-`-1` gate + double check; `tests/unit/telegram/test_access.py`, `test_bot_gate.py`, `test_token_hygiene.py`. `telegram/bot.py` emits `telegram.unknown_user` to the injected hook (`telegram/audit.py`), persisted by `lifecycle.py::_GatewayAuditSink` with `outcome=rejected`/`error_code=forbidden_actor` and no user id/body: `tests/unit/telegram/test_telegram_audit.py`, `tests/integration/telegram/test_audit_wiring.py`, `tests/unit/core/test_lifecycle.py`. |
 | T-02, T-03, T-04, T-05, T-06 | CLOSED | `telegram/callbacks.py`, `security/approvals.py`, guarded UPDATE; `tests/unit/telegram/test_callbacks.py` (forbidden actor/malformed/stale/unknown), `tests/integration/security/test_approval_service.py`, `tests/e2e/journey/test_journey_closure.py`. |
 | T-07 | **FIXED (P8-2)** | `ApprovalService.rehydrate`/`QuestionService.rehydrate` now expire pending rows with no committed `telegram_message_id` as `undeliverable` (`security/approvals.py`, `security/questions.py`); also `ApprovalService.revoke` skips rows expired by another reason so a racing timeout is not re-audited as `token_rotated`; regression tests `test_rehydrate_expires_a_pending_row_with_no_committed_card`, `test_rehydrate_expires_a_pending_question_with_no_committed_card`, `test_revoke_does_not_re_audit_a_row_expired_by_another_reason` (231 security tests passed). |
 | T-08 | ACCEPTED AR-2 | Dedicated token, loopback, closed six-tool set, per-call logs; `tests/e2e/mcp/test_gateway_transport.py`, `test_gateway_rotation.py` (109 e2e MCP tests passed). |
@@ -479,12 +490,12 @@ remains; **FIXED (P8-2)** = defect found and corrected in this review.
 | T-39 | CLOSED (current tree/history) | `.gitignore` covers `.env*`, `config.yaml`, `secrets/`, `*.secret`, `data/`, `logs/`, `*.db*`; working-tree + history scan: only synthetic `sk-unsloth-<synthetic-fixture>` test fixtures; no token shape in tracked files, docs, logs/, data/, config.yaml (local ignored `secrets/secrets.env` is the intended store). Human force-add remains the procedural limit. |
 | T-40 | CLOSED | Fixed error vocabulary ≤300 chars, no exception body (`errors.py`, `mcp/gateway_tools.py`); `tests/unit/core/test_errors.py`, `test_gateway_tools.py`, `test_approval_predicates.py` (no card body echoed). |
 | T-41 | CLOSED | Body policy/redaction (`monitoring/logging.py`, `monitoring/redaction.py`), audit row shape has no body (`test_audit_integrity.py`), gateway debug bodies default off; `tests/unit/monitoring` 142 passed, `test_approval_service.py`/`test_question_service.py` body-marker assertions. |
-| T-42 | **LIMITED (B2) / ACCEPTED AR-8** | DB append-only triggers, immutable content columns and one-way export marker verified (`test_audit_integrity.py`, `test_audit.py`); tier-2 JSONL export/rotation/retention is missing (P8-2-B2). Same-user file edit remains AR-8. |
+| T-42 | **CLOSED (B2 fixed 2026-12-15) / ACCEPTED AR-8** | DB append-only triggers, immutable content columns and one-way export marker verified (`test_audit_integrity.py`, `test_audit.py`); tier-2 JSONL exporter with bounded batches, daily UTC rotation, `fsync`, >=30 d retention, owner-only ACL, path-free `AuditHealth` and degraded start implemented (`security/audit.py`) and wired into `Runtime` startup/shutdown/rollback (`lifecycle.py`); tests `tests/unit/security/test_audit_export_policy.py`, `tests/integration/security/test_audit_export.py`, `tests/unit/core/test_lifecycle.py`. Same-user file edit remains AR-8. |
 | T-43 | ACCEPTED AR-2/AR-3 | Gateway is a bounded six-tool capability, no execution/path/model/training control; `catalog.py`, `gateway_tools.py`, `tests/e2e/mcp/test_gateway_tools.py`. |
 | T-44 | CLOSED | Release-gate scans: G-3 no shell/eval in `security`/`mcp`; G-4 `TOOL_NAMES` exactly 6; no new tool/ADR. |
 | T-45 | LIMITED (AR-1, ops) | Backup excludes `secrets/` and docs state no sync (`OPERATIONS.md`); directory ACLs are P8-4 ops; secret-file ACL tested. Offline/backup access remains AR-1. |
 | T-46 | ACCEPTED AR-9 | Outbound secret scan/caps/plain text, no file contents in cards; `mcp/text.py`, journey scenario 8. |
-| TM-76…TM-91 (requested suite) | CLOSED except TM-92 | Card budget/fingerprint (TM-76/77), secret scan (TM-78), one-window (TM-79), session tolerance (TM-80), revocation + wake (TM-81/89; `test_journey_closure.py`, `test_rotation_closure.py`), discovery exemption (TM-82), card cap (TM-83), loopback/mapped peer (TM-84), zero-discovery-I/O (TM-85), sentinel neutralisation (TM-86), crash-unsent-card (TM-87 fixed P8-2), descriptor/hash (TM-88), unknown Telegram user (TM-90), callback binding (TM-91) — evidence in `tests/e2e/*`, `tests/unit/security/*`, `tests/integration/security/*`, `tests/unit/telegram/*`, `tests/unit/media/*`. **TM-92 (audit completeness)** remains **OPEN** pending P8-2-B1/B2. |
+| TM-76…TM-92 (requested suite) | CLOSED | Card budget/fingerprint (TM-76/77), secret scan (TM-78), one-window (TM-79), session tolerance (TM-80), revocation + wake (TM-81/89; `test_journey_closure.py`, `test_rotation_closure.py`), discovery exemption (TM-82), card cap (TM-83), loopback/mapped peer (TM-84), zero-discovery-I/O (TM-85), sentinel neutralisation (TM-86), crash-unsent-card (TM-87 fixed P8-2), descriptor/hash (TM-88), unknown Telegram user (TM-90), callback binding (TM-91) — evidence in `tests/e2e/*`, `tests/unit/security/*`, `tests/integration/security/*`, `tests/unit/telegram/*`, `tests/unit/media/*`. **TM-92 (audit completeness)** is **CLOSED (2026-12-15)**: gateway auth/call/rotation/revocation, Telegram unknown-user/notification, media ingest/sweep/egress and workspace-ingest rows persisted with ids/enums/digests only, helper/sink failures swallowed with logged counters, tier-2 export/rotation/fsync/retention/ACL/health wired — §12.6. |
 | MT-01…MT-18 (media) | CLOSED (as designed) | `tests/unit/media` + `tests/integration/media` in the 488 passed telegram+media run; ZIP inspection is central-directory metadata only (never extracts), FFmpeg/exec path absent. |
 
 ### 12.4 Notes and assumptions still open
@@ -523,6 +534,123 @@ that misreport link counts (plus network/mapped filesystems, Windows 8.3 short
 names/case aliases and concurrent modification after open, where hash/size
 describe the bytes actually read) remain residual. ADR-004 and `INTERFACES.md`
 v1.1 status is **unchanged** (still Proposed) — C5 is documentation acceptance
-only. C1/C2 are applied under P7-7d; **C3/C4/C6 remain binding before
-`send_workspace_file` is enabled (P7-8/P7-9)** and are tracked conditions, not
-accepted risks.
+only. C1/C2 are applied under P7-7d; C4 audit wiring is satisfied by the P8-2-B1
+closure (§12.6); C3/C6 remain tracked conditions, not accepted risks.
+
+### 12.6 P8-2 closure — B1/B2 verification (2026-12-15)
+
+**Verdict: PASS — P8-2-B1 and P8-2-B2 CLOSED; no audit blocker remains.**
+Reviewed against the implementation commits and executed tests; no source or test
+was modified by this review.
+
+**P8-2-B1 — audit-event wiring (CLOSED).**
+
+- **Gateway:** `mcp/gateway_server.py::_audit_hook` forwards
+  `gateway.auth_ok|auth_failed|token_rotated|token_revoked` to the injected sink;
+  `GatewayRuntime.attach_audit` + `_emit` deliver `gateway.call.audited`;
+  `lifecycle.py::_start_gateway` passes `audit=audit_sink` to `GatewayServer`.
+  Fields are `token_id`/`old_token_id`/`new_token_id` hashes, enums, tool name,
+  `args_digest`, latency, ids (`approval_id`, `question_id`, `notification_id`,
+  `artifact_id`, `send_id`), `sha256` and `size_bytes` — never a raw token, body or
+  path; a raising sink is swallowed (`tests/unit/mcp/test_gateway_audit.py`).
+- **Lifecycle sink:** `lifecycle.py::_GatewayAuditSink` maps the gateway events,
+  `telegram.unknown_user`, `telegram.notification.delivered|queued|failed`,
+  `media.ingested`, `media.ingest_failed`, `media.swept` and
+  `media.egress.delivered|queued|failed` to `AuditRecord` rows through a bounded
+  queue (256) and named `gateway-audit-sink` worker. `_safe_audit_field` rejects
+  `/`, `\`, whitespace and control characters, enforces id/enum shape and drops any
+  value the configured `Redactor` would mask; `_digest` requires 64-hex SHA-256;
+  `size_bytes` is bounded. No path, filename, caption, body, chat/user id or token
+  is mapped. `GatewayServer`, `TelegramBot`, `TelegramNotificationPort` receive the
+  sink at construction; `FileMediaStore.audit_hook` is attached after `_start_audit`
+  and detached on stop/rollback; `MediaArtifactEgress` receives it at construction.
+  Hook mapping/enqueue/append failures and queue saturation are logged with event
+  name/error class/counters only (`audit.gateway_map_failed`,
+  `audit.gateway_dropped`, `audit.gateway_append_failed`) and never break auth, a
+  tool call, routing, sending, ingest or sweep; tier-1 approval/question audit
+  appends still raise `AuditAppendError` (fail closed). Evidence:
+  `tests/unit/core/test_lifecycle.py` (gateway auth/call/rotation/revocation rows,
+  artifact ids/digest/size, Telegram and media rows, failing hook/mapping failure,
+  redacted fields, rollout/hook detach), `tests/integration/telegram/test_audit_wiring.py`,
+  `tests/unit/telegram/test_telegram_audit.py`, `tests/unit/media/test_media_audit.py`,
+  `tests/integration/media/test_media_audit_integration.py`.
+- **Telegram:** `telegram/audit.py::emit_audit` swallows hook failures and
+  propagates `CancelledError`; `bot.py` emits `telegram.unknown_user` with
+  `outcome=rejected`, `error_code=forbidden_actor` (no user id, throttle preserved);
+  `notifier.py` emits delivered/queued/failed (including outbox final outcomes and
+  `aclose` drops) with `notification_id`/`status`/`error_code`/`outcome` and no
+  message text or chat id.
+- **Media:** `media/audit.py::emit_media_audit` swallows hook failures;
+  `store.py` emits `media.ingested` (artifact/sha256/size/detected_mime/direction)
+  and `media.ingest_failed` (error_code/direction); `sweep` emits `media.swept`
+  (counts/outcome; lifecycle deliberately maps only outcome because the frozen row
+  has no count columns); `egress.py` emits `media.egress.*` with
+  `send_id`/validated `artifact_id`/status/error_code/size_bytes/sha256 and never
+  caption/path; malformed/path-shaped requested artifact ids are never copied;
+  `workspace.py` emits `media.ingest_failed` with error_code/direction only on the
+  pre-store failure path and no path or filename.
+- **Config-change audit:** no runtime hot-reload path exists — `reload_settings` is
+  defined but never called and `ConfigReloaded` has no producer (grep over `src/`);
+  `config.reloaded` is **not applicable**, not a blocker. Adding a reload path must
+  wire that row (`lifecycle.py` docstring and `SECURITY.md` §9.1).
+
+**P8-2-B2 — tier-2 export/rotation/retention/ACL/health (CLOSED).**
+
+- `security/audit.py::AuditExporter`: reads `pending_export` oldest first
+  (`ts_ms`, `audit_id`) in bounded `security.audit_export_batch` batches; writes one
+  deterministic compact JSON object per frozen §4.8.4 field, redacted through the
+  configured `Redactor`; moves the one-way `exported_at` marker only after write +
+  flush/`fsync`; rescans retained files and skips existing `audit_id`s so a marker
+  failure/restart is idempotent; trims an incomplete trailing line; rotates by UTC
+  date, `fsync` on rotate/close (`security.audit_fsync_on_rotate` default true);
+  retention floor 30 d (`security.audit_retention_days`) unlinks only whole
+  canonical `audit-YYYY-MM-DD.jsonl` files older than the window (never current,
+  future, symlink or unrelated names); owner-only directory/file (POSIX 0700/0600,
+  Windows protected DACL via the secret-file ACL helper); startup on an
+  unwritable/unsafe dir degrades `AuditHealth` with path-free reason codes
+  (`audit_dir_unwritable`, `audit_acl_invalid`, `audit_export_failed`,
+  `audit_retention_failed`) and never raises; `health()` is cached with no I/O and
+  carries counts/timestamp/reason only; background task with bounded retry; tier-1
+  `append` does no file I/O and propagates `AuditAppendError`. Evidence:
+  `tests/unit/security/test_audit_export_policy.py`,
+  `tests/integration/security/test_audit_export.py` (batch/order/backlog, rotation/
+  fsync, retention, ACL/tamper/symlink, unwritable degradation/recovery, idempotent
+  rerun/marker recovery, partial-tail repair, no path/body/secret in health/file,
+  stop flush/no orphan task).
+- **Lifecycle wiring:** `Runtime._start_audit` constructs `AuditExporter` with the
+  configured redactor and starts it after events and before startup-revocation
+  audit/Telegram/gateway; `Runtime.audit_exporter`/`audit_health` expose state;
+  optional `audit` health component is registered `required=False`; `_stop_audit`
+  drains the sink, flushes/fsyncs/closes the exporter after bus drain and before
+  storage close (and on startup rollback). Evidence: `tests/unit/core/test_lifecycle.py`
+  (`test_audit_exporter_starts_health_reports_and_stops_cleanly`,
+  `test_an_unwritable_audit_dir_degrades_and_never_blocks_readiness`,
+  `test_audit_tier2_export_uses_the_configured_redactor`,
+  `test_audit_stops_after_bus_drain_and_before_storage_close_with_final_flush`,
+  `test_audit_exporter_and_sink_stop_on_startup_rollback`).
+
+**Executed verification (working tree at commit `e1a1eef` + docs edits only):**
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/unit/security tests/integration/security tests/unit/core/test_lifecycle.py tests/integration/core -q
+# 437 passed, 3 skipped (POSIX-only ACL tests) in 60.16s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/core -q
+# 679 passed in 39.17s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/mcp tests/integration/mcp -q
+# 303 passed in 11.50s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/telegram tests/integration/telegram tests/unit/media tests/integration/media -q
+# 538 passed in 37.40s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/mcp/test_gateway_audit.py tests/unit/telegram/test_telegram_audit.py tests/integration/telegram/test_audit_wiring.py tests/unit/media/test_media_audit.py tests/integration/media/test_media_audit_integration.py -q
+# 29 passed in 3.57s
+```
+
+**Secret scan:** regex scan (`urg_…`, `sk-unsloth-…`, `<bot_id>:<secret>`,
+private-key block, long `Bearer`) over all tracked + untracked non-ignored working
+tree files: **0 matches** (after docs edits re-verified, 0 matches). No real
+credential was read, printed or written. Remaining non-blocking notes from §12.4
+and P8-2-N1/N2 (contract gap, ASGI scope hardening) and U-1 (owner-run `_meta.ui`
+verification) are unchanged and are **not** audit blockers.

@@ -268,3 +268,112 @@ No file outside the owned paths was edited. No commit was made.
 - **Sign-off is blocked** by P8-2-B1 and P8-2-B2 (owners and required changes in
   section 6). Once they are implemented, wired and tested, TM-92 and SR-32/SR-33 can
   be marked closed and P8-2 accepted unconditionally.
+
+## 9. Blocker closure — P8-2-B1 and P8-2-B2 CLOSED (2026-12-15)
+
+- Task: P8-2 closure verification, owner `security-engineer`
+- Date: 2026-12-15
+- Scope: verify the implemented audit wiring and tier-2 export against the B1/B2
+  definitions in sections 1/6 and update the owned docs (`docs/SECURITY.md`,
+  `docs/THREAT_MODEL.md`, this file). No source, test or other doc was edited.
+- **Verdict: PASS — P8-2-B1 CLOSED, P8-2-B2 CLOSED; no audit blocker remains.**
+  TM-92, SR-32 and SR-33 are closed. AR-1…AR-10 are unchanged; no accepted risk was
+  weakened.
+
+### 9.1 P8-2-B1 closure evidence (event wiring)
+
+Implemented across `f38e2b5` (gateway hook), `dca2f04` (lifecycle sink + exporter
+wiring), `fe03a11` (artifact ids/digests), `59fd3cf` (Telegram hooks), `207ea86`
+(media/workspace hooks) and `5992348` (Telegram/media hook wiring). Read against
+current tree at commit `e1a1eef`.
+
+| Producer | Event(s) -> `audit_logs` | Verified code path | Verified tests |
+| --- | --- | --- | --- |
+| Gateway auth/rotation/revocation | `gateway.auth_failed`, `gateway.token_rotated`, `gateway.token_revoked` (`gateway.auth_ok` log-only, not persisted by design) | `mcp/gateway_server.py::_audit_hook` forwards to injected sink; `GatewayTokenAuthority` audit callable; `lifecycle.py::_start_gateway` passes `audit=audit_sink` | `tests/unit/mcp/test_gateway_audit.py`; `tests/unit/core/test_lifecycle.py::test_gateway_audit_hook_persists_auth_call_rotation_and_revocation_rows` |
+| Gateway tool calls | `gateway.call.audited` (tool, token_id, outcome, error_code, args_digest, latency, approval/question/notification/artifact/send ids, sha256, size_bytes) | `mcp/gateway_tools.py` `_emit`; `GatewayRuntime.attach_audit`; `lifecycle.py::_GatewayAuditSink` | `test_gateway_audit.py`; `test_lifecycle.py::test_gateway_audit_hook_persists_artifact_ids_digest_and_size` |
+| Telegram unknown user | `telegram.unknown_user` (`outcome=rejected`, `error_code=forbidden_actor`; no user id, throttle preserved) | `telegram/audit.py::emit_audit`; `telegram/bot.py` gate; `lifecycle.py::_start_telegram` passes `audit=`; `TelegramNotificationPort` audit | `tests/unit/telegram/test_telegram_audit.py`, `tests/integration/telegram/test_audit_wiring.py`, `test_lifecycle.py` Telegram row test |
+| Telegram notifications | `telegram.notification.delivered|queued|failed` (notification_id/status/error_code/outcome; outbox final outcomes and `aclose` drops; no body/chat id) | `telegram/notifier.py::_audit_outcome`; `lifecycle.py::_ensure_notification_port(audit=...)` | same Telegram tests; `test_lifecycle.py` Telegram row test |
+| Media store/ingest/workspace | `media.ingested` (artifact/sha256/size/detected_mime/direction), `media.ingest_failed` (error_code/direction; workspace pre-store failure too, no path/filename) | `media/audit.py::emit_media_audit`; `media/store.py`; `media/workspace.py`; `lifecycle.py::_attach_media_audit_hook` (late attach after `_start_audit`, detached on stop/rollback) | `tests/unit/media/test_media_audit.py`, `tests/integration/media/test_media_audit_integration.py`, `test_lifecycle.py` media rows test |
+| Media sweep/egress | `media.swept` (outcome only; counts omitted with note because frozen row has no count columns), `media.egress.delivered|queued|failed` (send_id, validated artifact_id, status, error_code, size_bytes, sha256; no caption/path) | `media/store.py::sweep`; `media/egress.py::_emit_egress_audit`; `lifecycle.py::_ensure_media_egress(audit=...)` | same media tests; `test_lifecycle.py` mapping/sanitisation test |
+| Config change | `config.reloaded` — **not applicable** | No hot-reload path exists: `config.reload_settings` is defined but never called; `ConfigReloaded` has no producer; documented in `lifecycle.py` docstring and `SECURITY.md` §9.1. Adding a reload path must wire that row. | `grep` over `src/` (no producer); documented, not a blocker |
+
+Sanitisation/failure policy verified: `_safe_audit_field` rejects `/`, `\`, whitespace
+and control chars, enforces id/enum shape and drops values the configured redactor
+would mask; `_digest` requires 64-hex SHA-256; `size_bytes` bounded; unknown field
+keys never copied. Hook/mapping/enqueue/append failures and queue saturation log only
+event name/error class/counters (`audit.gateway_map_failed`, `audit.gateway_dropped`,
+`audit.gateway_append_failed`) and never break auth/tool/Telegram/media operations;
+tier-1 approval/question audit appends still raise `AuditAppendError` (fail closed).
+Tests assert no path/filename/caption/body/user id/chat id/raw token in rows, JSONL
+export or logs, and failing hooks are swallowed (except `CancelledError`).
+
+### 9.2 P8-2-B2 closure evidence (tier-2 export, rotation, retention, ACL, health)
+
+Implemented in `2efe8bc` (`security/audit.py::AuditExporter` + tests) and wired in
+`dca2f04`/`5992348` (`Runtime._start_audit`/`_stop_audit`, health).
+
+- Bounded export: `pending_export` oldest first (`ts_ms`, `audit_id`), batch
+  `security.audit_export_batch`, max batches per flush, deterministic compact JSON
+  per frozen §4.8.4 field through the configured `Redactor`; marker `exported_at`
+  moved only after write + flush/`fsync`; idempotent rescan skip of existing
+  `audit_id`s; partial trailing line trimmed; no file I/O on tier-1 `append`.
+- Rotation/fsync: daily UTC file `audit-YYYY-MM-DD.jsonl`; old handle flushed/
+  `fsync`-ed and closed on date change or stop (`security.audit_fsync_on_rotate`
+  default true).
+- Retention: `security.audit_retention_days` floor 30; unlinks only whole canonical
+  `audit-YYYY-MM-DD.jsonl` files older than the window; never today's/future files,
+  symlinks or unrelated names.
+- ACL: owner-only directory/file (POSIX 0700/0600, Windows protected DACL via the
+  secret-file ACL helper) verified after creation; existing bad ACL/symlink refused.
+- Health/degradation: unwritable/unsafe dir -> `degraded` + path-free reason code
+  (`audit_dir_unwritable`, `audit_acl_invalid`, `audit_export_failed`,
+  `audit_retention_failed`), never raises; `health()` cached, no I/O, counts/UTC
+  timestamp/reason only; pending rows remain in `audit_logs` (Q-4.4). `Runtime`
+  exposes `audit_exporter`/`audit_health`, registers optional `audit` component
+  (`required=False`), stops sink after bus drain then exporter flush/fsync/close
+  before storage close (and on rollback).
+- Tests: `tests/unit/security/test_audit_export_policy.py` (name/parse/retention/
+  serialization/redaction), `tests/integration/security/test_audit_export.py`
+  (batch/order/backlog, rotation/fsync, retention, ACL/tamper/symlink, unwritable
+  recovery, idempotent rerun/marker recovery/restart, partial tail, tier-1 append
+  failure, no path/body/secret in health/file, stop flush + no orphan task),
+  `tests/unit/core/test_lifecycle.py` (start/health/stop, unwritable degrade,
+  configured redactor, stop order/final flush, rollback).
+
+### 9.3 Commands and results
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/unit/security tests/integration/security tests/unit/core/test_lifecycle.py tests/integration/core -q
+# 437 passed, 3 skipped (POSIX-only ACL tests) in 60.16s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/core -q
+# 679 passed in 39.17s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/mcp tests/integration/mcp -q
+# 303 passed in 11.50s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/telegram tests/integration/telegram tests/unit/media tests/integration/media -q
+# 538 passed in 37.40s
+
+.\.venv\Scripts\python.exe -m pytest tests/unit/mcp/test_gateway_audit.py tests/unit/telegram/test_telegram_audit.py tests/integration/telegram/test_audit_wiring.py tests/unit/media/test_media_audit.py tests/integration/media/test_media_audit_integration.py -q
+# 29 passed in 3.57s
+```
+
+Secret scan (working tree, tracked + untracked non-ignored; patterns `urg_…`,
+`sk-unsloth-…`, `<bot_id>:<secret>`, private-key block, long `Bearer`):
+**0 matches** (re-run after docs edits: 0 matches). No real credential was read,
+printed or written.
+
+### 9.4 Docs updated in this closure
+
+- `docs/SECURITY.md` (v1.5): §9.1 P8-2 status now records B1/B2 CLOSED with
+  evidence pointers and the `config.reloaded` not-applicable note; MC-21 C4
+  reference updated; changelog row.
+- `docs/THREAT_MODEL.md` (v1.2): header status closed; §12 verdict PASS; §12.1
+  blockers marked CLOSED with resolution; AR-8 and T-01/T-42/TM-92 updated to
+  CLOSED with evidence; new §12.6 closure evidence and commands; §12.5 C4 note
+  updated; changelog row.
+- `docs/progress/P8-2_SECURITY_REVIEW.md`: this appended section 9.
+
+No source or test file was changed. No commit was made. The remaining non-blocking
+notes from §12.4/P8-2-N1/N2 and U-1 are unchanged and are not audit blockers.

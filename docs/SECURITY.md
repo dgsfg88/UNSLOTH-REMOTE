@@ -1,6 +1,6 @@
 # Security — Operational Rules and Mandatory Controls
 
-Version: **v1.4** · Date: **2026-12-14** · Owner: `security-engineer` (tasks **P1-7**, **P8-2**, **P7-7d**)
+Version: **v1.5** · Date: **2026-12-15** · Owner: `security-engineer` (tasks **P1-7**, **P8-2**, **P7-7d**)
 Status: normative for **P2–P8**. Analysis and rationale: `docs/THREAT_MODEL.md`
 (asset IDs `A-n`, threat IDs `T-nn`, accepted risks `AR-n`, requirements `SR-nn`).
 
@@ -810,8 +810,8 @@ file bytes. The recipient is always the owner's private chat (SR-30, SR-41).
 6. No path leakage: the raw path and original filename never enter SQLite, logs,
    events, audit rows, tool results or errors. Audit carries only `args_digest`
    (SHA-256 of canonical args), optional `artifact_id`, `sha256`, `size_bytes`
-   and outcome (C4; the audit row is mandatory before the tool is enabled and
-   depends on the P8-2-B1 audit-wiring fix).
+   and outcome (C4 satisfied by the gateway/media audit wiring; P8-2-B1 closed
+   2026-12-15 — §9.1).
 7. Failure before ingestion leaves no stored artifact; a post-ingest egress
    failure returns the `artifact_id` so the caller can retry via `send_file`
    without touching the workspace again.
@@ -911,13 +911,35 @@ POSIX mode); a failure degrades `AuditHealth` with a path-free reason code
 (Q-4.4). `AuditHealth` is cached (no I/O on `health()`), carries only counts, a UTC
 timestamp and the reason code — no path, body or secret — and the exporter runs as a
 bounded background task with bounded retry; tier-1 `append` does no file I/O.
-**Still open (not accepted residual risks):** (P8-2-B1) the gateway/tool/auth and other
-non-approval audit events are not wired to `audit_logs` (lifecycle constructs
-`GatewayServer` without an audit sink; `gateway.call.audited`/`gateway.auth_failed`
-only reach logs), and (P8-2-B2 wiring) `Runtime` does not yet start/stop
-`AuditExporter` nor pass it as the `AuditSink`; that lifecycle seam is reported to the
-orchestrator/architecture owner. Evidence and owners are in
-`docs/progress/P8-2_SECURITY_REVIEW.md` and `docs/THREAT_MODEL.md` §12.
+**Closed (2026-12-15, P8-2 closure).** Both P8-2 audit blockers are implemented,
+wired and tested — **no audit blocker remains**. **B1 (event wiring):**
+`_GatewayAuditSink` in `lifecycle.py` is the single synchronous hook passed to
+`GatewayServer` (`gateway.call.audited`, `gateway.auth_failed`,
+`gateway.token_rotated`, `gateway.token_revoked`), `TelegramBot`/`TelegramNotificationPort`
+(`telegram.unknown_user`, `telegram.notification.delivered|queued|failed`) and
+`FileMediaStore`/`MediaArtifactEgress`/`WorkspaceFileIngress` (`media.ingested`,
+`media.ingest_failed`, `media.swept`, `media.egress.delivered|queued|failed`). The
+adapter maps ids, enums, digests and bounded sizes only — never a path, filename,
+caption, message body, user/chat id or raw token (a field matching the configured
+redactor or containing `/`, `\`, whitespace or control chars is dropped) — through a
+bounded queue and the named `gateway-audit-sink` worker. When a gateway/Telegram/media
+hook fails, maps badly or saturates the queue it logs counters/event-name only
+(`audit.gateway_map_failed`, `audit.gateway_dropped`, `audit.gateway_append_failed`)
+and never breaks auth, a tool call, routing, sending, ingest or sweep; tier-1
+approval/question audit appends still fail the operation closed (`AuditAppendError`).
+**B2 (tier-2 export wiring):** `Runtime._start_audit` constructs `AuditExporter` with
+the configured `Redactor` (four secrets plus extra patterns) and starts it after the
+event bus and before startup-revocation audit, Telegram or the gateway; `Runtime`
+exposes `audit_exporter`/`audit_health`, registers the optional `audit` health
+component (`required=False`, path-free `degraded`/reason code on unwritable/unsafe
+dir, never readiness-blocking) and stops the sink after bus drain, then flushes/
+fsyncs/closes the exporter before storage closes (also on startup rollback). The
+sweeper/egress/store hooks are detached on stop/rollback.
+**Config-change audit (not applicable):** there is no runtime hot-reload path —
+`config.reload_settings` is defined but never called and `ConfigReloaded` has no
+producer — so `config.reloaded` is **not applicable**, not a blocker; adding a reload
+path later must wire that row. Evidence, commands and results are in
+`docs/progress/P8-2_SECURITY_REVIEW.md` §9 and `docs/THREAT_MODEL.md` §12.6.
 
 ### 9.2 Application logs
 
@@ -1097,6 +1119,7 @@ requires a change note in `docs/THREAT_MODEL.md` and orchestrator acceptance.
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
+| 2026-12-15 | v1.5 | P8-2 closure: §9.1 records **P8-2-B1 and P8-2-B2 CLOSED** — gateway auth/call/rotation/revocation, Telegram unknown-user/notification, media ingest/sweep/egress and workspace-ingest rows are persisted to `audit_logs` with ids/enums/digests/sizes only through the lifecycle sink; `AuditExporter` is wired into `Runtime` (start after events, optional `audit` health, drain/stop before storage close, configured redactor); failure policy documented/tested; `config.reloaded` has no producer (not applicable, not a blocker). MC-21 C4 reference updated. Evidence: `docs/progress/P8-2_SECURITY_REVIEW.md` §9, `docs/THREAT_MODEL.md` §12.6. | `security-engineer` |
 | 2026-12-14 | v1.4 | P7-7d C5: added MC-21 workspace file ingress (ADR-004, read-only) — narrow-root policy, root guardrails, containment pipeline, audit without path, shared 10/min limit, hardlink wording (`st_nlink > 1` rejected; filesystems misreporting link counts, network/mapped filesystems, 8.3 short names/case aliases and concurrent write after open are the residuals), and the accepted residual AR-10 (any file under a configured root can be sent to owner Telegram without per-file approval; Telegram cloud retention under AR-9, explicitly reaffirmed accepted). Corrected MC-05 hardlink wording. No control weakened; ADR-004/INTERFACES status unchanged (documentation acceptance only). | `security-engineer` |
 | 2026-12-14 | v1.3 | P8-2a/P8-2: §9.2 records the third-party logging guard (`httpx`, `httpcore`, `telegram`, `telegram.ext`, `urllib3`: no propagation, `WARNING` floor, redacted handlers/`NullHandler`, idempotent setup and close that restores state) after the live-start URL/token log incident (fix `71db758`); §9.1 records the P8-2 review status: tier-1 append-only `audit_logs` implemented, audit-event wiring (P8-2-B1) and tier-2 JSONL export/rotation/retention (P8-2-B2) open blockers, not accepted risks; no control weakened. Evidence: `docs/progress/P8-2_SECURITY_REVIEW.md`, `docs/THREAT_MODEL.md` §12. | `security-engineer` |
 | 2026-12-12 | v1.2 | P2-1b: §1.1 records the implemented secret-file controls — owner-only ACL on Windows (SYSTEM/Administrators/owner plus owner-resolved `CREATOR OWNER`/`OWNER RIGHTS`; any other SID, NULL DACL, unmodelled ACE type or unreadable ACL → `config_secret_file_permissions`), the `GetExplicitEntriesFromAclW` inherited-ACE finding and raw-ACE walk, POSIX `mode & 0o077 == 0` plus owner check, symlink/`O_NOFOLLOW`/fd-identity/path-containment checks, SHA-256 + `hmac.compare_digest` distinctness including env-vs-file and previous-vs-current, file-only ACL scope, and the accepted risks (TOCTOU window, no `getfacl`/SELinux/AppArmor check, values as `str` in process memory, digests never exposed). No control weakened. | `security-engineer` |
