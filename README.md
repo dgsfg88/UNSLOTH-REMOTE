@@ -8,15 +8,21 @@ MCP). It runs on a personal Windows or Linux PC and uses Telegram long polling, 
 no inbound public port is required. In the MCP-first design, Studio agents call our
 loopback MCP gateway to notify, ask and request approval on Telegram.
 
-> **Status.** Phase 1 (analysis/contracts) and Phase 2 (core platform) are complete
-> and accepted. Phase 3 has the Telegram transport, command registry and bot
-> lifecycle wired; Phase 4 (Studio bridge + upstream MCP gateway) is in progress.
-> The install path documented here is a **skeleton**: configuration, virtual
-> environment, secrets and first start work today; the Studio-facing gateway,
-> approvals and media are implemented across Phases 4, 5 and 7, and day-2
-> operations scripts (update, health check, backup/restore, token rotation,
-> autostart, uninstall) are documented in `docs/OPERATIONS.md`. No release claim
-> is made.
+> **Status — `0.1.0a0` (2026-12-15, local pre-release).** The upstream loopback
+> MCP gateway exposes seven tools (`notify_user`, `request_approval`,
+> `wait_for_approval`, `ask_user`, `send_file`, `get_status`,
+> `send_workspace_file`), wired with storage-backed approvals/questions,
+> notifications, media egress, tier-1/tier-2 audit, Studio health and Telegram
+> commands including `/chat`. Windows/Linux install, update, health, backup/
+> restore, gateway-token rotation, autostart and uninstall scripts are in
+> `scripts/` and [`docs/OPERATIONS.md`](docs/OPERATIONS.md). The final full gate
+> on commit `e1a1eef` (2026-12-15) is green: **2836 passed, 3 skipped**, ruff,
+> format and mypy clean; coverage is **91 %** from the P8-1 baseline (no new
+> coverage run at the final gate). See
+> [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md) and
+> [`docs/ACCEPTANCE_REPORT.md`](docs/ACCEPTANCE_REPORT.md) for live evidence,
+> limitations and the acceptance mapping. Everything is local; no push to a
+> remote has been made.
 
 ## How it works
 
@@ -32,6 +38,9 @@ Telegram  <-- outbound long polling --  unsloth-remote
   public bind exists, and configuration validation refuses one.
 - **Two separate paths.** Phone-initiated chat uses Studio's REST/OpenAI-compatible
   API; the MCP gateway is for notifications, questions and approvals, never chat.
+- **Seven gateway tools.** `notify_user`, `request_approval`, `wait_for_approval`,
+  `ask_user`, `send_file`, `get_status` and `send_workspace_file` (bounded to
+  owner-configured `media.workspace_roots`).
 
 ## Quick start
 
@@ -60,8 +69,10 @@ $EDITOR config.yaml              # fill telegram.owner_user_id / owner_chat_id
 ./.venv/bin/unsloth-remote                      # dev fallback: ./.venv/bin/python -m unsloth_remote.main
 ```
 
-Then message the bot from your account: `/start`, `/help`, `/status`, `/settings`.
-Everyone else is rejected by the allowlist. `.\.venv\Scripts\unsloth-remote.exe --version`
+Then message the bot from your account: `/start`, `/help`, `/status`, `/settings`
+and `/chat <text>` (when a Studio model is available; the phone chat path is
+tool-free). Approval and question cards arrive as inline Telegram buttons. Everyone
+else is rejected by the allowlist before routing. `.\.venv\Scripts\unsloth-remote.exe --version`
 (Linux/macOS: `./.venv/bin/unsloth-remote --version`) prints only the package
 version and does not load config or secrets.
 
@@ -101,16 +112,31 @@ is limited to `media.workspace_roots`, which defaults to the narrow
 or drive root ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §5, ADR-004). See
 [`docs/SECURITY.md`](docs/SECURITY.md).
 
-## Capabilities (target)
+## Capabilities (current)
 
-- Studio agents can notify the owner on Telegram (`notify_user`).
-- Studio agents can ask questions and request approvals, pausing until answered.
-- Studio agents can send generated artifacts to Telegram (`send_file`).
-- Telegram chat can create/continue a Studio chat through the REST API.
-- Named Studio personas (Assistant, Developer, Researcher, Monitor, Media) with
-  independent sessions.
-- Bidirectional media transport with validation, size limits and cleanup.
-- Clear degradation when Studio or MCP is unavailable.
+- Studio agents can notify the owner on Telegram (`notify_user`), with dedupe,
+  rate limits and secret-shape refusal.
+- Studio agents can ask questions (`ask_user`) and request exact-action approvals
+  (`request_approval` / `wait_for_approval`), pausing or returning `pending` with
+  an id; expiry, replay and double-tap are rejected; pending records survive
+  restarts.
+- Studio agents can send stored artifacts (`send_file`) and bounded workspace files
+  (`send_workspace_file`) to Telegram; media is validated, SHA-256 recorded and
+  audited without paths or bodies.
+- Studio agents can read a cached read-only `get_status` snapshot.
+- Telegram `/chat` creates/continues a Studio chat through the REST chat API
+  (offline tested; live owner-run not recorded). `/start`, `/help`, `/status` and
+  `/settings` are available; unauthorized users are rejected.
+- Append-only tier-1 audit in SQLite plus tier-2 daily JSONL export, rotation,
+  retention and health.
+- Clear degradation when Studio or MCP is unavailable; reconnect/backoff for the
+  Studio health loop and Telegram poller.
+- **Not implemented / deferred:** Telegram inbound file download and document/
+  audio/video extraction (P5-2, P5-4..P5-7, P5-9), named Studio personas (Phase 6),
+  model load/unload and jobs read (`P4-2b`, `P4-4`), optional downstream Studio MCP
+  client (`P4-5`), bridge tests (`P4-7`) and runtime config hot-reload (no
+  `config.reloaded` producer — restart required). See
+  [`docs/ACCEPTANCE_REPORT.md`](docs/ACCEPTANCE_REPORT.md) §5.
 
 ## Documentation
 
@@ -119,7 +145,9 @@ or drive root ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §5, ADR-004). S
 | `AGENTS.md` | Binding project rules |
 | `docs/INSTALLATION.md` | Windows/Linux install, secrets, first start, troubleshooting |
 | `docs/OPERATIONS.md` | Update, health check, backup/restore, token rotation, autostart, uninstall |
-| `docs/CONFIGURATION.md` | Key reference, precedence, loopback rules, reload |
+| `docs/CONFIGURATION.md` | Key reference, precedence, loopback rules, workspace roots, restart policy |
+| `docs/RELEASE_NOTES.md` | Version, highlights, fixes, known limits |
+| `docs/ACCEPTANCE_REPORT.md` | Current capability state, live evidence, final gate, acceptance mapping |
 | `docs/REQUIREMENTS_REVISED.md` | MCP-first scope and acceptance criteria |
 | `docs/ARCHITECTURE.md` | Component boundaries and lifecycle |
 | `docs/INTERFACES.md` | Frozen contracts (config §4.5, gateway §3) |
@@ -129,7 +157,7 @@ or drive root ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §5, ADR-004). S
 | `docs/TEAM.md` | Agent team, ownership, delegation protocol |
 | `docs/WORKPLAN.md` | Phases, tasks, dependencies, gates |
 | `docs/TASK_REGISTRY.md` | Live task state |
-| `docs/decisions/` | Accepted ADRs (HTTP integration, MCP-first gateway) |
+| `docs/decisions/` | Accepted ADRs (HTTP integration, MCP-first gateway, approval wait, workspace ingress) |
 | `docs/progress/` | Verification and milestone evidence |
 
 ## Development

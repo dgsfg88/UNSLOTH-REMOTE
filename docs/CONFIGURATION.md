@@ -278,6 +278,9 @@ Validation and behavior:
 > are happy to move to Telegram — never your home folder, a drive root, a shared
 > or system directory, or a project directory containing `.env`, `.git` or other
 > secrets. Removing a root or setting `workspace_roots: []` is the kill switch.
+> Changes require a restart (not hot-reloadable). See
+> [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §3 and
+> [`OPERATIONS.md`](OPERATIONS.md) §0.
 
 ### `security`
 
@@ -343,15 +346,24 @@ names a field or an environment variable and never contains a value.
 
 ## 7. Reload policy
 
-| Change | Effect |
+**No runtime config hot-reload path exists today.** The frozen contract defines a
+hot-reload whitelist (§4.5.5) and the helper `config.reload_settings`, but nothing in
+the runtime calls it; there is no file watcher, no `SIGHUP` handling (not portable on
+Windows) and no `/reload` Telegram command. The `config.reloaded` event has no
+producer, so no `config.reloaded` audit row is emitted. Treat every configuration
+change as **restart required** until a reload path is wired and audited.
+
+| Change | Current effect |
 | --- | --- |
-| `logging.level`, `logging.console`, `monitoring.health_interval_s`, `events.journal_ttl_s`, `media.cleanup_interval_s`, `security.rate_limits.*` | hot-reloaded snapshot; in-flight work keeps its old snapshot |
+| `logging.level`, `logging.console`, `monitoring.health_interval_s`, `events.journal_ttl_s`, `media.cleanup_interval_s`, `security.rate_limits.*` | in the intended reload whitelist, but **no runtime reload path calls it today — restart required** |
 | Gateway token / previous token | **not** a reload: use `scripts/gateway-token.ps1`/`.sh` (generation, `-KeepPrevious`/`--keep-previous`, `-DropPrevious`/`--drop-previous`), restart, and re-run `scripts/register_studio_gateway.py --register`; see `OPERATIONS.md` §4 and `SECURITY.md` §3 |
 | `telegram.owner_user_id` / `owner_chat_id` | restart (removing them is the documented kill switch) |
-| Everything else (host, port, path, database, media roots, secrets, timeouts) | restart required; a reload attempt logs a WARNING and is ignored |
+| Everything else (host, port, path, database, media roots, secrets, timeouts) | restart required |
 
-There is no file watching and no `SIGHUP` handling (not portable on Windows).
-Reload is triggered by an owner-only command and a programmatic call.
+The programmatic helper, if called in future, logs a WARNING and ignores
+restart-only keys; secrets are never hot-reloaded (use rotation). See
+[`OPERATIONS.md`](OPERATIONS.md) §8 for restart guidance and
+[`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §5 for the documented limitation.
 
 ## 8. Common mistakes
 

@@ -3,6 +3,11 @@
 Day-2 operations for a personal Windows or Linux installation: update, health
 check, backup/restore, gateway token rotation, autostart and uninstall.
 
+Release `0.1.0a0` (2026-12-15): see
+[`RELEASE_NOTES.md`](RELEASE_NOTES.md) and
+[`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) for the current capability state,
+live verification and known limits.
+
 Run every command **from the repository root** (`config.yaml`, `secrets/`,
 `data/`, `logs/` are resolved relative to the working directory). The scripts
 never print a secret value, never open an inbound port and never require
@@ -11,7 +16,12 @@ administrator/root privileges.
 On Linux/macOS make the shell scripts executable once after checkout:
 `chmod +x scripts/*.sh` (or invoke them as `bash scripts/<name>.sh`).
 
-> **Verification status (task P8-4).**
+> **Verification status (tasks P8-1/P8-2/P8-4).**
+> The final repository gate on commit `e1a1eef` (2026-12-15) is green:
+> **2836 passed, 3 skipped**, ruff check/format and mypy clean; coverage is 91 %
+> from the P8-1 baseline (no new coverage run at the final gate). See
+> [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §4.
+>
 > The scripts in `scripts/` were checked on Windows with:
 > - the PowerShell parser (`[System.Management.Automation.Language.Parser]`) on
 >   every `.ps1` file,
@@ -23,9 +33,11 @@ On Linux/macOS make the shell scripts executable once after checkout:
 >
 > **Not executed during P8-4** (requires the owner on the target host with a real
 > installation): registering the Task Scheduler task, enabling/starting the
-> systemd user unit, restarting a real service, restoring a live database, and
-> the real Telegram/Studio/MCP round trip. Follow the verification step under
-> each section after installing.
+> systemd user unit, restarting a real service, restoring a live database and
+> the live Telegram `/chat` Studio round trip. The live gateway MCP tool round
+> trip was verified by the owner on the reference installation (see
+> [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §2). Follow the verification
+> step under each section after installing.
 
 ## 0. Files and defaults
 
@@ -38,9 +50,19 @@ On Linux/macOS make the shell scripts executable once after checkout:
 | Database | `data/unsloth_remote.db` | SQLite in WAL mode |
 | Media | `data/media` | Binary files referenced by the database |
 | Logs | `logs/app.jsonl` | Structured JSON, rotated in-process |
+| Tier-2 audit | `logs/audit-YYYY-MM-DD.jsonl` | Daily JSONL export, owner-only ACL, retention `security.audit_retention_days` |
 | Ops backups | `data/backups/ops/ops-YYYYMMDD-HHMMSS/` | Under `data/` (git-ignored) |
-| Gateway listener | `127.0.0.1:8790/mcp` | Loopback only; port in `config.yaml` (`gateway.port`) |
+| Gateway listener | `127.0.0.1:8790/mcp` | Loopback only; port in `config.yaml` (`gateway.port`); exposes 7 tools |
 | Studio endpoint | `http://127.0.0.1:8888/api/health` | Public Studio health route |
+
+> **Workspace ingress warning — keep roots narrow.** `send_workspace_file` can
+> send any regular file under `media.workspace_roots` to your Telegram without a
+> per-file approval (accepted residual AR-10). The default is the narrow
+> `~/.unsloth/studio/sandbox`; configure only dedicated directories, never your
+> home folder, a drive root, or a project directory containing `.env`/`.git`.
+> Changes require a restart. Setting `workspace_roots: []` or removing a root is
+> the kill switch. Full rules and validation: [`CONFIGURATION.md`](CONFIGURATION.md)
+> §5; acceptance details: [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §3.
 
 `scripts/ops_helper.py` is a standard-library-only Python 3.11+ helper called by
 both the PowerShell and POSIX wrappers. The wrappers prefer the project's venv
@@ -504,6 +526,18 @@ perform the real uninstall when you intend to remove the installation.
   `logging.rotate_max_bytes` (default 20 MiB) and `logging.rotate_keep` (default
   10 rotated files) in `config.yaml`. No external logrotate helper is required;
   the health check counts `ERROR`/`CRITICAL` lines in the current file only.
+- Tier-1 audit rows live in the SQLite `audit_logs` table (append-only). Tier-2
+  audit is exported as daily UTC files `logs/audit-YYYY-MM-DD.jsonl` with
+  owner-only permissions, `fsync` on rotation and retention
+  `security.audit_retention_days` (minimum 30). Export health is exposed in the
+  runtime health snapshot; a failing export degrades audit health and never
+  changes an already-made decision. These files are not part of `backup.*`
+  (copy them separately if you need an off-machine audit copy). See
+  [`SECURITY.md`](SECURITY.md) §9 and [`ARCHITECTURE.md`](ARCHITECTURE.md).
+- External third-party loggers (`httpx`, `httpcore`, `telegram`, `telegram.ext`,
+  `urllib3`) are guarded so they cannot print credentials; the incident and fix
+  are recorded in [`SECURITY.md`](SECURITY.md) §9.2 and
+  [`RELEASE_NOTES.md`](RELEASE_NOTES.md).
 - On Linux the systemd user unit sends console stdout/stderr to the user journal
   (`journalctl --user -u unsloth-remote.service`), which is rotated by journald.
 - On Windows the Task Scheduler task does not redirect stdout; use
@@ -531,7 +565,9 @@ perform the real uninstall when you intend to remove the installation.
 
 - All scripts were syntax-checked and unit-tested offline on Windows; real
   service installation, restart behavior, restore against live data and the
-  real Telegram/Studio/MCP flow are owner-run verification steps.
+  live Telegram `/chat` Studio round trip are owner-run verification steps. The
+  live gateway MCP tools were verified by the owner on the reference host; see
+  [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md).
 - The health check is intentionally small (process/service, gateway port,
   Studio `/api/health`, database presence, recent log errors). It does not send
   Telegram messages or validate MCP tool discovery.
@@ -546,3 +582,11 @@ perform the real uninstall when you intend to remove the installation.
   login requires the owner to enable linger.
 - The gateway token helper never prints the token and never calls Studio; after
   rotating, update Studio with `scripts/register_studio_gateway.py --register`.
+- Runtime configuration hot-reload is not implemented (no `config.reloaded`
+  producer); restart after any `config.yaml` change except token rotation, which
+  has its own restart procedure in §4.
+- Deferred product scope (inbound Telegram media, document/audio/video
+  extraction, personas, model load/unload, jobs read, optional downstream MCP
+  client, bridge tests) is listed in [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md)
+  §5 and [`RELEASE_NOTES.md`](RELEASE_NOTES.md). No public exposure exists or is
+  planned; the repository has not been pushed to any remote.

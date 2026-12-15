@@ -13,21 +13,30 @@ Telegram  <-- outbound long polling --  unsloth-remote (this repo)
 
 ## 0. What is ready today
 
+Release `0.1.0a0` (2026-12-15, local pre-release). Verification, known limits and
+the requirement-by-requirement status are in
+[`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) and
+[`RELEASE_NOTES.md`](RELEASE_NOTES.md).
+
 | Component | State |
 | --- | --- |
 | Config, storage, events, logging, lifecycle, secret provider | implemented (Phase 2, accepted) |
-| Telegram transport: bootstrap, long polling, `/start`, `/help`, `/status`, `/settings` | implemented (P3-1, P3-1b, P3-2) |
-| Studio REST client, upstream MCP gateway, approvals, media storage/egress | implemented (Phases 4, 5 and 7); Telegram media download and some media validators/extractors are still open (P5-2, P5-4, P5-5, P5-7) |
-| Studio gateway registration | helper script and this page (§6); a real Studio chat calling a gateway tool is verified by the owner / P7-5 |
+| Telegram transport: bootstrap, long polling, `/start`, `/help`, `/status`, `/settings`, `/chat`, approval/question cards, chunking, rate limits | implemented (P3-1, P3-1b, P3-2, P3-4, P3-5, P7-3) |
+| Studio REST client, upstream MCP gateway (7 tools including `send_workspace_file`), storage-backed approvals/questions, media storage/egress, workspace ingress | implemented (Phases 4, 5 and 7, P7-7..P7-9); Telegram inbound media download and document/audio/video extraction remain deferred (P5-2, P5-4..P5-7, P5-9) |
+| Audit | tier-1 append-only SQLite `audit_logs` and tier-2 daily JSONL export/rotation/retention/health wired across gateway, Telegram, media, approvals and questions (P8-2) |
+| Studio gateway registration | helper script and this page (§6); verified live by the owner on the reference installation with all 7 tools after refresh ([`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §2) |
 | Console entry point (`unsloth-remote`) | implemented (P8-3b); `--version` prints only the package version |
 | Install/update/backup/autostart scripts | install scripts in §3; update, health check, backup/restore, gateway-token, autostart and uninstall scripts in [`OPERATIONS.md`](OPERATIONS.md) (P8-4) |
 
 So an install today gives you: a working virtual environment, a validated
 configuration, a running process, a Telegram bot that connects and answers the
-commands above, and a loopback MCP gateway that can be registered in Studio with
-the helper in §6. Day-2 operations (update, health check, backup/restore, gateway
-token rotation, Windows/Linux autostart and uninstall) are documented in
-[`OPERATIONS.md`](OPERATIONS.md). Nothing here is a release claim.
+commands above, and a loopback MCP gateway with seven tools that can be registered
+in Studio with the helper in §6. Day-2 operations (update, health check,
+backup/restore, gateway token rotation, Windows/Linux autostart and uninstall) are
+documented in [`OPERATIONS.md`](OPERATIONS.md). Live owner-run evidence exists for
+the gateway tools; real service registration, restore against live data and the
+Telegram `/chat` conversation remain owner-run verification steps (§9 and
+[`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md)).
 
 ## 1. Prerequisites
 
@@ -321,11 +330,21 @@ Notes, from the verified Studio build (`docs/MCP_TOOLS.md` §2):
    emergency revocation are in [`OPERATIONS.md`](OPERATIONS.md) §4 and
    `docs/SECURITY.md` §3.
 
-A real Studio chat discovering and calling the gateway tools
-(`mcp__<server_id>__notify_user`, etc.) is verified by the owner / **P7-5** with a
-real Studio and API key; this install page does not claim that call has been
-observed on your machine. The registration and `--refresh` helper are covered by
-offline tests with a fake Studio transport (`tests/unit/devops/`).
+On the reference owner installation the gateway was registered as external MCP
+server id `ce28143deb6644c2` at `http://127.0.0.1:8790/mcp` and discovery reported
+all **7 tools** after refresh (including `send_workspace_file`); the live owner-run
+evidence is in [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §2. Verify on your
+own installation with `--status` against your server id and confirm the tool list
+shows seven tools after `--refresh` or the Studio Refresh action. If a Studio chat
+has the old six-tool catalogue cached, reopen the chat or refresh the server tools.
+The registration and `--refresh` helper are covered by offline tests with a fake
+Studio transport (`tests/unit/devops/`).
+
+`send_workspace_file` can read any regular file under the configured
+`media.workspace_roots` (default `~/.unsloth/studio/sandbox`) without a per-file
+approval. Keep roots narrow and dedicated; the full warning and validation rules
+are in [`CONFIGURATION.md`](CONFIGURATION.md) §5 and
+[`OPERATIONS.md`](OPERATIONS.md) §0.
 
 ## 7. First start
 
@@ -367,8 +386,9 @@ unrecognized command-line argument (usage is printed; only `--version` is
 accepted), `130` interrupted with `Ctrl+C` before a clean shutdown. The wrapper
 never prints secrets or configuration.
 
-From Telegram, as the owner: `/start`, `/help`, `/status`, `/settings`. Any other
-sender is rejected by the allowlist before routing.
+From Telegram, as the owner: `/start`, `/help`, `/status`, `/settings` and
+`/chat <text>` (the phone chat path is tool-free and needs a running Studio model).
+Any other sender is rejected by the allowlist before routing.
 
 Day-2 operations are in [`OPERATIONS.md`](OPERATIONS.md): autostart (Windows Task
 Scheduler / Linux systemd user unit, no admin/root), update, health check,
@@ -435,7 +455,11 @@ curl -fsS http://127.0.0.1:8888/api/health
   those scripts are in `scripts/` and documented in
   [`OPERATIONS.md`](OPERATIONS.md) §1–§4.
 - There is no external log-rotation helper: `logs/app.jsonl` is rotated
-  in-process by `logging.rotate_max_bytes` / `logging.rotate_keep`.
+  in-process by `logging.rotate_max_bytes` / `logging.rotate_keep`; tier-2 audit
+  files `logs/audit-YYYY-MM-DD.jsonl` are rotated/retained by the application.
+- Runtime configuration hot-reload is not implemented (no `config.reloaded`
+  producer); restart the process after changing `config.yaml` (see
+  [`CONFIGURATION.md`](CONFIGURATION.md) §7).
 - No public port, no webhook, no cloud deployment — by design, permanently.
 
 ## 10. Uninstall
