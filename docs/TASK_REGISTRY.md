@@ -84,7 +84,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-4 | Windows/Linux install, update, autostart, backups | devops-engineer | done | 68 devops tests; commit `76ed0cc`; parser/syntax checks |
 | P8-2a | Third-party logging must not leak credentials | architecture-engineer | done | 152 tests; commit `71db758`; SECURITY.md rule added in P8-2 |
 | P8-1 | Full test suite, coverage, reconnection and concurrency | qa-engineer | done | 2608 passed/3 skipped, coverage 91%; commit `e8ad97e` |
-| P8-2 | Security review and threat-model closure | security-engineer | done (PASS, 2 blockers) | 231 security tests; commit `9dae637`; B1/B2 open |
+| P8-2 | Security review and threat-model closure | security-engineer | done (PASS) | B1/B2 closed; commit `61ee241`; TM-92/SR-32/SR-33 closed |
 | P8-2-B1a | Gateway audit hook lossless (auth/rotation/call) | unsloth-integration-engineer | done | 375 MCP tests; commit `f38e2b5` |
 | P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | done (wiring pending) | 265 security tests; commit `2efe8bc` |
 | P8-2-B1b/B2b | Wire AuditExporter and gateway audit into Runtime | architecture-engineer | done | 161 core tests; commit `dca2f04`; B1c producers remain |
@@ -177,4 +177,4 @@ explicit path scope at that time.
 | P8-2-B1c-T | Telegram unknown-user/notification audit hooks | telegram-engineer | done | 410 Telegram tests; commit `59fd3cf`; wiring pending |
 | P8-2-B1c-M | Media ingest/cleanup/egress audit hooks | media-engineer | done | 128 media tests; commit `207ea86`; wiring pending |
 
-| P8-2-B1c-W | Wire Telegram/media audit hooks into Runtime | architecture-engineer | in_progress | task in `docs/tasks/P8-2-B1c-wiring.md` |
+| P8-2-B1c-W | Wire Telegram/media audit hooks into Runtime | architecture-engineer | done | 99 lifecycle tests; commit `5992348` |
