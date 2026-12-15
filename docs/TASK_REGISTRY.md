@@ -176,3 +176,5 @@ explicit path scope at that time.
 
 | P8-2-B1c-T | Telegram unknown-user/notification audit hooks | telegram-engineer | done | 410 Telegram tests; commit `59fd3cf`; wiring pending |
 | P8-2-B1c-M | Media ingest/cleanup/egress audit hooks | media-engineer | done | 128 media tests; commit `207ea86`; wiring pending |
+
+| P8-2-B1c-W | Wire Telegram/media audit hooks into Runtime | architecture-engineer | in_progress | task in `docs/tasks/P8-2-B1c-wiring.md` |
