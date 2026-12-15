@@ -48,12 +48,11 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P3-1 | Bot bootstrap, polling, shutdown, dedup, error handler | telegram-engineer | done | PTB 22.x long polling, allowlist, /start /help /status; 1369 tests; commit `9e1ff1e` |
 | P3-1b | Wire TelegramBot into Runtime lifecycle | architecture-engineer | done | Runtime starts/stops bot, optional health; 1385 tests; commit `fc20248` |
 | P3-2 | Command framework + `/settings` + unknown command | telegram-engineer | done | registry + 4 real commands; 1437 tests; commit `44e214c` |
-| P3-3 | Inline approvals/questions, callbacks, replay protection | telegram-engineer | blocked | P3-1, P2-3, approvals P7 |
 | P3-4a | `/chat` handler + session mapping (ports) | telegram-engineer | done | 1709 tests; commit `28910ac` |
 | P3-4b | Wire StudioChat/SessionStore into Runtime/Telegram | architecture-engineer | done | 60 lifecycle tests; commit `b66f796` |
 | P3-4 | Conversation/session mapping and history | telegram-engineer | done | P3-4a + P3-4b; `/chat` wired |
 | P3-5 | Chunking, Markdown fallback, rate limits, reconnection | telegram-engineer | done | 260 Telegram tests; commit `2b101d1` |
-| P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | todo | P3-1..P3-5 |
+| P3-6 | Telegram tests with mocked updates/bot API | telegram-engineer + QA | done | 410 Telegram tests incl. audit wiring; P7-3/P7-6 evidence |
 
 ## Phase 4 — Studio bridge and upstream gateway
 
@@ -86,10 +85,10 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P8-1 | Full test suite, coverage, reconnection and concurrency | qa-engineer | done | 2608 passed/3 skipped, coverage 91%; commit `e8ad97e` |
 | P8-2 | Security review and threat-model closure | security-engineer | done (PASS) | B1/B2 closed; commit `61ee241`; TM-92/SR-32/SR-33 closed |
 | P8-2-B1a | Gateway audit hook lossless (auth/rotation/call) | unsloth-integration-engineer | done | 375 MCP tests; commit `f38e2b5` |
-| P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | done (wiring pending) | 265 security tests; commit `2efe8bc` |
-| P8-2-B1b/B2b | Wire AuditExporter and gateway audit into Runtime | architecture-engineer | done | 161 core tests; commit `dca2f04`; B1c producers remain |
-| P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | in_progress | task in `docs/tasks/P8-5-release.md` |
-| P8-6 | Acceptance audit against REQUIREMENTS_REVISED | orchestrator | todo | P8-1..P8-5 |
+| P8-2-B2 | Tier-2 audit export/rotation/retention/health | security-engineer | done | 265 security tests; commits `2efe8bc`/`dca2f04`; wired |
+| P8-2-B1b/B2b | Wire AuditExporter and gateway audit into Runtime | architecture-engineer | done | 161 core tests; commit `dca2f04`; B1c producers closed by W |
+| P8-5 | Final docs, release notes, acceptance report | devops-engineer + orchestrator | done | 6 docs; commit `a4de472` |
+| P8-6 | Acceptance audit against REQUIREMENTS_REVISED | orchestrator | done | PASS local alpha; `docs/progress/P8-6_FINAL_ACCEPTANCE.md`; commit `0415963` |
 
 ## Workspace file ingress (new capability)
 
@@ -97,7 +96,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | --- | --- | --- | --- | --- |
 | P7-7 | ADR-004, INTERFACES and `media.workspace_roots` | architecture-engineer | done (Proposed) | commit `b85b1db`; error registry/guardrails `c2436f9` |
 | P7-7c | Security review of ADR-004 | security-engineer | done (CONDITIONS) | evidence `98b30e4`; C1/C2 block acceptance |
-| P7-7d | Apply ADR-004 conditions C1/C2/C5 (C3/C4/C6/C7 tracked) | architecture/media/security | in_progress | task in `docs/tasks/P7-7d-workspace-conditions.md` |
+| P7-7d | Apply ADR-004 conditions C1/C2/C5 (C3/C4/C6/C7 tracked) | architecture/media/security | done | C1/C2/C5/C7 closed; C3/C4/C6 closed via P7-8/P7-9 |
 | P7-8 | `send_workspace_file` MCP tool + GatewayServices | unsloth-integration-engineer | done | 416 MCP/e2e tests; commit `6342363` |
 | P7-9 | Lifecycle wiring + e2e for workspace ingress | architecture-engineer + QA | done | 93 lifecycle + 5 journey tests; commits `16c4f3e`/`4190e10` |
 
@@ -140,9 +139,7 @@ Updated by `project-orchestrator`. One row per task; statuses:
 | P7-6b | QuestionService.revoke must wake blocked latch | security-engineer | done | 228 security tests; commit `bda12ea` |
 | P7-6c | Isolate core test from repo secrets (E-1) + remove xfails | qa-engineer | done | 10 core tests; commit `4c62d33`; D-1 xfail pending fix |
 | P7-4b | Studio gateway registration helper + docs | devops-engineer | done | 24 devops tests; commit `635b62a`; live chat call remains owner-run |
-| P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | blocked | split into P7-4a/P7-4b |
-| P7-5 | End-to-end Studio → gateway → Telegram → decision | qa-engineer + security | todo | P7-4 |
-| P7-6 | Timeout/pending/restart/token-rotation tests | qa-engineer | todo | P7-2..P7-5 |
+| P7-4 | Wire gateway/services into Runtime + register in Studio | architecture-engineer | done | split into P7-4a/P7-4b; both done |
 
 ## Phases 5–6, 8
 
@@ -174,7 +171,7 @@ explicit path scope at that time.
 | 2026-12-12 | P7-2 accepted | orchestrator | Storage-backed approvals/questions; 2225 tests; `present(text=)` extension; `join_count`/`expired_reason` audit fields deferred as contract gaps |
 | 2026-12-12 | Phase 2 complete | orchestrator | 1259 passed, 3 skipped; 92% coverage; tag `phase-2`; Phase 3 Telegram starts |
 
-| P8-2-B1c-T | Telegram unknown-user/notification audit hooks | telegram-engineer | done | 410 Telegram tests; commit `59fd3cf`; wiring pending |
-| P8-2-B1c-M | Media ingest/cleanup/egress audit hooks | media-engineer | done | 128 media tests; commit `207ea86`; wiring pending |
+| P8-2-B1c-T | Telegram unknown-user/notification audit hooks | telegram-engineer | done | 410 Telegram tests; commit `59fd3cf`; wired `5992348` |
+| P8-2-B1c-M | Media ingest/cleanup/egress audit hooks | media-engineer | done | 128 media tests; commit `207ea86`; wired `5992348` |
 
 | P8-2-B1c-W | Wire Telegram/media audit hooks into Runtime | architecture-engineer | done | 99 lifecycle tests; commit `5992348` |

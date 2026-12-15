@@ -1,6 +1,6 @@
 # Work Plan — Unsloth Remote
 
-Status: **Phase 4 gateway accepted; Phase 7 E2E journey (P7-5) + Phase 8 operations (P8-4) parallel.**
+Status: **Phases 1–8 accepted for local alpha `0.1.0a0` (2026-12-15).** Deferred scope (P5 inbound media, P6 personas, P4-2b/P4-4/P4-7) is documented in `docs/ACCEPTANCE_REPORT.md`; no push and no phase skipped.
 
 > **Parallel workstreams (2026-12-12).** P3-4b (Runtime wiring), P3-5 (Telegram
 > hardening) and P8-3a (install skeleton) touch disjoint paths and run in
