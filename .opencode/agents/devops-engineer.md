@@ -37,6 +37,12 @@ permissions:
     resource: "docs/CONFIGURATION.md"
     effect: allow
   - action: edit
+    resource: "docs/RELEASE_NOTES.md"
+    effect: allow
+  - action: edit
+    resource: "docs/ACCEPTANCE_REPORT.md"
+    effect: allow
+  - action: edit
     resource: "config.example.yaml"
     effect: allow
   - action: edit
