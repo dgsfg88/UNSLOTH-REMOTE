@@ -769,14 +769,23 @@ New slow tests (~2 s each, marked `@pytest.mark.slow`):
 - Raw evidence: `docs/progress/P8-1_FULL_GATE.md`
 - Environment: Windows (`win32`), CPython 3.13.12, pytest 8.4.2, ruff 0.17.7, project venv
   `.venv`, MCP SDK 2.3.0. No real Telegram/Studio/GPU/network.
-- Base commit at task start: `46dfaf0`; HEAD during final runs: `2d52be6` (includes P8-2
+- Base commit at task start: `46dfaf0`; earlier P8-1 runs: HEAD `2d52be6` (includes P8-2
   commit `9dae637`).
+- Final repository gate: **HEAD `e1a1eef`** (2026-12-15), supersedes the 2608-test
+  `2d52be6` baseline.
 
 ## Verdict
 
+**Final repository gate on HEAD `e1a1eef` (2026-12-15): PASS** — `2836 passed, 3 skipped`,
+`ruff check .` all checks passed, `ruff format --check .` 367 files already formatted,
+`mypy src` no issues in 94 source files. This supersedes the earlier 2608-test baseline
+below. The last recorded coverage figure remains 91 % on `2d52be6`; the final `e1a1eef`
+gate did not re-run `--cov`, so no new coverage total is claimed.
+
 **Baseline full gate on `46dfaf0`: PASS** — 2600 passed, 3 skipped (POSIX-only ACL tests),
-90 % package coverage, ruff check/format and mypy clean. **HEAD `2d52be6` after P8-1 test
-additions and fixes: PASS** — 2608 passed, 3 skipped, 91 % coverage, ruff and mypy clean.
+90 % package coverage, ruff check/format and mypy clean. **Earlier HEAD `2d52be6` after P8-1
+test additions and fixes: PASS (superseded by `e1a1eef`)** — 2608 passed, 3 skipped, 91 %
+coverage, ruff and mypy clean.
 The P8-2 security commit `9dae637` correctly expires pending rows with
 `telegram_message_id is None` as `undeliverable` (TM-87); R-1 was a test-fixture defect
 where seeded already-delivered cards lacked a message id. R-1 was fixed in
@@ -791,6 +800,19 @@ found under coverage and fixed in `tests/unit/monitoring`.
 ## Commands and results (exact)
 
 ```text
+# FINAL repository gate on HEAD e1a1eef (2026-12-15; supersedes the 2608-test baseline)
+.\.venv\Scripts\python.exe -m pytest -q
+2836 passed, 3 skipped in 204.63s
+
+.\.venv\Scripts\python.exe -m ruff check .
+All checks passed!
+
+.\.venv\Scripts\python.exe -m ruff format --check .
+367 files already formatted
+
+.\.venv\Scripts\python.exe -m mypy src
+Success: no issues found in 94 source files
+
 # baseline on clean 46dfaf0, with local ignored secrets/secrets.env + config.yaml present
 .\.venv\Scripts\python.exe -m pytest -q
 2600 passed, 3 skipped in 105.46s (0:01:45)
@@ -808,7 +830,7 @@ All checks passed!
 .\.venv\Scripts\python.exe -m mypy src
 Success: no issues found in 91 source files
 
-# final HEAD 2d52be6 with P8-1 tests (F-1 and R-1 fixed)
+# earlier snapshot HEAD 2d52be6 with P8-1 tests (F-1 and R-1 fixed; superseded by e1a1eef)
 .\.venv\Scripts\python.exe -m pytest -q
 2608 passed, 3 skipped in 105.97s (0:01:45)
 

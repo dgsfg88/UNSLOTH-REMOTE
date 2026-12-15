@@ -219,10 +219,14 @@ The P2-6 integration suite was rerun five times consecutively without a failure
 ## Full gate and reconnection/concurrency closure (P8-1)
 
 The full repository gate is recorded in `docs/progress/P8-1_FULL_GATE.md` and
-`docs/TEST_REPORT.md` (P8-1 section). Baseline on `46dfaf0`: 2600 passed, 3 skipped,
-90 % coverage, ruff check/format and mypy clean. HEAD `2d52be6` after P8-1 additions and
-fixes (including P8-2 commit `9dae637`): **2608 passed, 3 skipped**, 91 % coverage, ruff
-and mypy clean. R-1 was a lifecycle test-fixture defect: seeded already-delivered cards had
+`docs/TEST_REPORT.md` (P8-1 section). **Final repository gate on HEAD `e1a1eef`
+(2026-12-15): PASS — `2836 passed, 3 skipped` in 204.63s, `ruff check .` all checks passed,
+`ruff format --check .` 367 files already formatted, `mypy src` no issues in 94 source
+files.** This supersedes the earlier 2608-test baseline on HEAD `2d52be6` (which superseded
+the 2600-test baseline on `46dfaf0`: 2600 passed, 3 skipped, 90 % coverage, ruff
+check/format and mypy clean; `2d52be6`: 2608 passed, 3 skipped, 91 % coverage). The
+`e1a1eef` final gate did not re-run `--cov`; 91 % remains the last recorded coverage
+figure. R-1 was a lifecycle test-fixture defect: seeded already-delivered cards had
 no `telegram_message_id`, so P8-2 rehydration correctly expired them as `undeliverable`.
 The fixture now sets `card_state="sent"` and attaches message ids; unsent-card behavior
 remains covered by the security integration tests. A clean temp copy without `.git`,
