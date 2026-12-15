@@ -145,8 +145,28 @@ and that snapshot stays authoritative for the process lifetime. A rotation takes
 effect through a **new runtime** (a process restart), which builds a fresh provider:
 :func:`build_secret_provider` is the single seam a reload path must call, and the
 tests assert a second runtime sees the rotated file while the first one does not.
-The frozen §4.5.5 reload entry point is not wired yet — it also owes a
-``config.reloaded`` audit row, which the audit sink (P7-2) does not provide.
+No runtime configuration hot-reload path exists (P8-2-B1c-W): the frozen §4.5.5
+helper :func:`~unsloth_remote.config.reload_settings` is defined but never called,
+the :class:`~unsloth_remote.events.types.ConfigReloaded` payload has **no producer**,
+and therefore no ``config.reloaded`` audit row can be emitted. Adding a reload path
+is a separate change that must also wire that audit row.
+
+Audit hooks for Telegram and media (P8-2-B1c-W)
+-----------------------------------------------
+
+The tier-1 audit sink built by :meth:`Runtime._start_audit` is the single synchronous
+hook handed to every audit-producing transport: the upstream gateway (P4), the
+Telegram transport and notification port (B1c-T) and the media store and artifact
+egress (B1c-M). The media store is opened before the audit step, so its
+``audit_hook`` property is attached after the audit step and the boot-time sweep and
+cleared when the services are dropped; the egress port receives the sink at
+construction. The sink maps
+``telegram.unknown_user``, ``telegram.notification.*``, ``media.ingested``,
+``media.ingest_failed``, ``media.swept`` and ``media.egress.*`` to :class:`AuditRecord`
+rows with ids/enums/digests/size only — never a path, filename, caption, body, user id
+or file bytes. Sweep counts are deliberately not mapped: the frozen audit row has no
+count columns, and misusing ``size_bytes`` or ``latency_ms`` would corrupt their
+meaning.
 
 No module-level state
 ---------------------
@@ -252,6 +272,7 @@ from unsloth_remote.studio.health import StudioCatalogCache, StudioHealthMonitor
 from unsloth_remote.telegram import (
     DEFAULT_PERSONA_SLUG,
     ApprovalDecider,
+    AuditHook,
     CardLookup,
     ChatLimits,
     QuestionAsker,
@@ -328,6 +349,36 @@ _GATEWAY_AUDIT_EVENTS: Final[frozenset[str]] = frozenset(
         "gateway.token_rotated",
         "gateway.token_revoked",
     }
+)
+
+#: The Telegram audit events (P8-2-B1c-T) mapped to tier-1 rows: unknown-user refusal
+#: decisions and notification outcomes. Never a message body or a user id.
+_TELEGRAM_AUDIT_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "telegram.unknown_user",
+        "telegram.notification.delivered",
+        "telegram.notification.queued",
+        "telegram.notification.failed",
+    }
+)
+
+#: The media audit events (P8-2-B1c-M) mapped to tier-1 rows: ingest success/failure,
+#: sweeps and artifact egress outcomes. Never a path, filename, caption or bytes.
+_MEDIA_AUDIT_EVENTS: Final[frozenset[str]] = frozenset(
+    {
+        "media.ingested",
+        "media.ingest_failed",
+        "media.swept",
+        "media.egress.delivered",
+        "media.egress.queued",
+        "media.egress.failed",
+    }
+)
+
+#: Every hook event this composition root persists. Used only to keep the failure log
+#: free of unknown event names; unknown events are ignored by :meth:`_to_record`.
+_AUDIT_HOOK_EVENTS: Final[frozenset[str]] = (
+    _GATEWAY_AUDIT_EVENTS | _TELEGRAM_AUDIT_EVENTS | _MEDIA_AUDIT_EVENTS
 )
 
 #: Allowed shape of one mapped audit field (ids, tool names, enums, hex digests).
@@ -1021,6 +1072,7 @@ class TelegramFactory(Protocol):
         approvals: ApprovalDecider | None = None,
         questions: QuestionAsker | None = None,
         card_lookup: CardLookup | None = None,
+        audit: AuditHook | None = None,
     ) -> TelegramTransport:
         """Return an unstarted transport.
 
@@ -1043,6 +1095,8 @@ class TelegramFactory(Protocol):
                 reply-to-card answers, or ``None``.
             card_lookup: maps a question-card message id back to its ``qst_`` id
                 (normally :class:`TelegramCardSender`).
+            audit: the optional synchronous audit hook (P8-2-B1c-T) the composition
+                root passes so unknown-user refusals reach ``audit_logs``.
 
         Returns:
             An unstarted transport. Building performs no I/O.
@@ -1067,6 +1121,7 @@ def build_telegram_transport(
     approvals: ApprovalDecider | None = None,
     questions: QuestionAsker | None = None,
     card_lookup: CardLookup | None = None,
+    audit: AuditHook | None = None,
 ) -> TelegramTransport:
     """Build the default Telegram transport: the real :class:`TelegramBot` (P3-1).
 
@@ -1091,6 +1146,7 @@ def build_telegram_transport(
         approvals: approval service for callbacks and fallback commands (P7-3).
         questions: question service for option/reply handlers.
         card_lookup: question-card message-id lookup.
+        audit: optional synchronous audit hook forwarded to the bot (P8-2-B1c-T).
 
     Returns:
         A :class:`~unsloth_remote.telegram.TelegramBot` that has not started.
@@ -1111,6 +1167,7 @@ def build_telegram_transport(
         approvals=approvals,
         questions=questions,
         card_lookup=card_lookup,
+        audit=audit,
     )
 
 
@@ -1335,19 +1392,24 @@ def _safe_size_bytes(value: object) -> int | None:
 
 
 class _GatewayAuditSink:
-    """Sync gateway audit hook that persists ids/enums only through a bounded queue.
+    """Sync audit hook that persists ids/enums/digests only through a bounded queue.
 
-    The gateway/server and token authority call their audit hook synchronously from
-    auth and tool paths (``(event, fields) -> None``), while the tier-1 sink
-    (:class:`~unsloth_remote.security.audit.AuditExporter`) appends asynchronously.
-    This adapter maps the four security events (``gateway.call.audited``,
-    ``gateway.auth_failed``, ``gateway.token_rotated``, ``gateway.token_revoked``) to
+    The gateway/server, token authority, Telegram transport/notifier and media
+    store/egress call their audit hook synchronously (``(event, fields) -> None``),
+    while the tier-1 sink (:class:`~unsloth_remote.security.audit.AuditExporter`)
+    appends asynchronously. This adapter maps the four gateway security events
+    (``gateway.call.audited``, ``gateway.auth_failed``, ``gateway.token_rotated``,
+    ``gateway.token_revoked``), the Telegram events (``telegram.unknown_user`` and
+    ``telegram.notification.*``) and the media events (``media.ingested``,
+    ``media.ingest_failed``, ``media.swept`` and ``media.egress.*``) to
     :class:`~unsloth_remote.ports.AuditRecord` rows with ids, enums and digests only
     (including ``artifact_id``, ``send_id``, ``notification_id``, ``sha256`` and
-    ``size_bytes`` for artifact tools — never a path, filename or bytes),
+    ``size_bytes`` — never a path, filename, caption, body, user id or bytes),
     enqueues them on a bounded in-memory queue and lets one background task call
     ``writer.append``. The hook returns immediately and never raises, so a slow or
-    failing sink can never break authentication or a tool call (B1a/B1b failure policy).
+    failing sink can never break authentication, a tool call, routing, sending,
+    ingest or a sweep (B1a/B1b/B1c failure policy). Sweep counts are not mapped: the
+    frozen row has no count columns.
 
     Inputs:
         database: the open database (id generator, schema version, clock).
@@ -1406,10 +1468,10 @@ class _GatewayAuditSink:
         self._failed = 0
 
     def __call__(self, event: str, fields: Mapping[str, Any]) -> None:
-        """Map and enqueue one gateway audit event; never raises.
+        """Map and enqueue one audit event; never raises.
 
         Inputs:
-            event: one of the four gateway audit event names.
+            event: one of the mapped gateway, Telegram or media event names.
             fields: the hook's id/enum/digest mapping (unknown keys are ignored).
 
         Outputs:
@@ -1427,7 +1489,7 @@ class _GatewayAuditSink:
         except Exception as exc:  # noqa: BLE001 - a hook failure must never break auth/calls
             _LOG.error(
                 "audit.gateway_map_failed",
-                audit_event=event if event in _GATEWAY_AUDIT_EVENTS else "unknown",
+                audit_event=event if event in _AUDIT_HOOK_EVENTS else "unknown",
                 error_class=type(exc).__name__,
             )
             return
@@ -1449,7 +1511,7 @@ class _GatewayAuditSink:
         self._dropped += 1
         _LOG.error(
             "audit.gateway_dropped",
-            audit_event=event if event in _GATEWAY_AUDIT_EVENTS else "unknown",
+            audit_event=event if event in _AUDIT_HOOK_EVENTS else "unknown",
             reason=reason,
             dropped=self._dropped,
         )
@@ -1529,7 +1591,7 @@ class _GatewayAuditSink:
         Failure modes: none expected; a programming error propagates to :meth:`__call__`
         which logs it without failing the caller.
         """
-        if event not in _GATEWAY_AUDIT_EVENTS:
+        if event not in _AUDIT_HOOK_EVENTS:
             return None
         now_ms = int(self._clock.now().timestamp() * 1000)
         audit_id = self._database.new_id(IdKind.AUDIT)
@@ -1597,6 +1659,95 @@ class _GatewayAuditSink:
                 schema_version=schema_version,
             )
 
+        if event == "telegram.unknown_user":
+            return self._build(
+                audit_id=audit_id,
+                now_ms=now_ms,
+                schema_version=schema_version,
+                event=event,
+                severity="warning",
+                origin_module="telegram",
+                outcome=Outcome.rejected,
+                error_code=self._field(fields.get("error_code")) or "forbidden_actor",
+            )
+
+        if event in _TELEGRAM_AUDIT_EVENTS:
+            # telegram.notification.delivered|queued|failed. ``Outcome`` is the closed
+            # set ok|rejected|failed|dropped, so a queued notification is recorded as
+            # Outcome.ok (submission succeeded; the event name preserves ``queued``).
+            failed = event == "telegram.notification.failed"
+            return self._build(
+                audit_id=audit_id,
+                now_ms=now_ms,
+                schema_version=schema_version,
+                event=event,
+                severity="warning" if failed else "info",
+                origin_module="telegram",
+                outcome=Outcome.failed if failed else Outcome.ok,
+                error_code=self._field(fields.get("error_code")),
+                notification_id=self._field(fields.get("notification_id")),
+            )
+
+        if event == "media.ingested":
+            return self._build(
+                audit_id=audit_id,
+                now_ms=now_ms,
+                schema_version=schema_version,
+                event=event,
+                severity="info",
+                origin_module="media",
+                outcome=Outcome.ok,
+                artifact_id=self._field(fields.get("artifact_id")),
+                sha256=self._digest(fields.get("sha256")),
+                size_bytes=_safe_size_bytes(fields.get("size_bytes")),
+            )
+
+        if event == "media.ingest_failed":
+            return self._build(
+                audit_id=audit_id,
+                now_ms=now_ms,
+                schema_version=schema_version,
+                event=event,
+                severity="warning",
+                origin_module="media",
+                outcome=Outcome.failed,
+                error_code=self._field(fields.get("error_code")),
+            )
+
+        if event == "media.swept":
+            # Counts (deleted/expired/skipped/failed/freed_bytes) are intentionally not
+            # mapped: the frozen audit row has no count columns and repurposing
+            # size_bytes/latency_ms would corrupt their meaning. Only ok/partial is
+            # preserved through outcome/severity.
+            partial = str(fields.get("outcome", "ok")) != "ok"
+            return self._build(
+                audit_id=audit_id,
+                now_ms=now_ms,
+                schema_version=schema_version,
+                event=event,
+                severity="warning" if partial else "info",
+                origin_module="media",
+                outcome=Outcome.failed if partial else Outcome.ok,
+            )
+
+        if event in _MEDIA_AUDIT_EVENTS:
+            # media.egress.delivered|queued|failed.
+            failed = event == "media.egress.failed"
+            return self._build(
+                audit_id=audit_id,
+                now_ms=now_ms,
+                schema_version=schema_version,
+                event=event,
+                severity="warning" if failed else "info",
+                origin_module="media",
+                outcome=Outcome.failed if failed else Outcome.ok,
+                error_code=self._field(fields.get("error_code")),
+                artifact_id=self._field(fields.get("artifact_id")),
+                send_id=self._field(fields.get("send_id")),
+                sha256=self._digest(fields.get("sha256")),
+                size_bytes=_safe_size_bytes(fields.get("size_bytes")),
+            )
+
         # gateway.token_rotated / gateway.token_revoked: one token_id column exists in
         # the frozen schema; the affected (old) generation wins, fallback new.
         token_id = self._field(fields.get("old_token_id")) or self._field(
@@ -1626,6 +1777,54 @@ class _GatewayAuditSink:
             args_digest=None,
             sha256=None,
             size_bytes=None,
+            schema_version=schema_version,
+        )
+
+    def _build(
+        self,
+        *,
+        audit_id: str,
+        now_ms: int,
+        schema_version: int,
+        event: str,
+        severity: str,
+        origin_module: str,
+        outcome: Outcome,
+        error_code: str | None = None,
+        notification_id: str | None = None,
+        artifact_id: str | None = None,
+        send_id: str | None = None,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
+    ) -> AuditRecord:
+        """Construct one row for a Telegram/media event (ids/enums/digests only).
+
+        Failure modes: none; every argument was already validated by the caller.
+        """
+        return AuditRecord(
+            audit_id=audit_id,
+            ts_ms=now_ms,
+            event=event,
+            severity=severity,
+            origin_module=origin_module,
+            corr_id=None,
+            tool=None,
+            token_id=None,
+            mcp_session_id=None,
+            task_id=None,
+            approval_id=None,
+            question_id=None,
+            notification_id=notification_id,
+            artifact_id=artifact_id,
+            send_id=send_id,
+            decision=None,
+            decided_by=None,
+            outcome=outcome,
+            error_code=error_code,
+            latency_ms=None,
+            args_digest=None,
+            sha256=sha256,
+            size_bytes=size_bytes,
             schema_version=schema_version,
         )
 
@@ -2192,6 +2391,7 @@ class Runtime:
                 await self._start_audit()
                 await self._audit_startup_revocation()
                 await self._start_media_sweeper()
+                self._attach_media_audit_hook()
                 await self._start_health()
                 self._record(LifecycleStep.HEALTH)
                 if await self._start_telegram():
@@ -2488,6 +2688,25 @@ class Runtime:
             reason_code=health.reason_code,
             backlog=health.export_backlog,
         )
+
+    def _attach_media_audit_hook(self) -> None:
+        """Attach the started tier-1 audit sink to the already-open media store (B1c-W).
+
+        The media store is opened before the audit step (:meth:`_open_media_store` runs
+        right after reconciliation), so its ``audit_hook`` property is set once the sink
+        exists. It is attached right after the boot-time best-effort cleanup sweep
+        (:meth:`_start_media_sweeper`) and before readiness/Telegram/gateway can start
+        any other media operation, so the empty boot sweep emits no audit row (it is
+        still logged as ``app.media_swept``) while every later sweep, ingest and
+        workspace ingest is audited. The hook receives only ids/enums/digests/counts and
+        swallows its own failures. Idempotent; a no-op when no store or sink exists.
+
+        Failure modes: none; the setter cannot raise.
+        """
+        store = self._media_store
+        sink = self._gateway_audit_sink
+        if store is not None and sink is not None:
+            store.audit_hook = sink
 
     def _audit_writer(self) -> AuditWriter:
         """Return the tier-1 audit sink for :class:`~unsloth_remote.security.audit.AuditTrail`.
@@ -2808,6 +3027,7 @@ class Runtime:
             ids=self._ids,
             settings=self._settings,
             repository=self._require_db().media,
+            audit=self._gateway_audit_sink,
         )
         self._media_uploader = uploader
         self._media_egress = egress
@@ -3029,6 +3249,7 @@ class Runtime:
             approvals=self._approval_service,
             questions=self._question_service,
             card_lookup=self._card_sender,
+            audit=self._gateway_audit_sink,
         )
         self._telegram = transport
         # Built before the transport starts so the uploader shares the bot limiter and
@@ -3219,6 +3440,7 @@ class Runtime:
             dedupe_ttl_s=float(self._settings.gateway.notify_dedupe_window_s),
             outbox_window_s=float(self._settings.telegram.outbox_retry_window_s),
             clock=self._clock.monotonic,
+            audit=self._gateway_audit_sink,
         )
         return self._notification_port
 
@@ -3427,7 +3649,18 @@ class Runtime:
             _LOG.info("app.notifications_dropped", count=len(dropped))
 
     def _clear_services(self) -> None:
-        """Drop the service references after their consumers stopped. Failure modes: none."""
+        """Drop the service references after their consumers stopped. Failure modes: none.
+
+        Also detaches the tier-1 audit hook from the media store/egress before dropping
+        them (P8-2-B1c-W), so an object retained by a caller after stop or rollback can
+        never enqueue into a stopped audit sink.
+        """
+        egress = self._media_egress
+        if egress is not None:
+            egress.audit_hook = None
+        store = self._media_store
+        if store is not None:
+            store.audit_hook = None
         self._card_sender = None
         self._approval_service = None
         self._question_service = None

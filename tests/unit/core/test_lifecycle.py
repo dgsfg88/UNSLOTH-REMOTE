@@ -85,6 +85,7 @@ from unsloth_remote.ports import (
     EgressHandle,
     IdKind,
     LoadedModel,
+    MediaIngestRequest,
     MediaKind,
     MessageRecord,
     NotifyLevel,
@@ -539,6 +540,7 @@ class RecordingFactory:
         self.approvals: Any = None
         self.questions: Any = None
         self.card_lookup: Any = None
+        self.audit: Any = None
 
     def __call__(
         self,
@@ -554,6 +556,7 @@ class RecordingFactory:
         approvals: Any = None,
         questions: Any = None,
         card_lookup: Any = None,
+        audit: Any = None,
     ) -> Any:
         """Record the wiring and return the transport (or raise the injected error)."""
         self.calls += 1
@@ -568,6 +571,7 @@ class RecordingFactory:
         self.approvals = approvals
         self.questions = questions
         self.card_lookup = card_lookup
+        self.audit = audit
         if self.fail is not None:
             raise self.fail
         return self.transport
@@ -679,6 +683,7 @@ def real_bot_factory(
         approvals: Any = None,
         questions: Any = None,
         card_lookup: Any = None,
+        audit: Any = None,
     ) -> TelegramBot:
         def _application_factory(_settings: TelegramSettings) -> FakeApplication:
             return FakeApplication(fail_initialize=fail_initialize, bot=bot)
@@ -696,6 +701,7 @@ def real_bot_factory(
             approvals=approvals,
             questions=questions,
             card_lookup=card_lookup,
+            audit=audit,
         )
         captured.append(instance)
         return instance
@@ -1634,18 +1640,24 @@ async def test_gateway_audit_append_failure_never_breaks_the_hook_and_is_redacte
             },
         )
         failures: list[dict[str, Any]] = []
-        for _ in range(100):
+        gateway_failures: list[dict[str, Any]] = []
+        for _ in range(250):
             failures = [
                 record
                 for record in log_records(tmp_path)
                 if record.get("event") == "audit.gateway_append_failed"
             ]
-            if failures:
+            # The startup media.swept row also went through the failing append; the
+            # gateway call's failure must be among the logged failures.
+            gateway_failures = [
+                record for record in failures if record.get("audit_event") == "gateway.call.audited"
+            ]
+            if gateway_failures:
                 break
             await asyncio.sleep(0.004)
         assert failures
-        assert failures[0].get("audit_event") == "gateway.call.audited"
-        assert failures[0].get("error_class") == "RuntimeError"
+        assert gateway_failures
+        assert gateway_failures[0].get("error_class") == "RuntimeError"
         text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
         assert GATEWAY_TOKEN not in text
         assert str(tmp_path) not in text
@@ -2112,6 +2124,9 @@ async def test_telegram_factory_receives_the_injected_collaborators(tmp_path: Pa
             history_chars=runtime.settings.agents.context_max_chars,
             prompt_chars=runtime.settings.agents.context_max_chars,
         )
+        # P8-2-B1c-W: the bot receives the started tier-1 audit hook.
+        assert factory.audit is runtime._gateway_audit_sink
+        assert factory.audit is not None
     finally:
         await runtime.stop()
 
@@ -4338,6 +4353,461 @@ async def test_gateway_artifact_works_through_injected_uploader(
         assert call["deadline_s"] == 45.0
     finally:
         await runtime.stop()
+
+
+# --------------------------------------------------------------------------- #
+# Telegram/media audit hook wiring (P8-2-B1c-W)
+# --------------------------------------------------------------------------- #
+
+
+async def test_telegram_audit_hook_persists_unknown_user_and_notification_rows(
+    tmp_path: Path,
+) -> None:
+    """Unknown-user refusals and delivered notifications reach ``audit_logs``."""
+    from telegram.ext import ApplicationHandlerStop
+
+    captured: list[TelegramBot] = []
+    fake_bot = FakeBotSurface()
+    settings = build_settings(
+        tmp_path,
+        telegram_enabled=True,
+        gateway_enabled=False,
+        audit_dir=tmp_path / "audit",
+    )
+    runtime = Runtime(
+        settings,
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=real_bot_factory(captured, bot=fake_bot),
+        studio_client_factory=RecordingStudioClientFactory(),
+        studio_chat_factory=RecordingStudioChatFactory(),
+    )
+    await runtime.start()
+    try:
+        assert len(captured) == 1
+        assert captured[0]._audit is runtime._gateway_audit_sink
+        assert runtime.media_store is not None
+        assert runtime.media_store.audit_hook is runtime._gateway_audit_sink
+
+        user_id = 987654321
+        update = SimpleNamespace(
+            update_id=1,
+            effective_user=SimpleNamespace(id=user_id, is_bot=False),
+            effective_chat=SimpleNamespace(id=user_id, type="private"),
+        )
+        context = SimpleNamespace(bot=fake_bot)
+        with pytest.raises(ApplicationHandlerStop):
+            await captured[0].gate(update, context)
+        assert fake_bot.messages  # one short refusal went out
+
+        notification_id = "ntf_" + "7" * 16
+        body = "PRIVATE-BODY-MARKER-4242"
+        origin = Origin(module="mcp", corr_id="corr_" + "0" * 16, received_at=START)
+        port = runtime.notification_port
+        assert port is not None
+        assert port._audit is runtime._gateway_audit_sink
+        receipt = await port.submit(
+            NotifyRequest(
+                notification_id=notification_id,
+                owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+                level=NotifyLevel.info,
+                task_id=None,
+                text=body,
+                dedupe_key=None,
+                origin=origin,
+            ),
+            deadline_s=2.0,
+        )
+        assert receipt.ok is True
+        assert receipt.status == "delivered"
+
+        database = runtime.db
+        assert database is not None
+        rows = await wait_for_audit_rows(database, 2)
+        by_event: dict[str, list[AuditRecord]] = {}
+        for row in rows:
+            by_event.setdefault(row.event, []).append(row)
+        assert set(by_event) == {
+            "telegram.unknown_user",
+            "telegram.notification.delivered",
+        }
+        unknown = by_event["telegram.unknown_user"][0]
+        assert unknown.origin_module == "telegram"
+        assert unknown.outcome is Outcome.rejected
+        assert unknown.error_code == "forbidden_actor"
+        assert unknown.severity == "warning"
+        assert unknown.decided_by is None
+        assert unknown.notification_id is None
+        notification = by_event["telegram.notification.delivered"][0]
+        assert notification.origin_module == "telegram"
+        assert notification.outcome is Outcome.ok
+        assert notification.notification_id == notification_id
+        assert notification.error_code is None
+        assert notification.severity == "info"
+
+        blob = repr(rows)
+        assert str(user_id) not in blob
+        assert body not in blob
+        for secret in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+            assert secret not in blob
+        assert str(tmp_path) not in blob
+    finally:
+        await runtime.stop()
+
+    exported = tmp_path / "audit" / audit_file_name(START.date())
+    text = exported.read_text(encoding="utf-8")
+    assert body not in text
+    assert str(user_id) not in text
+    assert str(tmp_path) not in text
+    for secret in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+        assert secret not in text
+    assert "telegram.unknown_user" in text
+    assert "telegram.notification.delivered" in text
+
+
+async def test_media_audit_hook_persists_ingest_sweep_and_egress_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Media ingest, failed ingest, sweep and egress rows appear with no path/body."""
+    uploader = RecordingUploader()
+
+    def _factory(*, bot_provider: Any, limiter: Any, clock: Any) -> RecordingUploader:
+        return uploader
+
+    monkeypatch.setattr(lifecycle_module, "TelegramFileUploader", _factory)
+    settings = build_settings(
+        tmp_path,
+        telegram_enabled=True,
+        gateway_enabled=True,
+        audit_dir=tmp_path / "audit",
+    )
+    wiring = make_gateway_runtime(tmp_path, monkeypatch, settings=settings)
+    runtime = wiring.runtime
+    await runtime.start()
+    store = runtime.media_store
+    egress = runtime.media_egress
+    assert store is not None
+    assert egress is not None
+    try:
+        assert store.audit_hook is runtime._gateway_audit_sink
+        assert egress.audit_hook is runtime._gateway_audit_sink
+
+        data = b"media-body-marker-4242"
+        filename = "secret-filename-marker.txt"
+        record = await store.save_artifact(
+            data,
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            direction="egress",
+            declared_name=filename,
+        )
+        origin = Origin(module="media", corr_id="corr_" + "0" * 16, received_at=START)
+        with pytest.raises(UnslothRemoteError) as info:
+            await store.ingest(
+                MediaIngestRequest(
+                    owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+                    declared_name="../../evil/payload.bin",
+                    declared_mime=None,
+                    declared_size_bytes=10**9,
+                    source_update_id=None,
+                    stream=object(),
+                    origin=origin,
+                ),
+                origin=origin,
+            )
+        assert info.value.code == "media_too_large"
+        caption = "SECRET-CAPTION-MARKER"
+        receipt = await egress.send(
+            record.artifact_id, TELEGRAM_OWNER_CHAT_ID, caption, deadline_s=30.0
+        )
+        assert receipt.ok is True
+        assert receipt.status == "delivered"
+        await store.sweep(runtime.clock.now())
+
+        database = runtime.db
+        assert database is not None
+        rows = await wait_for_audit_rows(database, 4)
+        by_event: dict[str, list[AuditRecord]] = {}
+        for row in rows:
+            by_event.setdefault(row.event, []).append(row)
+        assert set(by_event) == {
+            "media.ingested",
+            "media.ingest_failed",
+            "media.swept",
+            "media.egress.delivered",
+        }
+        ingested = by_event["media.ingested"][0]
+        assert ingested.origin_module == "media"
+        assert ingested.outcome is Outcome.ok
+        assert ingested.artifact_id == record.artifact_id
+        assert ingested.sha256 == record.sha256
+        assert ingested.size_bytes == len(data)
+        failed = by_event["media.ingest_failed"][0]
+        assert failed.origin_module == "media"
+        assert failed.outcome is Outcome.failed
+        assert failed.error_code == "media_too_large"
+        assert failed.artifact_id is None
+        swept = by_event["media.swept"][0]
+        assert swept.origin_module == "media"
+        assert swept.outcome is Outcome.ok
+        delivered = by_event["media.egress.delivered"][0]
+        assert delivered.origin_module == "media"
+        assert delivered.outcome is Outcome.ok
+        assert delivered.send_id == receipt.send_id
+        assert delivered.artifact_id == record.artifact_id
+        assert delivered.sha256 == record.sha256
+        assert delivered.size_bytes == len(data)
+        assert delivered.error_code is None
+
+        blob = repr(rows)
+        for forbidden in (
+            filename,
+            caption,
+            data.decode("utf-8"),
+            str(tmp_path),
+            "payload.bin",
+            "evil",
+            GATEWAY_TOKEN,
+            TELEGRAM_TOKEN,
+            STUDIO_KEY,
+        ):
+            assert forbidden not in blob
+    finally:
+        await runtime.stop()
+
+    # Stop/rollback cleanup: hooks detached and no audit/sweeper task survives.
+    assert store.audit_hook is None
+    assert egress.audit_hook is None
+    assert runtime.media_store is None
+    assert runtime.media_egress is None
+    await asyncio.sleep(0)
+    names = {task.get_name() for task in asyncio.all_tasks()}
+    for task_name in ("gateway-audit-sink", "unsloth-audit-exporter", "media-cleanup"):
+        assert task_name not in names
+    exported = tmp_path / "audit" / audit_file_name(START.date())
+    text = exported.read_text(encoding="utf-8")
+    for forbidden in (filename, caption, data.decode("utf-8"), str(tmp_path), "payload.bin"):
+        assert forbidden not in text
+
+
+async def test_telegram_and_media_audit_mapping_sanitises_fields(tmp_path: Path) -> None:
+    """Queued/failed variants map safely and path-shaped/oversized values are dropped."""
+    settings = build_settings(tmp_path, audit_dir=tmp_path / "audit")
+    runtime = make_runtime(tmp_path, settings=settings)
+    await runtime.start()
+    try:
+        hook = runtime._gateway_audit_sink
+        assert hook is not None
+        notification_id = "ntf_" + "8" * 16
+        send_id = "snd_" + "9" * 16
+        digest = "a" * 64
+        hook(
+            "telegram.notification.queued",
+            {
+                "notification_id": notification_id,
+                "status": "queued",
+                "error_code": "telegram_unavailable",
+                "outcome": "queued",
+            },
+        )
+        hook(
+            "telegram.notification.failed",
+            {
+                "notification_id": notification_id,
+                "status": "failed",
+                "error_code": "telegram_rejected",
+                "outcome": "failed",
+            },
+        )
+        hook(
+            "media.egress.queued",
+            {
+                "send_id": send_id,
+                "artifact_id": "art_" + "a" * 22,
+                "error_code": None,
+                "size_bytes": 10,
+                "sha256": digest,
+            },
+        )
+        hook(
+            "media.egress.failed",
+            {
+                "send_id": send_id,
+                "artifact_id": "/etc/passwd",
+                "error_code": "telegram_unavailable",
+                "size_bytes": -5,
+                "sha256": "not-a-digest",
+            },
+        )
+        hook(
+            "media.ingested",
+            {
+                "artifact_id": "../escape",
+                "sha256": "bad",
+                "size_bytes": "huge",
+                "outcome": "ok",
+            },
+        )
+        hook("media.swept", {"deleted": 2, "failures": 1, "outcome": "partial"})
+
+        database = runtime.db
+        assert database is not None
+        rows = await wait_for_audit_rows(database, 6)
+        by_event: dict[str, list[AuditRecord]] = {}
+        for row in rows:
+            by_event.setdefault(row.event, []).append(row)
+        queued = by_event["telegram.notification.queued"][0]
+        assert queued.outcome is Outcome.ok
+        assert queued.error_code == "telegram_unavailable"
+        assert queued.notification_id == notification_id
+        failed = by_event["telegram.notification.failed"][0]
+        assert failed.outcome is Outcome.failed
+        assert failed.error_code == "telegram_rejected"
+        assert failed.severity == "warning"
+        egress_queued = by_event["media.egress.queued"][0]
+        assert egress_queued.outcome is Outcome.ok
+        assert egress_queued.send_id == send_id
+        assert egress_queued.sha256 == digest
+        assert egress_queued.size_bytes == 10
+        egress_failed = by_event["media.egress.failed"][0]
+        assert egress_failed.outcome is Outcome.failed
+        assert egress_failed.artifact_id is None
+        assert egress_failed.sha256 is None
+        assert egress_failed.size_bytes is None
+        ingested = by_event["media.ingested"][0]
+        assert ingested.artifact_id is None
+        assert ingested.sha256 is None
+        assert ingested.size_bytes is None
+        partial = by_event["media.swept"]
+        assert len(partial) == 1
+        assert partial[0].outcome is Outcome.failed  # partial maps to failed outcome
+        assert partial[0].severity == "warning"
+    finally:
+        await runtime.stop()
+
+
+async def test_a_failing_audit_hook_never_breaks_telegram_or_media(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raising hook is swallowed by emitters; startup, notify and ingest still work."""
+
+    def _boom(self: object, _event: str, _fields: Any) -> None:
+        raise RuntimeError("forced audit hook failure")
+
+    monkeypatch.setattr(lifecycle_module._GatewayAuditSink, "__call__", _boom)
+    settings = build_settings(
+        tmp_path,
+        telegram_enabled=True,
+        gateway_enabled=False,
+        audit_dir=tmp_path / "audit",
+    )
+    fake_bot = FakeBotSurface()
+    transport = FakeTransport(sender=fake_bot)
+    runtime = Runtime(
+        settings,
+        clock=ManualClock(START),
+        ids=SequenceIdGenerator(),
+        cwd=tmp_path,
+        telegram_factory=RecordingFactory(transport),
+        studio_client_factory=RecordingStudioClientFactory(),
+        studio_chat_factory=RecordingStudioChatFactory(),
+    )
+    await runtime.start()
+    try:
+        assert runtime.is_running is True
+        notification = await runtime.notification_port.submit(  # type: ignore[union-attr]
+            NotifyRequest(
+                notification_id="ntf_" + "0" * 16,
+                owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+                level=NotifyLevel.info,
+                task_id=None,
+                text="BODY-MARKER-STILL-DELIVERED",
+                dedupe_key=None,
+                origin=Origin(module="mcp", corr_id="corr_" + "0" * 16, received_at=START),
+            ),
+            deadline_s=2.0,
+        )
+        assert notification.ok is True
+        assert notification.status == "delivered"
+        assert runtime.media_store is not None
+        record = await runtime.media_store.save_artifact(
+            b"still-ingested",
+            owner_chat_id=TELEGRAM_OWNER_CHAT_ID,
+            direction="egress",
+            declared_name="still.txt",
+        )
+        assert record.artifact_id.startswith("art_")
+        text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        assert "BODY-MARKER-STILL-DELIVERED" not in text
+        assert str(tmp_path) not in text
+        for secret in (GATEWAY_TOKEN, TELEGRAM_TOKEN, STUDIO_KEY):
+            assert secret not in text
+    finally:
+        await runtime.stop()
+
+
+async def test_audit_mapping_failure_is_swallowed_and_logged_without_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sink mapping error logs the event name/class only and never breaks the caller."""
+
+    def _boom(self: object, _event: str, _fields: Any) -> Any:
+        raise RuntimeError(f"boom {TELEGRAM_TOKEN} under {tmp_path}")
+
+    monkeypatch.setattr(lifecycle_module._GatewayAuditSink, "_to_record", _boom)
+    settings = build_settings(tmp_path, audit_dir=tmp_path / "audit")
+    runtime = make_runtime(tmp_path, settings=settings)
+    await runtime.start()
+    try:
+        hook = runtime._gateway_audit_sink
+        assert hook is not None
+        hook("telegram.unknown_user", {"outcome": "rejected", "error_code": "forbidden_actor"})
+        records = log_records(tmp_path)
+        failures = [
+            record for record in records if record.get("event") == "audit.gateway_map_failed"
+        ]
+        assert failures
+        assert failures[-1].get("audit_event") == "telegram.unknown_user"
+        assert failures[-1].get("error_class") == "RuntimeError"
+        text = (tmp_path / "logs" / "app.jsonl").read_text(encoding="utf-8")
+        assert TELEGRAM_TOKEN not in text
+        assert str(tmp_path) not in text
+        assert "boom" not in text
+    finally:
+        await runtime.stop()
+
+
+async def test_audit_hooks_are_detached_on_rollback(tmp_path: Path) -> None:
+    """A failed start clears the media/egress hooks and leaves no audit task."""
+    captured: dict[str, Any] = {}
+
+    class _ProbeTransport(FakeTransport):
+        async def start(self) -> None:
+            runtime = self.runtime
+            assert runtime is not None
+            captured["store"] = runtime.media_store
+            captured["egress"] = runtime.media_egress
+            assert runtime.media_store is not None
+            assert runtime.media_store.audit_hook is runtime._gateway_audit_sink
+            assert runtime.media_egress is not None
+            assert runtime.media_egress.audit_hook is runtime._gateway_audit_sink
+            raise UnslothRemoteError("telegram_unavailable", message="forced")
+
+    wiring = make_chat_runtime(tmp_path, transport=_ProbeTransport())
+    runtime = wiring.runtime
+    with pytest.raises(UnslothRemoteError):
+        await runtime.start()
+
+    assert runtime.phase is RuntimePhase.FAILED
+    assert captured["store"] is not None and captured["store"].audit_hook is None
+    assert captured["egress"] is not None and captured["egress"].audit_hook is None
+    assert runtime.media_store is None
+    assert runtime.media_egress is None
+    assert runtime.db is None
+    await asyncio.sleep(0)
+    names = {task.get_name() for task in asyncio.all_tasks()}
+    for task_name in ("gateway-audit-sink", "unsloth-audit-exporter", "media-cleanup"):
+        assert task_name not in names
 
 
 # --------------------------------------------------------------------------- #
