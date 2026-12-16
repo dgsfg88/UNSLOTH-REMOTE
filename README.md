@@ -160,6 +160,11 @@ or drive root ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §5, ADR-004). S
 | `docs/decisions/` | Accepted ADRs (HTTP integration, MCP-first gateway, approval wait, workspace ingress) |
 | `docs/progress/` | Verification and milestone evidence |
 
+## License
+
+Unsloth Remote is released under the **MIT License**. See [`LICENSE`](LICENSE)
+for the full text and Copyright notice.
+
 ## Acknowledgements and citation
 
 Unsloth Remote is an **independent addon** and is not part of, or endorsed by,
