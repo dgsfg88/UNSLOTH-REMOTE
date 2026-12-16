@@ -769,24 +769,24 @@ New slow tests (~2 s each, marked `@pytest.mark.slow`):
 - Raw evidence: `docs/progress/P8-1_FULL_GATE.md`
 - Environment: Windows (`win32`), CPython 3.13.12, pytest 8.4.2, ruff 0.17.7, project venv
   `.venv`, MCP SDK 2.3.0. No real Telegram/Studio/GPU/network.
-- Base commit at task start: `46dfaf0`; earlier P8-1 runs: HEAD `2d52be6` (includes P8-2
-  commit `9dae637`).
-- Final repository gate: **HEAD `e1a1eef`** (2026-12-15), supersedes the 2608-test
-  `2d52be6` baseline.
+- Base commit at task start: `history-redacted`; earlier P8-1 runs: HEAD `history-redacted` (includes P8-2
+  commit `history-redacted`).
+- Final repository gate: **HEAD `history-redacted`** (2026-12-15), supersedes the 2608-test
+  `history-redacted` baseline.
 
 ## Verdict
 
-**Final repository gate on HEAD `e1a1eef` (2026-12-15): PASS** — `2836 passed, 3 skipped`,
+**Final repository gate on HEAD `history-redacted` (2026-12-15): PASS** — `2836 passed, 3 skipped`,
 `ruff check .` all checks passed, `ruff format --check .` 367 files already formatted,
 `mypy src` no issues in 94 source files. This supersedes the earlier 2608-test baseline
-below. The last recorded coverage figure remains 91 % on `2d52be6`; the final `e1a1eef`
+below. The last recorded coverage figure remains 91 % on `history-redacted`; the final `history-redacted`
 gate did not re-run `--cov`, so no new coverage total is claimed.
 
-**Baseline full gate on `46dfaf0`: PASS** — 2600 passed, 3 skipped (POSIX-only ACL tests),
-90 % package coverage, ruff check/format and mypy clean. **Earlier HEAD `2d52be6` after P8-1
-test additions and fixes: PASS (superseded by `e1a1eef`)** — 2608 passed, 3 skipped, 91 %
+**Baseline full gate on `history-redacted`: PASS** — 2600 passed, 3 skipped (POSIX-only ACL tests),
+90 % package coverage, ruff check/format and mypy clean. **Earlier HEAD `history-redacted` after P8-1
+test additions and fixes: PASS (superseded by `history-redacted`)** — 2608 passed, 3 skipped, 91 %
 coverage, ruff and mypy clean.
-The P8-2 security commit `9dae637` correctly expires pending rows with
+The P8-2 security commit `history-redacted` correctly expires pending rows with
 `telegram_message_id is None` as `undeliverable` (TM-87); R-1 was a test-fixture defect
 where seeded already-delivered cards lacked a message id. R-1 was fixed in
 `tests/unit/core/test_lifecycle.py` by attaching `telegram_message_id` values (no `src/**`
@@ -800,7 +800,7 @@ found under coverage and fixed in `tests/unit/monitoring`.
 ## Commands and results (exact)
 
 ```text
-# FINAL repository gate on HEAD e1a1eef (2026-12-15; supersedes the 2608-test baseline)
+# FINAL repository gate on HEAD history-redacted (2026-12-15; supersedes the 2608-test baseline)
 .\.venv\Scripts\python.exe -m pytest -q
 2836 passed, 3 skipped in 204.63s
 
@@ -813,7 +813,7 @@ All checks passed!
 .\.venv\Scripts\python.exe -m mypy src
 Success: no issues found in 94 source files
 
-# baseline on clean 46dfaf0, with local ignored secrets/secrets.env + config.yaml present
+# baseline on clean history-redacted, with local ignored secrets/secrets.env + config.yaml present
 .\.venv\Scripts\python.exe -m pytest -q
 2600 passed, 3 skipped in 105.46s (0:01:45)
 
@@ -830,7 +830,7 @@ All checks passed!
 .\.venv\Scripts\python.exe -m mypy src
 Success: no issues found in 91 source files
 
-# earlier snapshot HEAD 2d52be6 with P8-1 tests (F-1 and R-1 fixed; superseded by e1a1eef)
+# earlier snapshot HEAD history-redacted with P8-1 tests (F-1 and R-1 fixed; superseded by history-redacted)
 .\.venv\Scripts\python.exe -m pytest -q
 2608 passed, 3 skipped in 105.97s (0:01:45)
 
@@ -922,7 +922,7 @@ consecutive runs of the two sink-equality tests `2 passed` each. No flake remain
 
 ## Defects
 
-- **R-1 (resolved in tests):** P8-2 commit `9dae637` correctly expires pending rows with
+- **R-1 (resolved in tests):** P8-2 commit `history-redacted` correctly expires pending rows with
   `telegram_message_id is None` as `undeliverable` (TM-87). The seeded pending rows in
   `_seed_pending_approval_and_question` lacked delivered-card message ids, so
   `test_a_grace_window_does_not_write_startup_revocation_audit` failed. Fixed in
@@ -965,7 +965,7 @@ No `src/**`, other docs, `pyproject.toml` or `.opencode/**` edit by QA; no commi
 - Date: 2026-12-14
 - Task: P7-9 (`docs/tasks/P7-9-workspace-wiring.md`), QA part
 - Owner: `qa-engineer` (e2e/evidence); lifecycle wiring owned by `architecture-engineer`
-  (commit `16c4f3e`, verified by its unit tests below)
+  (commit `history-redacted`, verified by its unit tests below)
 - Scope: prove the seventh gateway tool `send_workspace_file` end-to-end through a
   real MCP client, real `GatewayServer`, real `WorkspaceFileIngress`, real
   `FileMediaStore`/`MediaArtifactEgress`, a real SQLite database and the production

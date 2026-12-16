@@ -3,7 +3,7 @@
 - ID: P8-2-B1c-W
 - Phase: 8
 - Owner: `architecture-engineer`
-- Depends on: B1c-T (`59fd3cf`), B1c-M (`207ea86`), B1b/B2b (`dca2f04`)
+- Depends on: B1c-T (`history-redacted`), B1c-M (`history-redacted`), B1b/B2b (`history-redacted`)
 - Status: in_progress
 - Output: lifecycle wiring + audit-sink mapping for Telegram/media events; tests.
 

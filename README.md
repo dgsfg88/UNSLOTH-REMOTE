@@ -16,7 +16,7 @@ loopback MCP gateway to notify, ask and request approval on Telegram.
 > commands including `/chat`. Windows/Linux install, update, health, backup/
 > restore, gateway-token rotation, autostart and uninstall scripts are in
 > `scripts/` and [`docs/OPERATIONS.md`](docs/OPERATIONS.md). The final full gate
-> on commit `e1a1eef` (2026-12-15) is green: **2836 passed, 3 skipped**, ruff,
+> on commit `history-redacted` (2026-12-15) is green: **2836 passed, 3 skipped**, ruff,
 > format and mypy clean; coverage is **91 %** from the P8-1 baseline (no new
 > coverage run at the final gate). See
 > [`docs/RELEASE_NOTES.md`](docs/RELEASE_NOTES.md) and

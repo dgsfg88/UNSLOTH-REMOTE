@@ -103,9 +103,9 @@ Live notes from [`TEST_REPORT.md`](TEST_REPORT.md):
 
 ## 4. Final gate
 
-Recorded on **HEAD `e1a1eef` (2026-12-15)**. Commits after `e1a1eef` through
-`c955165` touched documentation/registry only (no `src/**` or `tests/**` change;
-verified with `git diff --stat e1a1eef..HEAD`). Environment: Windows (`win32`),
+Recorded on **HEAD `history-redacted` (2026-12-15)**. Commits after `history-redacted` through
+`history-redacted` touched documentation/registry only (no `src/**` or `tests/**` change;
+verified with `git diff --stat history-redacted..HEAD`). Environment: Windows (`win32`),
 CPython 3.13.12, pytest 8.4.2, ruff 0.17.7, project venv `.venv`, MCP SDK 2.3.0;
 no real Telegram/Studio/GPU/network.
 
@@ -127,12 +127,12 @@ Success: no issues found in 94 source files
   `tests/unit/security/test_secrets_acl.py` (Windows host); no xfail remains and
   no test was weakened or skipped.
 - **Coverage:** `91 %` is the last recorded P8-1 baseline measurement (on HEAD
-  `2d52be6`: 13114 statements, 1056 missed, 3214 branches, 426 partial). The final
-  `e1a1eef` gate did **not** re-run `--cov`, so no new coverage total is claimed
+  `history-redacted`: 13114 statements, 1056 missed, 3214 branches, 426 partial). The final
+  `history-redacted` gate did **not** re-run `--cov`, so no new coverage total is claimed
   and no coverage threshold was invented. Coverage gaps and reasons are in
   [`progress/P8-1_FULL_GATE.md`](progress/P8-1_FULL_GATE.md) §2.
 - **Security closure:** P8-2 security review PASS with no audit blocker;
-  P8-2-B1/B2 closed 2026-12-15 (`61ee241`, evidence
+  P8-2-B1/B2 closed 2026-12-15 (`history-redacted`, evidence
   [`progress/P8-2_SECURITY_REVIEW.md`](progress/P8-2_SECURITY_REVIEW.md) §9);
   secret scans found 0 matches in tracked/untracked files and history only
   contained synthetic test fixtures; P8-2a third-party logger guard closed the

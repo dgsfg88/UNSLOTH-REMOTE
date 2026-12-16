@@ -61,21 +61,21 @@ requirement-by-requirement mapping and the exact list of deferred scope.
 
 ## Fixes
 
-- **Token logging leak (P8-2a, commit `71db758`).** The first live start wrote an
+- **Token logging leak (P8-2a, commit `history-redacted`).** The first live start wrote an
   `httpx` INFO line containing the Telegram bot token in a URL to stderr. Third-
   party loggers (`httpx`, `httpcore`, `telegram`, `telegram.ext`, `urllib3`) are
   now guarded at the logging boundary: no propagation, `WARNING` floor, redacting
   handlers/`NullHandler`, idempotent setup/close that restores state, and later
   `basicConfig()` cannot re-enable raw output. The Telegram token was rotated after
   the incident; logs were rescanned clean. Rule: [`SECURITY.md`](SECURITY.md) §9.2.
-- **Expiry audit (P7-5b, commit `eee848f`).** A lazily expired approval first
+- **Expiry audit (P7-5b, commit `history-redacted`).** A lazily expired approval first
   observed through `wait_for_approval` now writes exactly one
   `gateway.approval.expired` audit row on first claim (mirroring questions),
   including the blocking-wait path; repeats stay idempotent.
-- **Revocation wake (P7-6b, commit `bda12ea`).** `QuestionService.revoke()` now
+- **Revocation wake (P7-6b, commit `history-redacted`).** `QuestionService.revoke()` now
   wakes a blocked `ask_user` latch with `expired` instead of waiting for the call's
   own timeout; stale answers change nothing.
-- **Startup revocation audit (P7-6a, commit `e33eb45`).** With
+- **Startup revocation audit (P7-6a, commit `history-redacted`).** With
   `rotation_grace_s = 0`, startup expires every pending approval/question with
   `token_rotated` and writes one per-record expiry audit row plus the
   `gateway.token_revoked` audit/event, before the listener opens; old cards can no
@@ -88,7 +88,7 @@ requirement-by-requirement mapping and the exact list of deferred scope.
   calls, Telegram unknown-user and notification events, and media/workspace
   ingest, sweep and egress now reach tier-1 `audit_logs`; tier-2 JSONL export,
   rotation, `fsync`, retention, ACL and health are implemented and wired.
-- **Test isolation (P7-6c, commit `4c62d33`).** A local ignored
+- **Test isolation (P7-6c, commit `history-redacted`).** A local ignored
   `secrets/secrets.env` no longer changes a core startup-failure test; the clean
   checkout run is independent of local files. The monitoring sink timestamp flake
   was fixed with the injected clock.
@@ -131,7 +131,7 @@ requirement-by-requirement mapping and the exact list of deferred scope.
 
 ## Verification and upgrade notes
 
-- Final repository gate on commit `e1a1eef` (2026-12-15): **2836 passed,
+- Final repository gate on commit `history-redacted` (2026-12-15): **2836 passed,
   3 skipped** (POSIX-only ACL tests on Windows), `ruff check .` and
   `ruff format --check .` green, `mypy src` clean. Coverage **91 %** is the last
   recorded P8-1 measurement; the final gate did not re-run `--cov`, so no new

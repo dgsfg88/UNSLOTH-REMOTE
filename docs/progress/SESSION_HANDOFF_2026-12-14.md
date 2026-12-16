@@ -35,8 +35,8 @@ Working tree: clean. All accepted work is committed. Everything is local; no pus
 
 ## In progress / remaining
 
-- **B1c-T** Telegram audit hooks **done** (`59fd3cf`); **B1c-M** media audit
-  hooks **done** (`207ea86`). **B1c-W** next: wire both hooks into Runtime and
+- **B1c-T** Telegram audit hooks **done** (`history-redacted`); **B1c-M** media audit
+  hooks **done** (`history-redacted`). **B1c-W** next: wire both hooks into Runtime and
   map Telegram/media events in the audit sink; then full gate, P8-5, P8-6.
 - **B1c-W** (next): wire Telegram/media audit hooks into Runtime and map their
   events in the audit sink.

@@ -205,7 +205,7 @@ Success returns `status` (`delivered` or `queued`), `send_id` (`snd_…`), `arti
 through the same pre-send pipeline as `send_file` (§3.7.5): sanitise, sentinel-neutralise,
 secret-shape scan, plain text, no previews. A secret-shaped caption refuses the whole call
 before ingestion. Each call that passes resolution ingests a new artifact; the send dedupe key
-is `(artifact_id, owner_chat)` for 600 s, identical to `send_file`. If ingestion succeeded but
+is `(artifact_id, owner_chat)` for 600 s, identical to `send_file`. If ingestion suhistory-redacted but
 upload failed, the returned `artifact_id` lets a later `send_file` reuse the stored artifact
 without touching the workspace again.
 
@@ -308,18 +308,18 @@ C1, C2 and C5 are closed; C3, C4, C6 and C7 remain binding before enabling
 `send_workspace_file`/release.
 
 - **C1 (High) — CLOSED** (`config.py`, `tests/unit/core/test_workspace_roots.py`; commit
-  `68a4bc9` "fix(config): reject dangerous workspace root ancestors"): roots equal to or
+  `history-redacted` "fix(config): reject dangerous workspace root ancestors"): roots equal to or
   ancestors of home, `~/.unsloth`, `~/.unsloth/studio`, the system temporary directory and
   the Windows system/Users/Public directories are rejected; the default sandbox and its
   descendants remain allowed; protected-path overlap is unchanged; custom roots emit a
   path-free config warning.
-- **C2 (High) — CLOSED** (`media/workspace.py`, resolver tests; commit `2fad6fb`
+- **C2 (High) — CLOSED** (`media/workspace.py`, resolver tests; commit `history-redacted`
   "fix(media): reject unusable workspace roots before access"): a configured root is usable
   only if it exists, is a directory and is not a symlink/junction/reparse point; no usable
   root returns `workspace_root_not_configured` before touching the requested path; the root
   is re-verified before open; components whose `.`/space-stripped form equals `..` (for
   example `.. `) are rejected lexically.
-- **C5 (Medium) — CLOSED** (`docs/SECURITY.md`, `docs/THREAT_MODEL.md`; commit `76ff8fb`
+- **C5 (Medium) — CLOSED** (`docs/SECURITY.md`, `docs/THREAT_MODEL.md`; commit `history-redacted`
   "docs(security): accept workspace ingress residual and narrow-root policy"): accepted
   residual (any file under a configured root can be sent to the owner's Telegram without
   per-file approval), narrow-root policy, broad-root misconfiguration risk and hardlink
@@ -342,4 +342,4 @@ C1, C2 and C5 are closed; C3, C4, C6 and C7 remain binding before enabling
 | 2026-12-14 | Proposed under P7-7 (ADR-004). Adds the seventh gateway tool `send_workspace_file`, `media.workspace_roots`, server-side containment and the 14-code error contract; records the six → seven tool impact and rejects base64 ingress. Status **Proposed** pending security review and orchestrator acceptance. | `architecture-engineer` |
 | 2026-12-14 | **P7-7b implementation of shared pieces (still Proposed).** Added the 14 workspace/send codes to `errors.py` `ERROR_SPECS`/`GATEWAY_CODES` with ≤300-char messages and retryable flags, and added config guardrails to `media.workspace_roots` (max 16 roots; reject filesystem/drive root and the home directory itself; reject overlap with `app.data_dir`, `app.secrets_dir`, `app.log_dir`, `security.secret_file`, `security.audit_dir` or the config file after resolve without requiring existence). Missing non-overlapping directories remain allowed. | `architecture-engineer` |
 | 2026-12-14 | **P7-7d C1 applied (status remains Proposed).** `media.workspace_roots` rejects any root equal to or an ancestor of home, `~/.unsloth`, `~/.unsloth/studio`, the system temporary directory and the Windows system/Users/Public directories; default sandbox and nested sandbox roots remain allowed; symmetric protected-path overlap is unchanged; custom roots log a path-free warning. C2/C5 remain open. | `architecture-engineer` |
-| 2026-12-14 | **Accepted by `project-orchestrator` (status Proposed → Accepted).** P7-7C conditions C1 (commit `68a4bc9`), C2 (commit `2fad6fb`) and C5 (commit `76ff8fb`) are closed; `docs/INTERFACES.md` v1.1 is frozen as Accepted. C3/C4/C6/C7 remain binding before enabling `send_workspace_file` (P7-8/P7-9) or release; the tool is not available until P7-9. | `architecture-engineer` |
+| 2026-12-14 | **Accepted by `project-orchestrator` (status Proposed → Accepted).** P7-7C conditions C1 (commit `history-redacted`), C2 (commit `history-redacted`) and C5 (commit `history-redacted`) are closed; `docs/INTERFACES.md` v1.1 is frozen as Accepted. C3/C4/C6/C7 remain binding before enabling `send_workspace_file` (P7-8/P7-9) or release; the tool is not available until P7-9. | `architecture-engineer` |

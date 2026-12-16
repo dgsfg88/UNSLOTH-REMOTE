@@ -17,7 +17,7 @@ On Linux/macOS make the shell scripts executable once after checkout:
 `chmod +x scripts/*.sh` (or invoke them as `bash scripts/<name>.sh`).
 
 > **Verification status (tasks P8-1/P8-2/P8-4).**
-> The final repository gate on commit `e1a1eef` (2026-12-15) is green:
+> The final repository gate on commit `history-redacted` (2026-12-15) is green:
 > **2836 passed, 3 skipped**, ruff check/format and mypy clean; coverage is 91 %
 > from the P8-1 baseline (no new coverage run at the final gate). See
 > [`ACCEPTANCE_REPORT.md`](ACCEPTANCE_REPORT.md) §4.

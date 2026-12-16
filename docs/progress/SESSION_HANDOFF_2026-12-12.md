@@ -6,7 +6,7 @@ incomplete work.
 ## Git state
 
 - Branch: `trunk`
-- HEAD: `875ed1d` — `docs(registry): mark P7-2 accepted and stop`
+- HEAD: `history-redacted` — `docs(registry): mark P7-2 accepted and stop`
 - Tags: `phase-1`, `phase-2`
 - Remote: `origin/trunk` is **not pushed** beyond the initial commit; all work is local.
 - Working tree: clean after the final commits.
@@ -29,9 +29,9 @@ incomplete work.
 
 | Task | Commit | Result |
 | --- | --- | --- |
-| P4-8c — gateway restart fix (D-1) | `63ca3e3` | restart-safe, 357 MCP tests |
-| P7-1 — Telegram notification port | `44d5f83` | dedupe/chunk/rate/deadline/outbox; 288 Telegram tests |
-| P7-2 — approval/question services | `b90997d` | SQLite-backed, rehydration, CardSender seam; 2225 tests |
+| P4-8c — gateway restart fix (D-1) | `history-redacted` | restart-safe, 357 MCP tests |
+| P7-1 — Telegram notification port | `history-redacted` | dedupe/chunk/rate/deadline/outbox; 288 Telegram tests |
+| P7-2 — approval/question services | `history-redacted` | SQLite-backed, rehydration, CardSender seam; 2225 tests |
 
 ## Next planned tasks
 

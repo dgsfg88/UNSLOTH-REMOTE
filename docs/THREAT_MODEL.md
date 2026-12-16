@@ -399,7 +399,7 @@ artifact".
 
 | Date | Version | Change | By |
 | --- | --- | --- | --- |
-| 2026-12-15 | v1.2 | **P8-2 closure — P8-2-B1 and P8-2-B2 CLOSED.** Verified gateway auth/call/rotation/revocation, Telegram unknown-user/notification, media ingest/sweep/egress and workspace-ingest audit rows (`lifecycle.py::_GatewayAuditSink`, `mcp/gateway_server.py`, `telegram/audit.py`+`bot.py`+`notifier.py`, `media/audit.py`+`store.py`+`egress.py`+`workspace.py`, commits `f38e2b5`, `dca2f04`, `fe03a11`, `59fd3cf`, `207ea86`, `5992348`); verified tier-2 `AuditExporter` rotation/fsync/retention/ACL/health wiring (`2efe8bc`, `dca2f04`, `5992348`); `config.reloaded` has no producer (not applicable); TM-92/SR-32/SR-33 closed; added §12.6. No accepted risk weakened. | `security-engineer` |
+| 2026-12-15 | v1.2 | **P8-2 closure — P8-2-B1 and P8-2-B2 CLOSED.** Verified gateway auth/call/rotation/revocation, Telegram unknown-user/notification, media ingest/sweep/egress and workspace-ingest audit rows (`lifecycle.py::_GatewayAuditSink`, `mcp/gateway_server.py`, `telegram/audit.py`+`bot.py`+`notifier.py`, `media/audit.py`+`store.py`+`egress.py`+`workspace.py`, commits `history-redacted`, `history-redacted`, `history-redacted`, `5992348`); verified tier-2 `AuditExporter` rotation/fsync/retention/ACL/health wiring (`history-redacted`, `5992348`); `config.reloaded` has no producer (not applicable); TM-92/SR-32/SR-33 closed; added §12.6. No accepted risk weakened. | `security-engineer` |
 | 2026-12-14 | v1.1 | **P7-7d C5 (ADR-004 documentation acceptance).** Added A-13 workspace-root files, TB-8 workspace-root trust boundary, T-47…T-51 (exfiltration without per-file approval, broad-root misconfiguration, path/link escape, path leakage, memory amplification), SR-41/SR-42 and TM-93…TM-96; recorded accepted residual **AR-10** (orchestrator direction 2026-12-14) with the narrow-root policy and reaffirmed **AR-9** Telegram cloud retention as accepted; corrected hardlink wording (`st_nlink > 1` rejected by the resolver; residual is filesystems that misreport link counts, network/mapped filesystems, 8.3 short names/case aliases, concurrent write after open). ADR-004/INTERFACES status unchanged; C3/C4/C6 remain prerequisites before enabling the tool. | `security-engineer` |
 | 2026-12-14 | v1.0 | **P8-2 closure review.** Added §12: trust-boundary verification with evidence pointers, AR-1…AR-9 review, per-threat closure status, explicit open blockers P8-2-B1 (audit-event wiring absent in the composition root / gateway tools) and P8-2-B2 (tier-2 audit JSONL export/rotation/retention absent), fixed TM-87 restart fail-closed gap in `security/approvals.py`/`security/questions.py` and the approval revocation duplicate-audit race (+3 integration tests), recorded P8-2a logging-guard closure. No accepted risk weakened; the two blockers are not accepted risks. | `security-engineer` |
 | 2026-12-12 | v0.1 | P1-5 alignment (O-12/O-13): artifact-id schema is `^art_[A-Za-z0-9_-]{22,40}$` (T-29, T-30, M-3 partially closed); `token_id` is 12 hex chars (T-09, L-3 closed). No control weakened. | `security-engineer` |
@@ -421,10 +421,10 @@ closed. The original blocker descriptions are retained in §12.1 for traceabilit
 ### 12.1 Resolved blockers (not accepted risks; CLOSED 2026-12-15)
 
 > **Resolution (2026-12-15):** both original blockers are **CLOSED**. P8-2-B1 was
-> closed by `f38e2b5` (gateway audit hook), `dca2f04` (lifecycle sink + exporter
-> wiring), `fe03a11` (artifact ids/digests), `59fd3cf` (Telegram hooks), `207ea86`
+> closed by `history-redacted` (gateway audit hook), `history-redacted` (lifecycle sink + exporter
+> wiring), `history-redacted` (artifact ids/digests), `history-redacted` (Telegram hooks), `history-redacted`
 > (media/workspace hooks) and `5992348` (Telegram/media hook wiring); P8-2-B2 was
-> closed by `2efe8bc` (tier-2 exporter/health) and the `dca2f04`/`5992348` lifecycle
+> closed by `history-redacted` (tier-2 exporter/health) and the `history-redacted`/`5992348` lifecycle
 > wiring. Evidence: `docs/progress/P8-2_SECURITY_REVIEW.md` §9, `SECURITY.md` §9.1,
 > and §12.6 below. No remaining audit blocker.
 
@@ -629,7 +629,7 @@ was modified by this review.
   `test_audit_stops_after_bus_drain_and_before_storage_close_with_final_flush`,
   `test_audit_exporter_and_sink_stop_on_startup_rollback`).
 
-**Executed verification (working tree at commit `e1a1eef` + docs edits only):**
+**Executed verification (working tree at commit `history-redacted` + docs edits only):**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest tests/unit/security tests/integration/security tests/unit/core/test_lifecycle.py tests/integration/core -q

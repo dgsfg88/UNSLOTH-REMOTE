@@ -11,12 +11,12 @@
 
 | Check | Result |
 | --- | --- |
-| Final repository gate (`e1a1eef`) | `pytest -q` 2836 passed, 3 skipped; `ruff check .`, `ruff format --check .`, `mypy src` green |
-| Post-gate source/test changes | none: `git diff --stat e1a1eef..HEAD -- src tests` empty; subsequent commits are docs/registry/openConfig only |
-| Security review | P8-2 PASS; B1/B2 and TM-92/SR-32/SR-33 closed (`61ee241`); no audit blocker |
-| Logging incident | P8-2a guard committed (`71db758`); token rotated; logs and secrets scans clean |
+| Final repository gate (`history-redacted`) | `pytest -q` 2836 passed, 3 skipped; `ruff check .`, `ruff format --check .`, `mypy src` green |
+| Post-gate source/test changes | none: `git diff --stat history-redacted..HEAD -- src tests` empty; subsequent commits are docs/registry/openConfig only |
+| Security review | P8-2 PASS; B1/B2 and TM-92/SR-32/SR-33 closed (`history-redacted`); no audit blocker |
+| Logging incident | P8-2a guard committed (`history-redacted`); token rotated; logs and secrets scans clean |
 | Live verification | Studio registration + 7 tools; notify/approve/ask/send_file/send_workspace_file; outside-root envelope; public ids recorded in `TEST_REPORT.md`/`ACCEPTANCE_REPORT.md` |
-| Documentation | README, INSTALLATION, CONFIGURATION, OPERATIONS, RELEASE_NOTES, ACCEPTANCE_REPORT committed (`a4de472`) |
+| Documentation | README, INSTALLATION, CONFIGURATION, OPERATIONS, RELEASE_NOTES, ACCEPTANCE_REPORT committed (`history-redacted`) |
 | Deferred/unsupported | listed in `ACCEPTANCE_REPORT.md` §5; no criterion is silently green |
 
 ## 2. Acceptance criteria (Revision 2)

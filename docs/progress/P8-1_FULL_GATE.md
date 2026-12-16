@@ -3,11 +3,11 @@
 - Date: 2026-12-14, updated 2026-12-15
 - Task: P8-1 (`docs/tasks/P8-1-full-gate.md`)
 - Owner: `qa-engineer`
-- Base commit at task start: `46dfaf0` (`docs(registry): close P7-6 and start P8-1 full gate`)
-- Earlier P8-1 runs: HEAD `2d52be6` (includes P8-2 commit `9dae637` which introduced R-1;
+- Base commit at task start: `history-redacted` (`docs(registry): close P7-6 and start P8-1 full gate`)
+- Earlier P8-1 runs: HEAD `history-redacted` (includes P8-2 commit `history-redacted` which introduced R-1;
   see Defects)
-- **Final repository gate: HEAD `e1a1eef` (2026-12-15) — PASS; this supersedes the
-  2608-test HEAD `2d52be6` baseline below.**
+- **Final repository gate: HEAD `history-redacted` (2026-12-15) — PASS; this supersedes the
+  2608-test HEAD `history-redacted` baseline below.**
 - Environment: Windows (`win32`), CPython 3.13.12, pytest 8.4.2, ruff 0.17.7, project venv
   `.venv`, MCP SDK 2.3.0. No real Telegram/Studio/GPU/network. Local `secrets/secrets.env`
   and `config.yaml` exist in the working copy (both git-ignored) and were deliberately
@@ -18,8 +18,8 @@
 
 ## Verdict
 
-**Final repository gate on HEAD `e1a1eef` (2026-12-15): PASS — supersedes the earlier
-`2d52be6` 2608-test baseline.** After workspace ingress and audit closure landed:
+**Final repository gate on HEAD `history-redacted` (2026-12-15): PASS — supersedes the earlier
+`history-redacted` 2608-test baseline.** After workspace ingress and audit closure landed:
 
 ```text
 .\.venv\Scripts\python.exe -m pytest -q
@@ -35,18 +35,18 @@ All checks passed!
 Success: no issues found in 94 source files
 ```
 
-The 2608-passed result on HEAD `2d52be6` recorded in §1 is **superseded** by this final
-gate. The `--cov` figure (91 % on `2d52be6`) was the last recorded coverage measurement;
-the final `e1a1eef` gate above did not re-run `--cov`, so no new coverage total is claimed.
+The 2608-passed result on HEAD `history-redacted` recorded in §1 is **superseded** by this final
+gate. The `--cov` figure (91 % on `history-redacted`) was the last recorded coverage measurement;
+the final `history-redacted` gate above did not re-run `--cov`, so no new coverage total is claimed.
 
-**Baseline full gate on `46dfaf0`: PASS.** At task start (before the P8-2 commit landed),
+**Baseline full gate on `history-redacted`: PASS.** At task start (before the P8-2 commit landed),
 `pytest`, `--cov`, `ruff check .`,
 `ruff format --check .` and `mypy src` were all green: **2600 passed, 3 skipped**,
 **90 %** coverage, 332 files formatted, 91 source files typed.
 
-**Earlier HEAD `2d52be6` after P8-1 test additions + R-1 fixture fix: PASS (superseded by
-the final `e1a1eef` gate above).** The P8-2 security
-commit `9dae637` (`fix(security): fail closed on unsent cards and harden revocation audit`,
+**Earlier HEAD `history-redacted` after P8-1 test additions + R-1 fixture fix: PASS (superseded by
+the final `history-redacted` gate above).** The P8-2 security
+commit `history-redacted` (`fix(security): fail closed on unsent cards and harden revocation audit`,
 landed while P8-1 was running) changed
 `src/unsloth_remote/security/approvals.py` / `questions.py` so that `rehydrate()` expires
 every pending row with `telegram_message_id is None` as `undeliverable`. That broke the
@@ -69,7 +69,7 @@ deterministic (see §5).
 
 ## 1. Exact quality-gate commands and results
 
-### Final repository gate — HEAD `e1a1eef` (2026-12-15; supersedes the baselines below)
+### Final repository gate — HEAD `history-redacted` (2026-12-15; supersedes the baselines below)
 
 ```text
 .\.venv\Scripts\python.exe -m pytest -q
@@ -85,7 +85,7 @@ All checks passed!
 Success: no issues found in 94 source files
 ```
 
-### Baseline on `46dfaf0` (clean working tree, local `secrets/secrets.env` present)
+### Baseline on `history-redacted` (clean working tree, local `secrets/secrets.env` present)
 
 ```text
 .\.venv\Scripts\python.exe -m pytest -q
@@ -109,7 +109,7 @@ The three skips are the pre-existing POSIX-only ACL tests in
 `tests/unit/security/test_secrets_acl.py` (lines 123, 135, 273); no xfail/skip was added or
 hidden by P8-1.
 
-### Earlier snapshot HEAD `2d52be6` with P8-1 tests (after F-1 and R-1 fixes; superseded by `e1a1eef`)
+### Earlier snapshot HEAD `history-redacted` with P8-1 tests (after F-1 and R-1 fixes; superseded by `history-redacted`)
 
 ```text
 .\.venv\Scripts\python.exe -m pytest -q
@@ -197,7 +197,7 @@ auth/tools/restart/rotation; see `docs/TEST_REPORT.md` for the cumulative mappin
 
 | Condition | Command | Result |
 | --- | --- | --- |
-| Working copy with repo-root `secrets/secrets.env` and `config.yaml` present (baseline on `46dfaf0`; final HEAD on `2d52be6` also has both) | `.\.venv\Scripts\python.exe -m pytest -q` from repo root | baseline: 2600 passed, 3 skipped in 105.46s; final: 1 failed (R-1), 2607 passed, 3 skipped in 122.70s |
+| Working copy with repo-root `secrets/secrets.env` and `config.yaml` present (baseline on `history-redacted`; final HEAD on `history-redacted` also has both) | `.\.venv\Scripts\python.exe -m pytest -q` from repo root | baseline: 2600 passed, 3 skipped in 105.46s; final: 1 failed (R-1), 2607 passed, 3 skipped in 122.70s |
 | Clean temp copy: `robocopy` excluding `.venv .git secrets data logs __pycache__ .pytest_cache .mypy_cache .ruff_cache build`, `config.yaml` removed, run from `%LOCALAPPDATA%\Temp\opencode\p81-clean2` with `PYTHONPATH=<temp>\src`; import check printed `<temp>\src\unsloth_remote\__init__.py` | `.\.venv\Scripts\python.exe -m pytest -q` (cwd = clean temp; checked `secrets=False`, `config=False`, `data=False`) | 1 failed (R-1 only), 2607 passed, 3 skipped in 106.63s |
 
 `secrets/secrets.env` and `config.yaml` were absent in the clean copy; the clean-copy run
@@ -248,12 +248,12 @@ weakened or skipped.
 ### R-1 — grace-window test seed lacked a delivered-card message id (RESOLVED in tests)
 
 - **Owner:** `qa-engineer` (test fixture fix); root cause was the P8-2 security commit
-  `9dae637` correctly enforcing TM-87.
-- **Severity:** was a gate blocker on HEAD `2d52be6`; not present on `46dfaf0`.
+  `history-redacted` correctly enforcing TM-87.
+- **Severity:** was a gate blocker on HEAD `history-redacted`; not present on `history-redacted`.
 - **Observed:** `tests/unit/core/test_lifecycle.py::test_a_grace_window_does_not_write_startup_revocation_audit`
   failed with `approval_row.state == "expired"` (`expired_reason='undeliverable'`) instead
   of `"pending"` during `Runtime.start()` with `rotation_grace_s=600`.
-- **Cause:** commit `9dae637` makes `ApprovalService.rehydrate()` /
+- **Cause:** commit `history-redacted` makes `ApprovalService.rehydrate()` /
   `QuestionService.rehydrate()` expire every pending row with
   `telegram_message_id is None` as `undeliverable`. The test helper
   `_seed_pending_approval_and_question` created pending rows intended to represent
@@ -298,10 +298,10 @@ unrelated existing test).
 1. **Live Telegram/Studio owner-run test remains out of scope** (task out of scope); all
    judge/tools are offline mocked/real loopback MCP+SQLite.
 2. **Security `P8-2` sign-off and release report are out of scope** (P8-2/P8-5).
-3. **Cross-task regression (resolved):** P8-2 commit `9dae637` landed on trunk while P8-1
+3. **Cross-task regression (resolved):** P8-2 commit `history-redacted` landed on trunk while P8-1
    was running; P8-1 did not touch `src/**` or security-owned tests. R-1 was fixed in the
    lifecycle test fixture by attaching delivered-card message ids; full suite is green on
-   HEAD `2d52be6`.
+   HEAD `history-redacted`.
 4. **Module-scoped coverage tool quirk:** `--cov=unsloth_remote.storage.database` on this
    Python 3.13.12/SQLAlchemy build raises SQLAlchemy's C-extension
    `TypeError: 'InternalTraversal' object is not callable` during statement cache-key

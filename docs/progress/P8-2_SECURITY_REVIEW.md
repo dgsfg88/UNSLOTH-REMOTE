@@ -282,10 +282,10 @@ No file outside the owned paths was edited. No commit was made.
 
 ### 9.1 P8-2-B1 closure evidence (event wiring)
 
-Implemented across `f38e2b5` (gateway hook), `dca2f04` (lifecycle sink + exporter
-wiring), `fe03a11` (artifact ids/digests), `59fd3cf` (Telegram hooks), `207ea86`
+Implemented across `history-redacted` (gateway hook), `history-redacted` (lifecycle sink + exporter
+wiring), `history-redacted` (artifact ids/digests), `history-redacted` (Telegram hooks), `history-redacted`
 (media/workspace hooks) and `5992348` (Telegram/media hook wiring). Read against
-current tree at commit `e1a1eef`.
+current tree at commit `history-redacted`.
 
 | Producer | Event(s) -> `audit_logs` | Verified code path | Verified tests |
 | --- | --- | --- | --- |
@@ -309,8 +309,8 @@ export or logs, and failing hooks are swallowed (except `CancelledError`).
 
 ### 9.2 P8-2-B2 closure evidence (tier-2 export, rotation, retention, ACL, health)
 
-Implemented in `2efe8bc` (`security/audit.py::AuditExporter` + tests) and wired in
-`dca2f04`/`5992348` (`Runtime._start_audit`/`_stop_audit`, health).
+Implemented in `history-redacted` (`security/audit.py::AuditExporter` + tests) and wired in
+`history-redacted`/`5992348` (`Runtime._start_audit`/`_stop_audit`, health).
 
 - Bounded export: `pending_export` oldest first (`ts_ms`, `audit_id`), batch
   `security.audit_export_batch`, max batches per flush, deterministic compact JSON
