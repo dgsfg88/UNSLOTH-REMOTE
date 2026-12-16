@@ -58,13 +58,13 @@ binds `127.0.0.1` only and configuration validation refuses anything else.
 
 ```powershell
 # Windows (PowerShell)
-git clone <repository-url> unsloth-remote
+git clone https://github.com/dgsfg88/UNSLOTH-REMOTE.git unsloth-remote
 cd unsloth-remote
 ```
 
 ```bash
 # Linux / macOS
-git clone <repository-url> unsloth-remote
+git clone https://github.com/dgsfg88/UNSLOTH-REMOTE.git unsloth-remote
 cd unsloth-remote
 ```
 
