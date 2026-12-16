@@ -160,6 +160,23 @@ or drive root ([`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) §5, ADR-004). S
 | `docs/decisions/` | Accepted ADRs (HTTP integration, MCP-first gateway, approval wait, workspace ingress) |
 | `docs/progress/` | Verification and milestone evidence |
 
+## Acknowledgements and citation
+
+Unsloth Remote is an **independent addon** and is not part of, or endorsed by,
+the Unsloth project. It integrates with a locally installed **Unsloth Studio**
+through documented loopback interfaces only and does not modify Studio.
+
+If you use Unsloth, please cite the upstream project:
+
+```bibtex
+@software{unsloth,
+  author = {Daniel Han, Michael Han and Unsloth team},
+  title = {Unsloth},
+  url = {https://github.com/unslothai/unsloth},
+  year = {2023}
+}
+```
+
 ## Development
 
 ```powershell
